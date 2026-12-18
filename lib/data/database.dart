@@ -9,13 +9,23 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 1;
+  static const _version = 2;
 
   static Future<AppDatabase> open({String? path}) async {
     final dbPath = path ?? p.join(await getDatabasesPath(), 'x_group.db');
     final db = await openDatabase(
       dbPath,
       version: _version,
+      onUpgrade: (db, oldVersion, _) async {
+        if (oldVersion < 2) {
+          await db.execute(
+            'ALTER TABLE messages ADD COLUMN locked INTEGER NOT NULL DEFAULT 0',
+          );
+          await db.execute(
+            'ALTER TABLE messages ADD COLUMN sender_pubkey TEXT',
+          );
+        }
+      },
       onCreate: (db, _) async {
         final batch = db.batch();
         batch.execute(
@@ -26,13 +36,12 @@ class AppDatabase {
             last_message TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL DEFAULT 0,
             unread INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0)''',
         );
-        batch.execute(
-          '''
+        batch.execute('''
           CREATE TABLE messages(
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
             sender TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL,
-            mine INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending')''',
-        );
+            mine INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
+            locked INTEGER NOT NULL DEFAULT 0, sender_pubkey TEXT)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -102,19 +111,49 @@ class AppDatabase {
     });
   }
 
-  Future<void> insertIncoming(Message message) async {
+  /// Ingest one inbound message. Returns true only when it was
+  /// newly filed (dedupe by message id across MQTT/server/Nostr
+  /// copies); unread/preview move only for a genuinely new row.
+  /// [countUnread] false when the chat is open on screen.
+  Future<bool> insertIncoming(
+    Message message, {
+    bool countUnread = true,
+  }) async {
+    var inserted = false;
     await _db.transaction((txn) async {
-      await txn.insert(
+      final rowId = await txn.insert(
         'messages',
         message.toMap(),
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
+      inserted = rowId != 0;
+      if (!inserted) return;
       await txn.rawUpdate(
-        'UPDATE chats SET last_message = ?, last_at = ?, unread = unread + 1 WHERE id = ?',
-        [message.body, message.createdAt, message.chatId],
+        'UPDATE chats SET last_message = ?, last_at = MAX(last_at, ?), '
+        'unread = unread + ? WHERE id = ?',
+        [
+          message.locked ? 'Locked message' : message.body,
+          message.createdAt,
+          countUnread ? 1 : 0,
+          message.chatId,
+        ],
       );
     });
+    return inserted;
   }
+
+  Future<Message?> messageById(String id) async {
+    final rows = await _db.query('messages', where: 'id = ?', whereArgs: [id]);
+    return rows.isEmpty ? null : Message.fromMap(rows.first);
+  }
+
+  /// Insert a chat row only if absent — never wipe unread/preview
+  /// of a chat we already have (sync discovers rooms repeatedly).
+  Future<void> insertChatIfAbsent(Chat chat) => _db.insert(
+    'chats',
+    chat.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.ignore,
+  );
 
   Future<void> markRead(String chatId) =>
       _db.update('chats', {'unread': 0}, where: 'id = ?', whereArgs: [chatId]);
@@ -136,6 +175,25 @@ class AppDatabase {
         whereArgs: [messageId],
       );
     });
+  }
+
+  /// Record a failed flush attempt with exponential backoff
+  /// (5s, 10s, 20s … capped 5 min). Message stays pending.
+  Future<void> failOutbox(String messageId, int nowMs) async {
+    final rows = await _db.query(
+      'outbox',
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+    );
+    if (rows.isEmpty) return;
+    final attempts = ((rows.first['attempts'] as int?) ?? 0) + 1;
+    final backoffMs = attempts >= 7 ? 300000 : 5000 << (attempts - 1);
+    await _db.update(
+      'outbox',
+      {'attempts': attempts, 'next_retry': nowMs + backoffMs},
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+    );
   }
 
   Future<String?> setting(String key) async {

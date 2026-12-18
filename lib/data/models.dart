@@ -81,6 +81,8 @@ class Message {
     required this.createdAt,
     this.mine = true,
     this.status = MessageStatus.pending,
+    this.locked = false,
+    this.senderPubkey,
   });
 
   final String id; // client UUID = idempotency key
@@ -91,6 +93,11 @@ class Message {
   final bool mine;
   final MessageStatus status;
 
+  /// True for an inbound v2 (Signal) envelope this build cannot
+  /// decrypt yet — filed as a placeholder, never dropped.
+  final bool locked;
+  final String? senderPubkey;
+
   Map<String, Object?> toMap() => {
     'id': id,
     'chat_id': chatId,
@@ -99,6 +106,8 @@ class Message {
     'created_at': createdAt,
     'mine': mine ? 1 : 0,
     'status': status.name,
+    'locked': locked ? 1 : 0,
+    'sender_pubkey': senderPubkey,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -109,6 +118,8 @@ class Message {
     createdAt: m['created_at']! as int,
     mine: ((m['mine'] as int?) ?? 1) == 1,
     status: MessageStatus.values.byName((m['status'] as String?) ?? 'pending'),
+    locked: ((m['locked'] as int?) ?? 0) == 1,
+    senderPubkey: m['sender_pubkey'] as String?,
   );
 }
 

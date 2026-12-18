@@ -21,11 +21,14 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    widget.state.addListener(_load);
     _load();
   }
 
   @override
   void dispose() {
+    widget.state.removeListener(_load);
+    widget.state.closedChat(widget.chat.id);
     _composer.dispose();
     _scroll.dispose();
     super.dispose();
@@ -72,6 +75,25 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
+          if (widget.chat.kind == ChatKind.dm)
+            const MaterialBanner(
+              content: Text(
+                'Direct messages are end-to-end encrypted. '
+                'Encryption is not in this build yet, so messages '
+                'you send here are held on this phone, not sent '
+                'as plain text.',
+              ),
+              actions: [SizedBox.shrink()],
+            )
+          else if (widget.chat.kind == ChatKind.group)
+            const MaterialBanner(
+              content: Text(
+                'Group encryption is not in this build yet — '
+                'messages you send here are not encrypted. '
+                'Locked messages were encrypted by the sender.',
+              ),
+              actions: [SizedBox.shrink()],
+            ),
           Expanded(
             child: _messages.isEmpty
                 ? const Center(child: Text('No messages yet. Say hello!'))
@@ -105,17 +127,34 @@ class _ChatScreenState extends State<ChatScreen> {
                             borderRadius: BorderRadius.circular(18),
                           ),
                           child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.end,
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(m.body),
-                              const SizedBox(height: 2),
-                              Icon(
-                                m.status == MessageStatus.sent
-                                    ? Icons.done_all
-                                    : Icons.schedule,
-                                size: 14,
-                                semanticLabel: m.status.name,
+                              if (!m.mine && widget.chat.kind == ChatKind.group)
+                                Text(
+                                  m.sender,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              Text(
+                                m.body,
+                                style: m.locked
+                                    ? const TextStyle(
+                                        fontStyle: FontStyle.italic,
+                                      )
+                                    : null,
                               ),
+                              if (m.mine) ...[
+                                const SizedBox(height: 2),
+                                Icon(
+                                  m.status == MessageStatus.sent
+                                      ? Icons.done_all
+                                      : Icons.schedule,
+                                  size: 14,
+                                  semanticLabel: m.status.name,
+                                ),
+                              ],
                             ],
                           ),
                         ),

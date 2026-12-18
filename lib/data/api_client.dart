@@ -153,4 +153,58 @@ class ApiClient {
     );
     return body['available'] == true;
   }
+
+  /// POST /api/messages — publish one signed envelope to a room.
+  /// Server verifies BIP340 signature + room binding, stores it,
+  /// queues push. Idempotent per message id. Returns row id.
+  Future<int> publishMessage({
+    required String room,
+    required Map<String, dynamic> event,
+    String? deviceId,
+    Map<String, dynamic>? pushPreview,
+  }) async {
+    final body = await _json(
+      _client.post(
+        Uri.parse('$baseUrl/messages'),
+        headers: _headers,
+        body: jsonEncode({
+          'room': room,
+          'event': event,
+          'deviceId': ?deviceId,
+          'pushPreview': ?pushPreview,
+        }),
+      ),
+    );
+    if (body['ok'] != true) throw ApiException('Publish was not accepted.');
+    return (body['id'] as num?)?.toInt() ?? 0;
+  }
+
+  /// GET /api/messages?room=&since=&limit=&pub= — cursor pull.
+  /// Returns (events, nextCursor). Events are raw signed envelopes.
+  Future<(List<Map<String, dynamic>>, int)> pullMessages({
+    required String room,
+    required int since,
+    int limit = 100,
+    String? pubkey,
+  }) async {
+    final body = await _json(
+      _client.get(
+        Uri.parse('$baseUrl/messages').replace(
+          queryParameters: {
+            'room': room,
+            'since': '$since',
+            'limit': '$limit',
+            'pub': ?pubkey,
+          },
+        ),
+        headers: _headers,
+      ),
+    );
+    final messages = body['messages'];
+    final events = messages is List
+        ? messages.whereType<Map<String, dynamic>>().toList()
+        : <Map<String, dynamic>>[];
+    final next = (body['next'] as num?)?.toInt() ?? since;
+    return (events, next);
+  }
 }

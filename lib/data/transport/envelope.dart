@@ -1,0 +1,182 @@
+import 'dart:convert';
+
+import '../models.dart';
+import 'nostr_event.dart';
+
+/// Wire envelope codec — byte-compatible with the PWA.
+///
+/// Plain (v1) message object, as built by PWA sendMessage:
+/// {v:1, id, type:'text', text, fromId, name, code, country, ts,
+///  _room, pending:true}
+/// It travels as MQTT payload on `<room>/messages` and as the
+/// content of a signed kind-1 event on Nostr/server.
+///
+/// Encrypted (v2) envelope: {v:2, enc:1, id, from, dist, room,
+/// skm, ts, push} where skm is a Signal SenderKeyMessage. This
+/// build cannot decrypt v2 yet (see CryptoService) — it files a
+/// locked placeholder instead of dropping the message.
+abstract final class Envelope {
+  static Map<String, dynamic> plainText({
+    required Message message,
+    required String fromId,
+    required String name,
+    String? code,
+    String country = '',
+  }) => {
+    'v': 1,
+    'id': message.id,
+    'type': 'text',
+    'text': message.body,
+    'fromId': fromId,
+    'name': name,
+    'code': code ?? '',
+    'country': country,
+    'ts': message.createdAt,
+    '_room': message.chatId,
+  };
+
+  static Future<NostrEvent> signedEvent({
+    required List<int> secret,
+    required String room,
+    required Map<String, dynamic> object,
+  }) {
+    final isV2 = object['v'] == 2;
+    final type = object['type'] as String?;
+    final pushWorthy = isV2
+        ? object['push'] != 0
+        : !const {
+            'location-update',
+            'p2p-signal',
+            'group-note',
+            'notice',
+          }.contains(type);
+    return NostrEvent.sign(
+      secret: secret,
+      kind: 1,
+      tags: [
+        ['g', room],
+        ['c', 'messages'],
+        ['push', pushWorthy ? '1' : '0'],
+      ],
+      content: jsonEncode(object),
+    );
+  }
+
+  /// Parse an inner object (MQTT payload or event content).
+  /// Returns null for anything that is not a message we file.
+  static Inbound? parseObject(
+    Object? raw, {
+    required String room,
+    required String myPubkey,
+    required String myDeviceId,
+    String? authorPubkey,
+  }) {
+    if (raw is! Map) return null;
+    final id = raw['id'];
+    if (id is! String || id.isEmpty || id.length > 128) return null;
+
+    if (raw['v'] == 2) {
+      // Signal envelope. Sender binding: envelope from must equal
+      // the signed event author when we have one (server enforces
+      // the same); MQTT copies are unsigned, so trust is weaker —
+      // placeholder only, no content shown either way.
+      final from = raw['from'];
+      if (raw['enc'] != 1 || from is! String) return null;
+      if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(from)) return null;
+      if (authorPubkey != null && authorPubkey != from) return null;
+      if (raw['room'] != null && raw['room'] != room) return null;
+      final ts = raw['ts'];
+      return Inbound(
+        message: Message(
+          id: id,
+          chatId: room,
+          sender: 'X Group user',
+          body: '🔒 Locked message',
+          createdAt: ts is num
+              ? ts.toInt()
+              : DateTime.now().millisecondsSinceEpoch,
+          mine: from == myPubkey,
+          status: MessageStatus.sent,
+          locked: true,
+          senderPubkey: from,
+        ),
+        ownEcho: from == myPubkey,
+      );
+    }
+
+    final type = raw['type'];
+    if (type is! String || type.isEmpty) return null;
+    // Only text is rendered natively in this slice; other v1 types
+    // (media, polls…) file as a labelled placeholder so history
+    // and unread stay truthful instead of silently vanishing.
+    final fromId = raw['fromId'] as String? ?? '';
+    final name = (raw['name'] as String?)?.trim();
+    final ts = raw['ts'];
+    final text = raw['text'] as String? ?? '';
+    final body = switch (type) {
+      'text' => text,
+      'image' => '📷 Photo',
+      'video' || 'hosted-video' => '🎬 Video',
+      'audio' => '🎤 Voice note',
+      'file' || 'file-offer' => '📎 ${raw['fileName'] ?? 'File'}',
+      'poll' => '📊 Poll',
+      'notice' => text,
+      _ => text.isNotEmpty ? text : 'Message',
+    };
+    if (type == 'text' && body.isEmpty) return null;
+    final own =
+        (authorPubkey != null && authorPubkey == myPubkey) ||
+        (fromId.isNotEmpty && fromId == myDeviceId);
+    return Inbound(
+      message: Message(
+        id: id,
+        chatId: room,
+        sender: (name != null && name.isNotEmpty) ? name : 'X Group user',
+        body: body,
+        createdAt: ts is num
+            ? ts.toInt()
+            : DateTime.now().millisecondsSinceEpoch,
+        mine: own,
+        status: MessageStatus.sent,
+        senderPubkey: authorPubkey,
+      ),
+      ownEcho: own,
+    );
+  }
+
+  /// Parse + verify a signed event from server/Nostr pull.
+  static Future<Inbound?> parseEvent(
+    Map<String, dynamic> raw, {
+    required String room,
+    required String myPubkey,
+    required String myDeviceId,
+  }) async {
+    final event = NostrEvent.tryParse(raw);
+    if (event == null || event.kind != 1) return null;
+    if (event.tag('c') != 'messages') return null;
+    if (event.tag('g') != room) return null;
+    if (!await event.verify()) return null;
+    Object? content;
+    try {
+      content = jsonDecode(event.content);
+    } catch (_) {
+      return null;
+    }
+    return parseObject(
+      content,
+      room: room,
+      myPubkey: myPubkey,
+      myDeviceId: myDeviceId,
+      authorPubkey: event.pubkey,
+    );
+  }
+}
+
+class Inbound {
+  const Inbound({required this.message, required this.ownEcho});
+  final Message message;
+
+  /// My own message coming back on a transport — confirm the
+  /// outbox row, never count unread or notify.
+  final bool ownEcho;
+}

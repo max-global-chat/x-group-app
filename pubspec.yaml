@@ -16,6 +16,7 @@ dependencies:
   flutter_secure_storage: ^9.2.4
   flutter_local_notifications: ^19.4.0
   cryptography: ^2.7.0
+  mqtt_client: ^10.14.0
 
 dev_dependencies:
   flutter_test:
