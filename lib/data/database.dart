@@ -11,11 +11,15 @@ class AppDatabase {
 
   static const _version = 2;
 
-  static Future<AppDatabase> open({String? path}) async {
+  static Future<AppDatabase> open({
+    String? path,
+    bool singleInstance = true,
+  }) async {
     final dbPath = path ?? p.join(await getDatabasesPath(), 'x_group.db');
     final db = await openDatabase(
       dbPath,
       version: _version,
+      singleInstance: singleInstance,
       onUpgrade: (db, oldVersion, _) async {
         if (oldVersion < 2) {
           await db.execute(

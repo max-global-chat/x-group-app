@@ -99,7 +99,7 @@ class FakeServer {
 
 Future<(AppDatabase, IdentityService, SyncEngine, FakeNotifications, FakeMqtt)>
 makePeer(FakeServer server, String name) async {
-  final db = await AppDatabase.open(path: inMemoryDatabasePath);
+  final db = await AppDatabase.open(path: inMemoryDatabasePath, singleInstance: false);
   FlutterSecureStorage.setMockInitialValues({});
   final identity = IdentityService();
   await identity.ensureIdentity();
@@ -118,6 +118,7 @@ makePeer(FakeServer server, String name) async {
 
 void main() {
   setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   });
@@ -263,7 +264,7 @@ void main() {
   });
 
   test('failed flush backs off, stays pending', () async {
-    final db = await AppDatabase.open(path: inMemoryDatabasePath);
+    final db = await AppDatabase.open(path: inMemoryDatabasePath, singleInstance: false);
     FlutterSecureStorage.setMockInitialValues({});
     final identity = IdentityService();
     await identity.ensureIdentity();
