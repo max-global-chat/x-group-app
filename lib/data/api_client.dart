@@ -1,0 +1,156 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import 'models.dart';
+
+class ApiException implements Exception {
+  ApiException(this.message, {this.statusCode});
+  final String message;
+  final int? statusCode;
+  @override
+  String toString() => message;
+}
+
+class AuthResult {
+  const AuthResult({required this.username, required this.token, this.bundle});
+  final String username;
+  final String token;
+  final Object? bundle; // encrypted identity backup; server cannot read it
+}
+
+/// Client for the existing X Group backend (Hostinger PHP/MySQL).
+/// Endpoints verified against tools/server-api/api.php.
+class ApiClient {
+  ApiClient({http.Client? client, this.baseUrl = defaultBaseUrl})
+    : _client = client ?? http.Client();
+
+  static const defaultBaseUrl =
+      'https://spry-lightseagreen-eel-67.hostingersite.com/api';
+
+  final http.Client _client;
+  final String baseUrl;
+  String? token;
+
+  Map<String, String> get _headers => {
+    'Content-Type': 'application/json',
+    if (token != null) 'Authorization': 'Bearer $token',
+  };
+
+  Future<Map<String, dynamic>> _json(Future<http.Response> future) async {
+    final http.Response res;
+    try {
+      res = await future.timeout(const Duration(seconds: 20));
+    } catch (_) {
+      throw ApiException('No connection. Check your internet and try again.');
+    }
+    Map<String, dynamic> body = {};
+    try {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map<String, dynamic>) body = decoded;
+    } catch (_) {
+      // Non-JSON body: fall through to status handling.
+    }
+    if (res.statusCode >= 200 && res.statusCode < 300) return body;
+    final message =
+        (body['message'] as String?) ??
+        (body['error'] as String?) ??
+        switch (res.statusCode) {
+          401 => 'Incorrect username or password. Check both and try again.',
+          409 => 'That username is already taken.',
+          429 => 'Too many attempts. Wait a minute and try again.',
+          _ => 'Something went wrong (${res.statusCode}). Try again.',
+        };
+    throw ApiException(message, statusCode: res.statusCode);
+  }
+
+  Future<bool> health() async {
+    try {
+      final body = await _json(_client.get(Uri.parse('$baseUrl/health')));
+      return body['ok'] == true;
+    } on ApiException {
+      return false;
+    }
+  }
+
+  /// POST /api/auth/login — optional account recovery, app works without it.
+  Future<AuthResult> login(String username, String password) async {
+    final body = await _json(
+      _client.post(
+        Uri.parse('$baseUrl/auth/login'),
+        headers: _headers,
+        body: jsonEncode({'username': username, 'password': password}),
+      ),
+    );
+    final result = AuthResult(
+      username: (body['username'] as String?) ?? username,
+      token: (body['token'] as String?) ?? '',
+      bundle: body['bundle'],
+    );
+    token = result.token.isEmpty ? null : result.token;
+    return result;
+  }
+
+  /// POST /api/auth/register
+  Future<AuthResult> register(String username, String password) async {
+    final body = await _json(
+      _client.post(
+        Uri.parse('$baseUrl/auth/register'),
+        headers: _headers,
+        body: jsonEncode({'username': username, 'password': password}),
+      ),
+    );
+    final result = AuthResult(
+      username: (body['username'] as String?) ?? username,
+      token: (body['token'] as String?) ?? '',
+    );
+    token = result.token.isEmpty ? null : result.token;
+    return result;
+  }
+
+  Future<void> logout() async {
+    try {
+      await _json(
+        _client.post(
+          Uri.parse('$baseUrl/auth/logout'),
+          headers: _headers,
+          body: '{}',
+        ),
+      );
+    } finally {
+      token = null;
+    }
+  }
+
+  /// GET /api/people/search?q= — name/@username/code, public fields only.
+  Future<List<Person>> searchPeople(String query) async {
+    final q = query.trim();
+    if (q.length < 2) return const [];
+    final body = await _json(
+      _client.get(
+        Uri.parse('$baseUrl/people/search').replace(queryParameters: {'q': q}),
+        headers: _headers,
+      ),
+    );
+    final people = body['people'];
+    if (people is! List) return const [];
+    return people
+        .whereType<Map<String, dynamic>>()
+        .map(Person.fromJson)
+        .where((p) => p.pubkey.isNotEmpty)
+        .toList();
+  }
+
+  /// GET /api/usernames/check?username= — availability for @username claim.
+  Future<bool> usernameAvailable(String username) async {
+    final body = await _json(
+      _client.get(
+        Uri.parse(
+          '$baseUrl/usernames/check',
+        ).replace(queryParameters: {'username': username}),
+        headers: _headers,
+      ),
+    );
+    return body['available'] == true;
+  }
+}

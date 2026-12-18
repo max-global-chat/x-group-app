@@ -1,4 +1,4 @@
-package dev.xgroup.x_group_app
+package dev.xgroup.app
 
 import io.flutter.embedding.android.FlutterActivity
 
