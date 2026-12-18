@@ -31,11 +31,30 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        // Release signing from environment only — no secrets in repo.
+        // CI sets ANDROID_KEYSTORE_PATH (decoded from the
+        // ANDROID_KEYSTORE_BASE64 secret), ANDROID_KEYSTORE_PASSWORD,
+        // ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD. Locally, export the
+        // same variables pointing at your own keystore file.
+        val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+        if (!keystorePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // Real keystore when env secrets are present; debug keys
+            // otherwise so `flutter run --release` still works locally.
+            // A debug-signed release APK must never be distributed.
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.getByName("debug")
         }
     }
 }
