@@ -485,6 +485,15 @@ class _StorageSectionState extends State<_StorageSection> {
       ),
       children: [
         SwitchListTile(
+          title: const Text('Low-RAM mode'),
+          subtitle: const Text(
+            'Smaller pages, fewer parallel syncs, slower background checks. '
+            'For older phones.',
+          ),
+          value: state.lowRamMode,
+          onChanged: (v) => state.setLowRamMode(v),
+        ),
+        SwitchListTile(
           title: const Text('Auto-download media'),
           subtitle: const Text('Save received photos/files to this phone'),
           value: state.autoDownloadMedia,

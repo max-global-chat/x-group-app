@@ -12,7 +12,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 7;
+  static const _version = 8;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -132,6 +132,9 @@ class AppDatabase {
           }
           await _createSlice6Tables(db);
         }
+        if (oldVersion < 8) {
+          await _createHardeningIndexes(db);
+        }
       },
       onCreate: (db, _) async {
         final batch = db.batch();
@@ -185,6 +188,7 @@ class AppDatabase {
         await _createGroupTables(db);
         await _createSlice6Tables(db);
         await _createPollTables(db);
+        await _createHardeningIndexes(db);
       },
     );
     return AppDatabase(db);
@@ -206,16 +210,173 @@ class AppDatabase {
     conflictAlgorithm: ConflictAlgorithm.replace,
   );
 
-  Future<List<Message>> messages(String chatId, {int limit = 200}) async {
+  /// Latest [limit] messages, oldest-first for display. (Was
+  /// ASC+LIMIT = the OLDEST page: a chat past 200 messages never
+  /// showed its newest messages — phase-4 audit fix.)
+  /// [beforeMs]/[beforeId] page backwards with a stable cursor.
+  Future<List<Message>> messages(
+    String chatId, {
+    int limit = 200,
+    int? beforeMs,
+    String? beforeId,
+  }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final rows = await _db.query(
       'messages',
-      where: 'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)',
-      whereArgs: [chatId, now],
-      orderBy: 'created_at ASC',
+      where:
+          'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)'
+          '${beforeMs == null ? '' : ' AND (created_at < ? OR (created_at = ? AND id < ?))'}',
+      whereArgs: [
+        chatId,
+        now,
+        if (beforeMs != null) ...[beforeMs, beforeMs, beforeId ?? ''],
+      ],
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit,
+    );
+    return rows.reversed.map(Message.fromMap).toList();
+  }
+
+  /// One query for every poll's votes in a chat (was N+1: one
+  /// query per poll on every chat load).
+  Future<Map<String, List<PollVote>>> pollVotesForChat(String chatId) async {
+    final rows = await _db.query(
+      'poll_votes',
+      where: 'chat_id=?',
+      whereArgs: [chatId],
+      orderBy: 'ts DESC',
+    );
+    final out = <String, List<PollVote>>{};
+    for (final r in rows) {
+      final v = PollVote(
+        chatId: r['chat_id']! as String,
+        pollId: r['poll_id']! as String,
+        byId: r['by_id']! as String,
+        byName: (r['by_name'] as String?) ?? '',
+        options: ((r['options'] as String?) ?? '')
+            .split(',')
+            .where((e) => e.isNotEmpty)
+            .map((e) => int.tryParse(e) ?? -1)
+            .where((e) => e >= 0)
+            .toList(),
+        ts: (r['ts'] as int?) ?? 0,
+        voterPub: r['voter_pub'] as String?,
+      );
+      if (v.options.isEmpty) continue;
+      (out[v.pollId] ??= []).add(v);
+    }
+    return out;
+  }
+
+  /// Batch ingest in ONE transaction (backfill/pull pages):
+  /// dedupe by id, unread/preview move once per chat, not per row.
+  Future<int> insertIncomingBatch(
+    List<Message> messages, {
+    bool countUnread = true,
+  }) async {
+    if (messages.isEmpty) return 0;
+    var inserted = 0;
+    await _db.transaction((txn) async {
+      final byChat = <String, List<Message>>{};
+      for (final m in messages) {
+        final rowId = await txn.insert(
+          'messages',
+          m.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+        if (rowId == 0) continue;
+        inserted++;
+        (byChat[m.chatId] ??= []).add(m);
+      }
+      for (final entry in byChat.entries) {
+        final newest = entry.value.reduce(
+          (a, b) => a.createdAt >= b.createdAt ? a : b,
+        );
+        await txn.rawUpdate(
+          'UPDATE chats SET last_message = ?, last_at = MAX(last_at, ?), '
+          'unread = unread + ? WHERE id = ?',
+          [
+            newest.locked ? 'Locked message' : newest.body,
+            newest.createdAt,
+            countUnread ? entry.value.length : 0,
+            entry.key,
+          ],
+        );
+      }
+    });
+    return inserted;
+  }
+
+  /// Messages by id in one query (reply chains, forwards).
+  Future<Map<String, Message>> messagesByIds(List<String> ids) async {
+    if (ids.isEmpty) return const {};
+    final marks = List.filled(ids.length, '?').join(',');
+    final rows = await _db.query(
+      'messages',
+      where: 'id IN ($marks)',
+      whereArgs: ids,
+    );
+    return {for (final r in rows) r['id']! as String: Message.fromMap(r)};
+  }
+
+  /// Recent messages across chats for on-device smart search.
+  /// Bounded; text never leaves the phone.
+  Future<List<Message>> recentMessages({int limit = 2000}) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'deleted = 0 AND locked = 0',
+      orderBy: 'created_at DESC',
       limit: limit,
     );
     return rows.map(Message.fromMap).toList();
+  }
+
+  /// Apply a checklist toggle (any member may tick a task).
+  /// LWW by edited_ts so replayed side events cannot flip twice.
+  Future<bool> applyChecklistBody(String id, String body, int ts) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['edited_ts', 'deleted'],
+      where: 'id=?',
+      whereArgs: [id],
+    );
+    if (rows.isEmpty || rows.first['deleted'] == 1) return false;
+    if (ts <= ((rows.first['edited_ts'] as int?) ?? 0)) return false;
+    await _db.update(
+      'messages',
+      {'body': body, 'edited_ts': ts},
+      where: 'id=?',
+      whereArgs: [id],
+    );
+    return true;
+  }
+
+  static Future<void> _createHardeningIndexes(Database db) async {
+    // Phase-4: every hot query path gets an index. IF NOT EXISTS
+    // keeps the migration idempotent after process death.
+    for (final sql in const [
+      'CREATE INDEX IF NOT EXISTS idx_chats_last_at ON chats(last_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_chat_pinned ON messages(chat_id, pinned, pinned_ts)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages(starred, created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expires_at) WHERE expires_at IS NOT NULL',
+      'CREATE INDEX IF NOT EXISTS idx_messages_locked ON messages(locked, chat_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(reply_to_id)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(chat_id, sender_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox(next_retry, chat_id)',
+      'CREATE INDEX IF NOT EXISTS idx_side_outbox_due ON side_outbox(next_retry, chat_id)',
+      'CREATE INDEX IF NOT EXISTS idx_members_pubkey ON members_seen(pubkey)',
+      'CREATE INDEX IF NOT EXISTS idx_reactions_target ON reactions(chat_id, target_id, ts)',
+      'CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(chat_id, poll_id, ts DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_signal_room_members_pub ON signal_room_members(pubkey)',
+    ]) {
+      try {
+        await db.execute(sql);
+      } catch (_) {
+        // Table may not exist yet on a very old upgrade path;
+        // onCreate/_create*Tables run first in practice, and a
+        // missing index degrades speed, never correctness.
+      }
+    }
   }
 
   /// Disappearing-messages sweep: delete rows whose sender-set
@@ -320,8 +481,16 @@ class AppDatabase {
   Future<void> markRead(String chatId) =>
       _db.update('chats', {'unread': 0}, where: 'id = ?', whereArgs: [chatId]);
 
-  Future<List<Map<String, Object?>>> pendingOutbox() =>
-      _db.query('outbox', orderBy: 'next_retry ASC');
+  Future<List<Map<String, Object?>>> pendingOutbox({
+    int? dueBeforeMs,
+    int limit = 50,
+  }) => _db.query(
+    'outbox',
+    where: dueBeforeMs == null ? null : 'next_retry <= ?',
+    whereArgs: dueBeforeMs == null ? null : [dueBeforeMs],
+    orderBy: 'next_retry ASC',
+    limit: limit,
+  );
 
   Future<void> completeOutbox(String messageId) async {
     await _db.transaction((txn) async {
@@ -790,8 +959,16 @@ class AppDatabase {
     'payload': jsonEncode(payload),
   }, conflictAlgorithm: ConflictAlgorithm.replace);
 
-  Future<List<Map<String, Object?>>> pendingSideEvents() =>
-      _db.query('side_outbox', orderBy: 'next_retry ASC');
+  Future<List<Map<String, Object?>>> pendingSideEvents({
+    int? dueBeforeMs,
+    int limit = 50,
+  }) => _db.query(
+    'side_outbox',
+    where: dueBeforeMs == null ? null : 'next_retry <= ?',
+    whereArgs: dueBeforeMs == null ? null : [dueBeforeMs],
+    orderBy: 'next_retry ASC',
+    limit: limit,
+  );
 
   Future<void> completeSideEvent(String id) =>
       _db.delete('side_outbox', where: 'id=?', whereArgs: [id]);
@@ -854,8 +1031,23 @@ class AppDatabase {
       whereArgs: [chatId, pollId, byId],
     );
     if (rows.isEmpty) return null;
-    final all = await pollVotes(chatId, pollId);
-    return all.where((v) => v.byId == byId).firstOrNull;
+    final r = rows.first;
+    final options = ((r['options'] as String?) ?? '')
+        .split(',')
+        .where((e) => e.isNotEmpty)
+        .map((e) => int.tryParse(e) ?? -1)
+        .where((e) => e >= 0)
+        .toList();
+    if (options.isEmpty) return null;
+    return PollVote(
+      chatId: chatId,
+      pollId: pollId,
+      byId: byId,
+      byName: (r['by_name'] as String?) ?? '',
+      options: options,
+      ts: (r['ts'] as int?) ?? 0,
+      voterPub: r['voter_pub'] as String?,
+    );
   }
 
   Future<void> savePollVote(PollVote v) async {

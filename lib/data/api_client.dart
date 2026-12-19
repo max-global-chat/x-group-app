@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'group_meta.dart';
+import 'hardening.dart';
 import 'models.dart';
 
 class ApiException implements Exception {
@@ -55,6 +56,39 @@ class ApiClient {
   final String baseUrl;
   String? token;
 
+  /// Server-clock offset (health `time`) + session expiry, so
+  /// proofs/token refresh use server-adjusted time (clock skew).
+  final ClockSkew clock = ClockSkew();
+  int? tokenExpiresAtMs;
+  bool _clockSeeded = false;
+
+  int serverNowMs() => clock.adjustedNow(DateTime.now().millisecondsSinceEpoch);
+
+  bool get sessionNeedsRefresh =>
+      token != null &&
+      tokenNeedsRefresh(
+        expiresAtMs: tokenExpiresAtMs,
+        localNowMs: DateTime.now().millisecondsSinceEpoch,
+        offsetMs: clock.offsetMs,
+      );
+
+  void _observeServerTime(Map<String, dynamic> body) {
+    final t = body['time'];
+    if (t is num) {
+      clock.observe(
+        t.toInt() * 1000,
+        DateTime.now().millisecondsSinceEpoch,
+        first: !_clockSeeded,
+      );
+      _clockSeeded = true;
+    }
+    final exp = body['tokenExpiresAt'] ?? body['expiresAt'];
+    if (exp is num) {
+      // Server may send seconds or ms; normalise.
+      tokenExpiresAtMs = exp > 100000000000 ? exp.toInt() : exp.toInt() * 1000;
+    }
+  }
+
   Map<String, String> get _headers => {
     'Content-Type': 'application/json',
     if (token != null) 'Authorization': 'Bearer $token',
@@ -74,10 +108,14 @@ class ApiClient {
     } catch (_) {
       // Non-JSON body: fall through to status handling.
     }
-    if (res.statusCode >= 200 && res.statusCode < 300) return body;
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      _observeServerTime(body);
+      return body;
+    }
+    final rawMessage =
+        (body['message'] as String?) ?? (body['error'] as String?);
     final message =
-        (body['message'] as String?) ??
-        (body['error'] as String?) ??
+        (rawMessage == null ? null : sanitizedLog(rawMessage, maxLen: 160)) ??
         switch (res.statusCode) {
           401 => 'Incorrect username or password. Check both and try again.',
           409 => 'That username is already taken.',
@@ -328,7 +366,7 @@ class ApiClient {
           queryParameters: {
             'room': room,
             'since': '$since',
-            'limit': '$limit',
+            'limit': '${limit.clamp(1, 100)}',
             'pub': ?pubkey,
           },
         ),
@@ -339,8 +377,14 @@ class ApiClient {
     final events = messages is List
         ? messages.whereType<Map<String, dynamic>>().toList()
         : <Map<String, dynamic>>[];
-    final next = (body['next'] as num?)?.toInt() ?? since;
-    return (events, next);
+    // Cursor only moves forward; duplicate envelopes in one page
+    // (server+relay overlap) collapse before ingest.
+    final next = advanceCursor(since, (body['next'] as num?)?.toInt());
+    final deduped = dedupeById(
+      events,
+      (e) => '${e['id'] ?? ''}',
+    ).where((e) => (e['id'] as String?)?.isNotEmpty ?? false).toList();
+    return (deduped, next);
   }
 
   /// GET /api/groups/meta?room= — public invite preview
@@ -428,6 +472,107 @@ class ApiClient {
       );
       return true;
     } catch (_) {
+      return false;
+    }
+  }
+
+  /// POST /api/messages/batch — publish up to 50 envelopes in one
+  /// request (staged server route, docs/server-hardening). Each
+  /// item keeps its own idempotency key; per-item results mean a
+  /// partial failure retries only the failed items. Falls back to
+  /// sequential single publishes on an older server (404) — safe
+  /// because publish is idempotent per (room, message id).
+  Future<Map<String, bool>> publishBatch(
+    List<
+      ({
+        String room,
+        Map<String, dynamic> event,
+        String messageId,
+        String? deviceId,
+        Map<String, dynamic>? pushPreview,
+      })
+    >
+    items,
+  ) async {
+    final out = <String, bool>{};
+    for (final chunk in chunked(items, 50)) {
+      try {
+        final body = await _json(
+          _client.post(
+            Uri.parse('$baseUrl/messages/batch'),
+            headers: _headers,
+            body: jsonEncode({
+              'items': [
+                for (final it in chunk)
+                  {
+                    'room': it.room,
+                    'event': it.event,
+                    'deviceId': ?it.deviceId,
+                    'pushPreview': ?it.pushPreview,
+                    'idempotencyKey': idempotencyKey(it.room, it.messageId),
+                  },
+              ],
+            }),
+          ),
+        );
+        final results = body['results'];
+        if (results is List) {
+          for (final r in results.whereType<Map<String, dynamic>>()) {
+            final key = r['idempotencyKey'] as String?;
+            if (key != null) out[key] = r['ok'] == true;
+          }
+        }
+        for (final it in chunk) {
+          out.putIfAbsent(idempotencyKey(it.room, it.messageId), () => false);
+        }
+      } on ApiException catch (e) {
+        if (e.statusCode != 404 && e.statusCode != 405) rethrow;
+        for (final it in chunk) {
+          try {
+            await publishMessage(
+              room: it.room,
+              event: it.event,
+              deviceId: it.deviceId,
+              pushPreview: it.pushPreview,
+            );
+            out[idempotencyKey(it.room, it.messageId)] = true;
+          } catch (_) {
+            out[idempotencyKey(it.room, it.messageId)] = false;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /// POST /api/auth/refresh — rotate the session token before it
+  /// expires (staged server route). Old token is revoked server
+  /// side; on an older server this is a no-op (401 at expiry is
+  /// then handled by re-login, never by extending locally).
+  Future<bool> refreshSession() async {
+    if (token == null) return false;
+    try {
+      final body = await _post('/auth/refresh', const {});
+      final next = body['token'] as String?;
+      if (next == null || next.isEmpty) return false;
+      token = next;
+      return true;
+    } on ApiException {
+      return false;
+    }
+  }
+
+  /// POST /api/messages/ack — delivery acknowledgement cursor
+  /// (staged): lets the server trim push jobs / view-once rows
+  /// for this device. Best-effort, idempotent, monotonic.
+  Future<bool> ackMessages(String room, int upToCursor) async {
+    try {
+      final body = await _post('/messages/ack', {
+        'room': room,
+        'upTo': upToCursor,
+      });
+      return body['ok'] == true;
+    } on ApiException {
       return false;
     }
   }

@@ -10,6 +10,7 @@ import '../media_store.dart';
 import '../notification_service.dart';
 import '../crypto/signal_crypto.dart';
 import '../group_service.dart';
+import '../hardening.dart';
 import 'blossom_client.dart';
 import 'envelope.dart';
 import 'media_crypto.dart';
@@ -92,6 +93,10 @@ class SyncEngine {
   bool showPreview;
   bool autoDownloadMedia;
 
+  /// Low-RAM mode: smaller pages, fewer parallel rooms, slower
+  /// background timers (Settings toggle / memory heuristic).
+  LowRamPolicy lowRam = const LowRamPolicy(enabled: false);
+
   /// Ephemeral awareness (slice 6): typing/presence/profile are
   /// public metadata like the PWA — never message content.
   void Function(String room, String id, String name)? onTyping;
@@ -129,16 +134,19 @@ class SyncEngine {
     var remaining = legs.length;
     for (final leg in legs) {
       unawaited(
-        leg.then((ok) {
-          if (ok && !completer.isCompleted) completer.complete(true);
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }, onError: (_) {
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }),
+        leg.then(
+          (ok) {
+            if (ok && !completer.isCompleted) completer.complete(true);
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+          onError: (_) {
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+        ),
       );
     }
     return completer.future;
@@ -161,9 +169,11 @@ class SyncEngine {
       // silently fails; republish + re-ask locked on every connect.
       transport.onConnected = () {
         unawaited(() async {
-          for (final room in await _syncRooms()) {
-            await crypto.publishBundle(room);
-          }
+          await runBatched(
+            await _syncRooms(),
+            lowRam.roomConcurrency,
+            crypto.publishBundle,
+          );
           await retryLocked(requestKeys: true);
         }());
       };
@@ -184,21 +194,18 @@ class SyncEngine {
       });
       unawaited(relay.connect(rooms));
     }
-    for (final room in rooms) {
-      unawaited(crypto.publishBundle(room));
-    }
+    unawaited(runBatched(rooms, lowRam.roomConcurrency, crypto.publishBundle));
     await retryLocked(requestKeys: true);
     await syncNow();
-    _timer = Timer.periodic(
-      const Duration(seconds: 15),
-      (_) => unawaited(syncNow()),
-    );
+    _timer = Timer.periodic(lowRam.syncInterval, (_) => unawaited(syncNow()));
     // Bundle republish (PWA: every 60s) — a peer who was offline
     // learns our bundle, and their bundle/keydist heals us.
-    _bundleTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
-      for (final room in await _syncRooms()) {
-        await crypto.publishBundle(room);
-      }
+    _bundleTimer = Timer.periodic(lowRam.bundleInterval, (_) async {
+      await runBatched(
+        await _syncRooms(),
+        lowRam.roomConcurrency,
+        crypto.publishBundle,
+      );
       // A locked message must keep asking (debounced per dist in
       // crypto) until its sender answers — boot-only keyreq left
       // live DMs locked forever when the sender was offline or in
@@ -243,20 +250,24 @@ class SyncEngine {
       await mqtt?.subscribeRooms(rooms);
       await nostr?.subscribeRooms(rooms);
       await flushSideEvents();
-      for (final room in rooms) {
+      // Bounded fanout (was fully serial: 100 rooms = 100 round
+      // trips before any pull; unbounded would storm sockets).
+      await runBatched(rooms, lowRam.roomConcurrency, (room) async {
         await groups.publishPresence(room);
         await publishProfile(room);
-      }
-      for (final room in rooms.where(Rooms.isGroup)) {
-        final chat = await db.chat(room);
-        if (chat?.joinState == 'waiting') {
-          await groups.publishJoinRequest(room);
-        }
-      }
-      var changed = false;
-      for (final room in rooms) {
-        changed = await pullRoom(room) || changed;
-      }
+      });
+      final chatById = {for (final c in await db.chats()) c.id: c};
+      await runBatched(
+        rooms.where(Rooms.isGroup).toList(),
+        lowRam.roomConcurrency,
+        (room) async {
+          if (chatById[room]?.joinState == 'waiting') {
+            await groups.publishJoinRequest(room);
+          }
+        },
+      );
+      final pulls = await runBatched(rooms, lowRam.roomConcurrency, pullRoom);
+      var changed = pulls.any((c) => c);
       await retryLocked();
       if (changed) onChanged?.call();
     } finally {
@@ -285,7 +296,10 @@ class SyncEngine {
   Future<void> flushOutbox() async {
     if (!crypto.isReady) await crypto.init();
     final now = DateTime.now().millisecondsSinceEpoch;
-    final rows = await db.pendingOutbox();
+    final rows = await db.pendingOutbox(
+      dueBeforeMs: now,
+      limit: lowRam.outboxBatch,
+    );
     var changed = false;
     for (final row in rows) {
       final nextRetry = (row['next_retry'] as int?) ?? 0;
@@ -403,9 +417,10 @@ class SyncEngine {
                 : 'text',
             'text': message.hasMedia
                 ? (message.mediaName ?? 'File')
-                : (message.body.length > 120
-                      ? message.body.substring(0, 120)
-                      : message.body),
+                : () {
+                    final safe = spoilerSafeText(message.body);
+                    return safe.length > 120 ? safe.substring(0, 120) : safe;
+                  }(),
           },
         );
         return true;
@@ -463,7 +478,7 @@ class SyncEngine {
         (events, next) = await api.pullMessages(
           room: room,
           since: cursor,
-          limit: 100,
+          limit: lowRam.pullPageSize,
           pubkey: _pubkey.isEmpty ? null : _pubkey,
         );
       } catch (_) {
@@ -475,11 +490,13 @@ class SyncEngine {
           changed = await _file(room, inbound) || changed;
         }
       }
-      if (next > cursor) {
-        cursor = next;
+      final advanced = advanceCursor(cursor, next);
+      if (advanced > cursor) {
+        cursor = advanced;
         await db.setSetting('sync_cursor:$room', '$cursor');
+        unawaited(api.ackMessages(room, cursor));
       }
-      if (events.length < 100) break;
+      if (events.length < lowRam.pullPageSize) break;
     }
     return changed;
   }
@@ -544,6 +561,7 @@ class SyncEngine {
       case 'edits':
       case 'pins':
       case 'votes':
+      case 'checklists':
         await _ingestSideEvent(room, channel, object);
       case 'messages':
         final chat = await db.chat(room);
@@ -569,11 +587,7 @@ class SyncEngine {
           final from = object['from'];
           if (from is String) {
             unawaited(
-              crypto.requestKeys(
-                room,
-                from,
-                dist: object['dist'] as String?,
-              ),
+              crypto.requestKeys(room, from, dist: object['dist'] as String?),
             );
           }
         }
@@ -809,7 +823,9 @@ class SyncEngine {
 
   String get cryptoDiagnostics {
     final c = crypto;
-    final extra = c is SignalCrypto ? c.diagnostics : 'crypto: ready=${c.isReady}';
+    final extra = c is SignalCrypto
+        ? c.diagnostics
+        : 'crypto: ready=${c.isReady}';
     return 'Locked messages: $lastLockedCount'
         '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
         '$extra';
@@ -941,7 +957,7 @@ class SyncEngine {
         title: chat.kind == ChatKind.dm
             ? message.sender
             : '${chat.title} · ${message.sender}',
-        body: message.locked ? 'New message' : message.body,
+        body: message.locked ? 'New message' : spoilerSafeText(message.body),
         showPreview: showPreview && !message.locked,
         badgeCount: await db.totalUnread(),
       );
@@ -1023,7 +1039,10 @@ class SyncEngine {
     if (!anyLeg) return;
     if (!crypto.isReady) await crypto.init();
     final now = DateTime.now().millisecondsSinceEpoch;
-    for (final row in await db.pendingSideEvents()) {
+    for (final row in await db.pendingSideEvents(
+      dueBeforeMs: now,
+      limit: lowRam.outboxBatch,
+    )) {
       if (((row['next_retry'] as int?) ?? 0) > now) continue;
       final room = row['chat_id'] as String;
       final channel = row['channel'] as String;
@@ -1151,6 +1170,17 @@ class SyncEngine {
         final kind = e['kind'];
         if (kind != 'pin' && kind != 'unpin') return;
         await db.applyPin(targetId, kind == 'pin', ts);
+      case 'checklists':
+        // Any member may tick a task; body must stay a checklist
+        // and the toggle must be a single-item flip of the
+        // current body (no arbitrary body rewrite via this path).
+        if (target == null || target.deleted || target.hasMedia) return;
+        final idx = e['index'];
+        if (idx is! num) return;
+        final next = toggleChecklistItem(target.body, idx.toInt());
+        if (next == null) return;
+        if (e['body'] != null && e['body'] != next) return;
+        await db.applyChecklistBody(targetId, next, ts);
     }
   }
 
@@ -1252,12 +1282,25 @@ extension SyncMedia on SyncEngine {
     try {
       File? saved;
       if (message.mediaData != null) {
-        saved = await mediaStore.saveDataUrl(
-          chatId: message.chatId,
-          messageId: message.id,
-          fileName: message.mediaName ?? 'file',
-          dataUrl: message.mediaData!,
-        );
+        final comma = message.mediaData!.indexOf(',');
+        if (comma > 0 && message.mediaData!.length < 2 * 1024 * 1024) {
+          final bytes = base64Decode(message.mediaData!.substring(comma + 1));
+          final verdict = mediaVerdict(
+            head: bytes.take(16).toList(),
+            declaredMime: message.mediaType,
+            sizeBytes: bytes.length,
+          );
+          if (verdict.verdict != MediaVerdict.reject) {
+            saved = await mediaStore.saveBytes(
+              chatId: message.chatId,
+              messageId: message.id,
+              fileName:
+                  '${message.mediaName ?? 'file'}'
+                  '${verdict.verdict == MediaVerdict.quarantine ? '.quarantine' : ''}',
+              bytes: bytes,
+            );
+          }
+        }
       } else if (message.mediaUrl != null) {
         var bytes = await blossom.download(message.mediaUrl!);
         if (bytes != null && message.mediaKey != null) {
@@ -1272,12 +1315,21 @@ extension SyncMedia on SyncEngine {
           );
         }
         if (bytes != null) {
-          saved = await mediaStore.saveBytes(
-            chatId: message.chatId,
-            messageId: message.id,
-            fileName: message.mediaName ?? 'file',
-            bytes: bytes,
+          final verdict = mediaVerdict(
+            head: bytes.take(16).toList(),
+            declaredMime: message.mediaType,
+            sizeBytes: bytes.length,
           );
+          if (verdict.verdict != MediaVerdict.reject) {
+            saved = await mediaStore.saveBytes(
+              chatId: message.chatId,
+              messageId: message.id,
+              fileName:
+                  '${message.mediaName ?? 'file'}'
+                  '${verdict.verdict == MediaVerdict.quarantine ? '.quarantine' : ''}',
+              bytes: bytes,
+            );
+          }
         }
       }
       if (saved != null) {

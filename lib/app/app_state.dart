@@ -12,6 +12,7 @@ import '../data/database.dart';
 import '../data/identity_service.dart';
 import '../data/group_meta.dart';
 import '../data/group_service.dart';
+import '../data/hardening.dart';
 import '../data/media_store.dart';
 import '../data/models.dart';
 import '../data/permission_service.dart';
@@ -81,6 +82,7 @@ class AppState extends ChangeNotifier {
   String? openChatId;
   bool showPreview = true;
   bool autoDownloadMedia = true;
+  bool lowRamMode = false;
 
   /// Settings parity (slice 7), persisted on-device.
   String themeMode = 'system'; // system|light|dark
@@ -168,6 +170,7 @@ class AppState extends ChangeNotifier {
     lastChatId = await db.setting('last_chat_id');
     showPreview = (await db.setting('show_preview')) != '0';
     autoDownloadMedia = (await db.setting('auto_download_media')) != '0';
+    lowRamMode = (await db.setting('low_ram_mode')) == '1';
     if (await db.chat('saved') == null) {
       await db.upsertChat(
         const Chat(id: 'saved', kind: ChatKind.saved, title: 'Saved messages'),
@@ -223,6 +226,7 @@ class AppState extends ChangeNotifier {
           }
         }),
       );
+      sync!.lowRam = LowRamPolicy(enabled: lowRamMode);
       unawaited(sync!.start());
       // FCM scaffold: live only when google-services.json exists;
       // wake = pull ciphertext, decrypt on-device, notify locally.
@@ -664,7 +668,7 @@ class AppState extends ChangeNotifier {
     final text = m.deleted
         ? 'This message was deleted'
         : m.body.isNotEmpty
-        ? m.body
+        ? spoilerSafeText(m.body)
         : m.isVoice
         ? '🎤 Voice note'
         : m.hasMedia
@@ -963,6 +967,95 @@ class AppState extends ChangeNotifier {
 
   Future<List<PollVote>> pollVotes(Message poll) =>
       db.pollVotes(poll.chatId, poll.id);
+
+  /// All poll votes in a chat, one query (chat load N+1 fix).
+  Future<Map<String, List<PollVote>>> pollVotesForChat(String chatId) =>
+      db.pollVotesForChat(chatId);
+
+  Future<void> setLowRamMode(bool value) async {
+    lowRamMode = value;
+    sync?.lowRam = LowRamPolicy(enabled: value);
+    await db.setSetting('low_ram_mode', value ? '1' : '0');
+    notifyListeners();
+  }
+
+  /// Forward with guardrails + watermark. Media forwards as a
+  /// fresh attachment from the on-device copy; text carries the
+  /// watermark note. Locked/deleted/disappearing/poll refused.
+  Future<Message> forwardMessage(Chat target, Message source) async {
+    final guard = forwardGuard(source);
+    if (!guard.allowed) throw StateError(guard.reason);
+    if (source.hasMedia && source.mediaPath != null) {
+      return sendAttachment(
+        target,
+        sourcePath: source.mediaPath!,
+        fileName: source.mediaName ?? 'file',
+        mimeType: source.mediaType,
+        size: source.mediaSize,
+      );
+    }
+    return sendText(
+      target,
+      forwardedBody(source, nameSender: target.kind == ChatKind.group),
+    );
+  }
+
+  /// Send a checklist/task message (markdown task lines).
+  Future<Message> sendChecklist(Chat chat, List<String> tasks) async {
+    final items = [
+      for (final t in tasks.map((e) => e.trim()).where((e) => e.isNotEmpty))
+        ChecklistItem(text: t, done: false),
+    ];
+    if (items.isEmpty) throw ArgumentError('Add at least one task.');
+    return sendText(chat, renderChecklist(items));
+  }
+
+  /// Tick/untick a checklist task (any member; side event).
+  Future<void> toggleChecklist(Chat chat, Message message, int index) async {
+    final next = toggleChecklistItem(message.body, index);
+    if (next == null) return;
+    final event = {
+      'kind': 'checklist-toggle',
+      'v': 1,
+      'id': 'c_${Ids.newId('x').substring(2)}',
+      'targetId': message.id,
+      'index': index,
+      'body': next,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'checklists', event);
+    } else {
+      await db.applyChecklistBody(message.id, next, event['ts'] as int);
+    }
+    notifyListeners();
+  }
+
+  /// Catch-up digest for a chat since [sinceMs].
+  Future<CatchUpDigest> catchUp(String chatId, int sinceMs) async {
+    final msgs = await db.messages(chatId, limit: 500);
+    return catchUpDigest(
+      msgs,
+      sinceMs: sinceMs,
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+      myUsername: profile.username,
+      myName: profile.displayName,
+    );
+  }
+
+  /// On-device smart search (filters: from:/has:/is:/before:/after:).
+  Future<List<Message>> smartSearchMessages(String query) async {
+    final recent = await db.recentMessages(limit: lowRamMode ? 500 : 2000);
+    return smartSearch(recent, query);
+  }
+
+  /// Reply chain for a message (oldest first), one batch query.
+  Future<List<Message>> replyChainFor(Message message) async {
+    final msgs = await db.messages(message.chatId, limit: 500);
+    return replyChain(message, {for (final m in msgs) m.id: m});
+  }
 
   Future<String> _myVoteKey(Message poll) async {
     if (!(poll.poll?.anonymous ?? false)) return identity.deviceId ?? '';
