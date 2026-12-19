@@ -5,6 +5,13 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// FCM scaffold: google-services plugin applies only when the
+// Firebase config file is present, so builds without a Firebase
+// project keep working (docs/FCM.md).
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "dev.xgroup.app"
     compileSdk = flutter.compileSdkVersion

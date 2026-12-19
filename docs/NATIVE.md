@@ -58,3 +58,26 @@ Play US$25 / Apple US$99yr remain gated.
   toggle, launcher badge = total unread, tap opens exact chat
   (incl. cold start), cancel on open, test + diagnostics screen.
   Closed-app push still needs Firebase project (honest in-app).
+
+## Slice 6 — media encryption, voice, reactions/reply/edit/star/pin, presence, FCM scaffold
+- Hosted media (>512KB): AES-256-GCM before Blossom upload, PWA
+  protocol exactly (random key/IV, ct‖tag bytes, mediaKey/mediaIv/
+  mediaTag/mediaHash inside the Signal envelope). Receiver
+  verifies SHA-256 then decrypts on-device; tamper/wrong key
+  rejected, delivery copy kept. Encryption failure = outbox hold,
+  never plaintext upload. Inline ≤512KB rides inside the envelope.
+- Voice notes: record (mic first-use), live waveform, AAC/m4a,
+  duration + 40 peaks (PWA shape); play/pause/progress, one at a
+  time; composer mic when empty, recording bar cancel/send.
+- Reactions (toggle, chips), reply quotes, edit (author, 15 min),
+  star (personal), pin (shared, max 3, LWW clock) — PWA wire
+  shapes on reactions/edits/pins channels, Signal-encrypted side
+  events, durable side_outbox for offline, author/window checks
+  on ingest, plaintext side events only in non-E2EE rooms.
+- Presence (all rooms) + typing (2s throttle, 4s expiry) +
+  profile sync channels; header typing/online, member sightings.
+- FCM scaffold (docs/FCM.md): firebase_core/messaging, wake-up
+  data-only design, decrypt-on-device preview/badge, modern
+  register/onRegistered, google-services plugin conditional on
+  config file — build/app unaffected without Firebase project.
+- DB v6. Tests: 47/47 local (7 new slice-6).

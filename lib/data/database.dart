@@ -12,7 +12,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 5;
+  static const _version = 6;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -107,6 +107,27 @@ class AppDatabase {
             await db.execute(sql);
           }
         }
+        if (oldVersion < 6) {
+          for (final col in [
+            'reply_to_id TEXT',
+            'reply_to_sender TEXT',
+            'reply_to_snippet TEXT',
+            'edited INTEGER NOT NULL DEFAULT 0',
+            'edited_ts INTEGER',
+            'starred INTEGER NOT NULL DEFAULT 0',
+            'pinned INTEGER NOT NULL DEFAULT 0',
+            'pinned_ts INTEGER NOT NULL DEFAULT 0',
+            'duration_ms INTEGER NOT NULL DEFAULT 0',
+            'peaks TEXT',
+            'media_key TEXT',
+            'media_iv TEXT',
+            'media_tag TEXT',
+            'media_hash TEXT',
+          ]) {
+            await addColumn('messages', col);
+          }
+          await _createSlice6Tables(db);
+        }
       },
       onCreate: (db, _) async {
         final batch = db.batch();
@@ -132,7 +153,13 @@ class AppDatabase {
             sender_id TEXT, deleted INTEGER NOT NULL DEFAULT 0, deleted_by TEXT,
             media_path TEXT, media_name TEXT, media_type TEXT,
             media_size INTEGER NOT NULL DEFAULT 0, media_url TEXT, media_data TEXT,
-            envelope_skm TEXT, envelope_dist TEXT, expires_at INTEGER)''');
+            envelope_skm TEXT, envelope_dist TEXT, expires_at INTEGER,
+            reply_to_id TEXT, reply_to_sender TEXT, reply_to_snippet TEXT,
+            edited INTEGER NOT NULL DEFAULT 0, edited_ts INTEGER,
+            starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+            pinned_ts INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0, peaks TEXT,
+            media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -151,6 +178,7 @@ class AppDatabase {
         }
         await batch.commit(noResult: true);
         await _createGroupTables(db);
+        await _createSlice6Tables(db);
       },
     );
     return AppDatabase(db);
@@ -558,6 +586,12 @@ class AppDatabase {
           'media_size': 0,
           'media_url': null,
           'media_data': null,
+          'media_key': null,
+          'media_iv': null,
+          'media_tag': null,
+          'media_hash': null,
+          'pinned': 0,
+          'starred': 0,
         },
         where: 'id = ?',
         whereArgs: [messageId],
@@ -599,6 +633,8 @@ class AppDatabase {
         'members_seen',
         'join_requests',
         'member_changes',
+        'reactions',
+        'side_outbox',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -621,6 +657,153 @@ class AppDatabase {
     return rows.map(Message.fromMap).toList();
   }
 
+  static Future<void> _createSlice6Tables(Database db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS reactions(
+      chat_id TEXT NOT NULL, target_id TEXT NOT NULL, by_id TEXT NOT NULL,
+      by_name TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL,
+      ts INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(chat_id, target_id, by_id))''');
+    await db.execute('''CREATE TABLE IF NOT EXISTS side_outbox(
+      id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, channel TEXT NOT NULL,
+      payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+      next_retry INTEGER NOT NULL DEFAULT 0)''');
+  }
+
+  Future<List<Reaction>> reactionsFor(String chatId) async {
+    final rows = await _db.query(
+      'reactions',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+      orderBy: 'ts ASC',
+    );
+    return rows
+        .map(
+          (r) => Reaction(
+            chatId: r['chat_id']! as String,
+            targetId: r['target_id']! as String,
+            byId: r['by_id']! as String,
+            byName: (r['by_name'] as String?) ?? '',
+            emoji: r['emoji']! as String,
+            ts: (r['ts'] as int?) ?? 0,
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> applyReaction(
+    Reaction? r, {
+    required String chatId,
+    required String targetId,
+    required String byId,
+  }) async {
+    if (r == null) {
+      await _db.delete(
+        'reactions',
+        where: 'chat_id=? AND target_id=? AND by_id=?',
+        whereArgs: [chatId, targetId, byId],
+      );
+      return;
+    }
+    await _db.insert('reactions', {
+      'chat_id': r.chatId,
+      'target_id': r.targetId,
+      'by_id': r.byId,
+      'by_name': r.byName,
+      'emoji': r.emoji,
+      'ts': r.ts,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _db.rawDelete(
+      'DELETE FROM reactions WHERE chat_id=? AND target_id=? AND by_id NOT IN '
+      '(SELECT by_id FROM reactions WHERE chat_id=? AND target_id=? ORDER BY ts DESC LIMIT 100)',
+      [chatId, targetId, chatId, targetId],
+    );
+  }
+
+  Future<void> setStarred(String id, bool starred) => _db.update(
+    'messages',
+    {'starred': starred ? 1 : 0},
+    where: 'id = ?',
+    whereArgs: [id],
+  );
+
+  Future<List<Message>> starredMessages() async {
+    final rows = await _db.query(
+      'messages',
+      where: 'starred = 1 AND deleted = 0',
+      orderBy: 'created_at DESC',
+      limit: 200,
+    );
+    return rows.map(Message.fromMap).toList();
+  }
+
+  Future<List<Message>> pinnedMessages(String chatId) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'chat_id=? AND pinned=1 AND deleted=0',
+      whereArgs: [chatId],
+      orderBy: 'pinned_ts ASC',
+    );
+    return rows.map(Message.fromMap).toList();
+  }
+
+  Future<bool> applyPin(String id, bool pinned, int ts) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['pinned_ts', 'deleted'],
+      where: 'id=?',
+      whereArgs: [id],
+    );
+    if (rows.isEmpty || rows.first['deleted'] == 1) return false;
+    if (ts < ((rows.first['pinned_ts'] as int?) ?? 0)) return false;
+    await _db.update(
+      'messages',
+      {'pinned': pinned ? 1 : 0, 'pinned_ts': ts},
+      where: 'id=?',
+      whereArgs: [id],
+    );
+    return true;
+  }
+
+  Future<void> applyEdit(String id, String text, int ts) => _db.update(
+    'messages',
+    {'body': text, 'edited': 1, 'edited_ts': ts},
+    where: 'id=?',
+    whereArgs: [id],
+  );
+
+  Future<void> queueSideEvent(
+    String id,
+    String chatId,
+    String channel,
+    Map<String, dynamic> payload,
+  ) => _db.insert('side_outbox', {
+    'id': id,
+    'chat_id': chatId,
+    'channel': channel,
+    'payload': jsonEncode(payload),
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<List<Map<String, Object?>>> pendingSideEvents() =>
+      _db.query('side_outbox', orderBy: 'next_retry ASC');
+
+  Future<void> completeSideEvent(String id) =>
+      _db.delete('side_outbox', where: 'id=?', whereArgs: [id]);
+
+  Future<void> failSideEvent(String id, int nowMs) async {
+    final rows = await _db.query('side_outbox', where: 'id=?', whereArgs: [id]);
+    if (rows.isEmpty) return;
+    final attempts = ((rows.first['attempts'] as int?) ?? 0) + 1;
+    await _db.update(
+      'side_outbox',
+      {
+        'attempts': attempts,
+        'next_retry': nowMs + (attempts >= 7 ? 300000 : 5000 << (attempts - 1)),
+      },
+      where: 'id=?',
+      whereArgs: [id],
+    );
+  }
+
   Future<void> close() => _db.close();
 }
 
@@ -631,6 +814,10 @@ extension AppDatabaseStorage on AppDatabase {
       'media_path': m.mediaPath,
       'media_url': m.mediaUrl,
       'media_data': m.mediaData,
+      'media_key': m.mediaKey,
+      'media_iv': m.mediaIv,
+      'media_tag': m.mediaTag,
+      'media_hash': m.mediaHash,
     },
     where: 'id = ?',
     whereArgs: [m.id],
@@ -720,6 +907,15 @@ extension AppDatabaseE2ee on AppDatabase {
           'media_size': message.mediaSize,
           'media_url': message.mediaUrl,
           'media_data': message.mediaData,
+          'media_key': message.mediaKey,
+          'media_iv': message.mediaIv,
+          'media_tag': message.mediaTag,
+          'media_hash': message.mediaHash,
+          'reply_to_id': message.replyToId,
+          'reply_to_sender': message.replyToSender,
+          'reply_to_snippet': message.replyToSnippet,
+          'duration_ms': message.durationMs,
+          'peaks': message.peaks.isEmpty ? null : message.peaks.join(','),
         },
         where: 'id = ?',
         whereArgs: [message.id],

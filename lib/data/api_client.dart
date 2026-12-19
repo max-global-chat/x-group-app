@@ -261,4 +261,26 @@ class ApiClient {
       return false;
     }
   }
+
+  /// Register an FCM device token for wake-up-only push.
+  /// Best-effort: the server endpoint lands with the Firebase
+  /// project; failure never blocks chat. Token only — no content.
+  Future<bool> registerPushToken(String token, String deviceId) async {
+    try {
+      await _json(
+        _client.post(
+          Uri.parse('$baseUrl/push/register-device'),
+          headers: _headers,
+          body: jsonEncode({
+            'token': token,
+            'deviceId': deviceId,
+            'platform': 'android',
+          }),
+        ),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 }

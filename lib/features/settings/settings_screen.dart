@@ -282,8 +282,7 @@ class _DiagnosticsSectionState extends State<_DiagnosticsSection> {
           'Unread badge count: $unread\n'
           'Battery unrestricted: ${battery.label}\n'
           'Preview: ${state.showPreview ? 'on' : 'off'}\n'
-          'Push: local only — closed-app alerts need the Firebase '
-          'project (not created yet). Keep battery Unrestricted '
+          'Push: ${state.pushStatus}. Keep battery Unrestricted '
           'for X Group so alerts are not delayed.',
     );
   }

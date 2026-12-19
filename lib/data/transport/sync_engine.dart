@@ -12,6 +12,7 @@ import '../crypto/signal_crypto.dart';
 import '../group_service.dart';
 import 'blossom_client.dart';
 import 'envelope.dart';
+import 'media_crypto.dart';
 import 'mqtt_transport.dart';
 import 'nostr_event.dart';
 
@@ -81,6 +82,11 @@ class SyncEngine {
   final String? Function()? openChatId;
   bool showPreview;
   bool autoDownloadMedia;
+
+  /// Ephemeral awareness (slice 6): typing/presence/profile are
+  /// public metadata like the PWA — never message content.
+  void Function(String room, String id, String name)? onTyping;
+  void Function(String room, String id, String name)? onPresence;
   final MediaStore mediaStore;
   final BlossomClient blossom;
   final CryptoService crypto;
@@ -155,8 +161,12 @@ class SyncEngine {
       await flushOutbox();
       final rooms = await _syncRooms();
       await mqtt?.subscribeRooms(rooms);
-      for (final room in rooms.where(Rooms.isGroup)) {
+      await flushSideEvents();
+      for (final room in rooms) {
         await groups.publishPresence(room);
+        await publishProfile(room);
+      }
+      for (final room in rooms.where(Rooms.isGroup)) {
         final chat = await db.chat(room);
         if (chat?.joinState == 'waiting') {
           await groups.publishJoinRequest(room);
@@ -229,17 +239,27 @@ class SyncEngine {
       if (!await file.exists()) return false;
       String? dataUrl;
       String? url;
+      EncryptedMedia? enc;
       if (message.mediaSize <= 512 * 1024) {
+        // Inline: bytes ride inside the Signal envelope itself.
         final bytes = await file.readAsBytes();
         dataUrl =
             'data:${message.mediaType ?? 'application/octet-stream'};base64,${base64Encode(bytes)}';
       } else {
-        url = await blossom.upload(
-          file: file,
+        // Hosted: AES-256-GCM BEFORE upload (PWA protocol). Key
+        // inside the E2EE envelope; Blossom sees ciphertext only.
+        // Encryption failure = stay in outbox, never plaintext.
+        try {
+          enc = await MediaCrypto.encrypt(await file.readAsBytes());
+        } catch (_) {
+          return false;
+        }
+        url = await blossom.uploadBytes(
+          bytes: enc.bytes,
           secret: identity.secret,
-          contentType: message.mediaType ?? 'application/octet-stream',
+          contentType: 'application/octet-stream',
         );
-        if (url == null) return false; // stays in outbox, retries
+        if (url == null) return false;
       }
       object = Envelope.plainMedia(
         message: message,
@@ -248,6 +268,10 @@ class SyncEngine {
         code: p.code,
         dataUrl: dataUrl,
         url: url,
+        mediaKey: enc?.keyB64,
+        mediaIv: enc?.ivB64,
+        mediaTag: enc?.tagB64,
+        mediaHash: enc?.hashHex,
       );
     } else {
       object = Envelope.plainText(
@@ -398,7 +422,22 @@ class SyncEngine {
       case 'deletes':
         if (Rooms.isGroup(room)) await _ingestDelete(room, object);
       case 'presence':
-        if (Rooms.isGroup(room)) await groups.ingestPresence(room, object);
+        await groups.ingestPresence(room, object);
+        final pid = object['id'];
+        if (pid is String && pid != _deviceId) {
+          onPresence?.call(room, pid, (object['name'] as String?) ?? '');
+        }
+      case 'typing':
+        final tid = object['id'];
+        if (tid is String && tid.isNotEmpty && tid != _deviceId) {
+          onTyping?.call(room, tid, (object['name'] as String?) ?? 'Someone');
+        }
+      case 'profile':
+        await _ingestProfile(room, object);
+      case 'reactions':
+      case 'edits':
+      case 'pins':
+        await _ingestSideEvent(room, channel, object);
       case 'messages':
         final chat = await db.chat(room);
         if (chat != null &&
@@ -584,6 +623,15 @@ class SyncEngine {
           mediaSize: inbound.message.mediaSize,
           mediaUrl: inbound.message.mediaUrl,
           mediaData: inbound.message.mediaData,
+          mediaKey: inbound.message.mediaKey,
+          mediaIv: inbound.message.mediaIv,
+          mediaTag: inbound.message.mediaTag,
+          mediaHash: inbound.message.mediaHash,
+          durationMs: inbound.message.durationMs,
+          peaks: inbound.message.peaks,
+          replyToId: inbound.message.replyToId,
+          replyToSender: inbound.message.replyToSender,
+          replyToSnippet: inbound.message.replyToSnippet,
         ),
       );
       changed = true;
@@ -645,6 +693,194 @@ class SyncEngine {
     }
     return true;
   }
+
+  // ---- slice 6: reactions / edits / pins / typing / profile ----
+
+  int _lastTypingAt = 0;
+  int _lastProfileAt = 0;
+
+  /// Typing indicator (PWA {id,name,ts}, throttled 2s, QoS0).
+  Future<void> publishTyping(String room) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastTypingAt < 2000) return;
+    _lastTypingAt = now;
+    await mqtt?.publish(room, {
+      'id': _deviceId,
+      'name': profile().displayName,
+      'ts': now,
+    }, channel: 'typing');
+  }
+
+  /// Profile sync (PWA profile channel: public metadata only).
+  Future<void> publishProfile(String room) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastProfileAt < 60000) return;
+    _lastProfileAt = now;
+    final p = profile();
+    await mqtt?.publish(room, {
+      'id': _deviceId,
+      'name': p.displayName,
+      'code': p.code ?? '',
+      if (p.username != null) 'username': p.username,
+      if (_pubkey.isNotEmpty) 'pub': _pubkey,
+      'ts': now,
+    }, channel: 'profile');
+  }
+
+  Future<void> _ingestProfile(String room, Map<String, dynamic> o) async {
+    final id = o['id'];
+    if (id is! String || id.isEmpty || id == _deviceId || id.length > 128) {
+      return;
+    }
+    final pub = o['pub'];
+    await db.noteMemberSeen(
+      room,
+      memberId: id,
+      name: ((o['name'] as String?) ?? '').trim(),
+      username: o['username'] as String?,
+      code: o['code'] as String?,
+      pubkey: pub is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(pub)
+          ? pub
+          : null,
+    );
+    onChanged?.call();
+  }
+
+  /// Send a side event (reaction/edit/pin): apply locally first,
+  /// queue durably, publish Signal-encrypted like the PWA
+  /// publishEvent path. Offline rows flush on reconnect.
+  Future<void> sendSideEvent(
+    String room,
+    String channel,
+    Map<String, dynamic> event,
+  ) async {
+    await _applySideEvent(room, channel, event, mine: true);
+    await db.queueSideEvent(event['id'] as String, room, channel, event);
+    await flushSideEvents();
+    onChanged?.call();
+  }
+
+  Future<void> flushSideEvents() async {
+    final transport = mqtt;
+    if (transport == null || !transport.connected) return;
+    if (!crypto.isReady) await crypto.init();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (final row in await db.pendingSideEvents()) {
+      if (((row['next_retry'] as int?) ?? 0) > now) continue;
+      final room = row['chat_id'] as String;
+      final channel = row['channel'] as String;
+      Map<String, dynamic> event;
+      try {
+        event = jsonDecode(row['payload'] as String) as Map<String, dynamic>;
+      } catch (_) {
+        await db.completeSideEvent(row['id'] as String);
+        continue;
+      }
+      // Encrypted whenever possible; in an E2EE room never fall
+      // back to plaintext (PWA rejects it there anyway).
+      Map<String, dynamic> wire = event;
+      final envelope = crypto.isReady
+          ? await crypto.encryptObject(room, event)
+          : null;
+      if (envelope != null) {
+        wire = envelope;
+      } else {
+        final meta = await db.groupMetaJson(room);
+        if (meta?['e2ee'] == true) {
+          await db.failSideEvent(row['id'] as String, now);
+          continue;
+        }
+      }
+      final ok = await transport.publish(room, wire, channel: channel);
+      if (ok) {
+        await db.completeSideEvent(row['id'] as String);
+      } else {
+        await db.failSideEvent(row['id'] as String, now);
+      }
+    }
+  }
+
+  Future<void> _ingestSideEvent(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  ) async {
+    var inner = object;
+    if (object['v'] == 2 && object['enc'] == 1) {
+      final decrypted = await crypto.decryptEnvelope(room, object);
+      if (decrypted == null) {
+        final from = object['from'];
+        if (from is String) {
+          unawaited(
+            crypto.requestKeys(room, from, dist: object['dist'] as String?),
+          );
+        }
+        return;
+      }
+      if (decrypted['id'] != object['id']) return;
+      inner = decrypted;
+    } else {
+      // Plaintext side event: only in non-E2EE rooms (legacy PWA).
+      final meta = await db.groupMetaJson(room);
+      if (meta?['e2ee'] == true) return;
+    }
+    await _applySideEvent(room, channel, inner, mine: false);
+    onChanged?.call();
+  }
+
+  Future<void> _applySideEvent(
+    String room,
+    String channel,
+    Map<String, dynamic> e, {
+    required bool mine,
+  }) async {
+    final targetId = e['targetId'];
+    final byId = e['byId'];
+    if (targetId is! String || targetId.isEmpty || targetId.length > 128) {
+      return;
+    }
+    if (byId is! String || byId.isEmpty || byId.length > 128) return;
+    final ts = e['ts'] is num
+        ? (e['ts'] as num).toInt()
+        : DateTime.now().millisecondsSinceEpoch;
+    final target = await db.messageById(targetId);
+    switch (channel) {
+      case 'reactions':
+        if (target?.deleted ?? false) return;
+        final emoji = e['emoji'];
+        await db.applyReaction(
+          emoji is String && emoji.isNotEmpty
+              ? Reaction(
+                  chatId: room,
+                  targetId: targetId,
+                  byId: byId,
+                  byName: ((e['byName'] as String?) ?? 'Someone'),
+                  emoji: emoji.length > 8 ? emoji.substring(0, 8) : emoji,
+                  ts: ts,
+                )
+              : null,
+          chatId: room,
+          targetId: targetId,
+          byId: byId,
+        );
+      case 'edits':
+        // Author-only, text-only, 15-minute window (PWA rules).
+        if (target == null || target.deleted || target.hasMedia) return;
+        if (target.senderId != null && target.senderId != byId) return;
+        if (!mine && target.mine && byId != _deviceId) return;
+        if (ts - target.createdAt > 15 * 60 * 1000) return;
+        if (target.editedTs != null && ts <= target.editedTs!) return;
+        final text = e['text'];
+        if (text is! String || text.trim().isEmpty || text.length > 10000) {
+          return;
+        }
+        await db.applyEdit(targetId, text, ts);
+      case 'pins':
+        final kind = e['kind'];
+        if (kind != 'pin' && kind != 'unpin') return;
+        await db.applyPin(targetId, kind == 'pin', ts);
+    }
+  }
 }
 
 extension SyncMedia on SyncEngine {
@@ -661,7 +897,18 @@ extension SyncMedia on SyncEngine {
           dataUrl: message.mediaData!,
         );
       } else if (message.mediaUrl != null) {
-        final bytes = await blossom.download(message.mediaUrl!);
+        var bytes = await blossom.download(message.mediaUrl!);
+        if (bytes != null && message.mediaKey != null) {
+          // Hosted ciphertext: verify hash + AES-GCM decrypt on
+          // this phone. Tamper/wrong key throws -> delivery copy
+          // kept, nothing corrupt saved.
+          bytes = await MediaCrypto.decrypt(
+            bytes,
+            keyB64: message.mediaKey!,
+            ivB64: message.mediaIv ?? '',
+            hashHex: message.mediaHash,
+          );
+        }
         if (bytes != null) {
           saved = await mediaStore.saveBytes(
             chatId: message.chatId,

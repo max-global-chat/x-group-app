@@ -158,6 +158,19 @@ class Message {
     this.envelopeSkm,
     this.envelopeDist,
     this.expiresAt,
+    this.replyToId,
+    this.replyToSender,
+    this.replyToSnippet,
+    this.edited = false,
+    this.editedTs,
+    this.starred = false,
+    this.pinned = false,
+    this.durationMs = 0,
+    this.peaks = const [],
+    this.mediaKey,
+    this.mediaIv,
+    this.mediaTag,
+    this.mediaHash,
   });
 
   final String id; // client UUID = idempotency key
@@ -200,6 +213,29 @@ class Message {
   final String? mediaUrl;
   final String? mediaData;
 
+  /// Reply quote (PWA replyTo {id,sender,snippet}), edited flag,
+  /// personal star, shared pin, voice duration/waveform peaks
+  /// (40 values 4..100, PWA shape).
+  final String? replyToId;
+  final String? replyToSender;
+  final String? replyToSnippet;
+  final bool edited;
+  final int? editedTs;
+  final bool starred;
+  final bool pinned;
+  final int durationMs;
+  final List<int> peaks;
+
+  /// Hosted-media AES-256-GCM material (PWA mediaKey/mediaIv/
+  /// mediaTag/mediaHash). Travels ONLY inside the E2EE envelope;
+  /// cleared from SQLite once the plaintext is on this phone.
+  final String? mediaKey;
+  final String? mediaIv;
+  final String? mediaTag;
+  final String? mediaHash;
+  bool get isVoice =>
+      (mediaType?.startsWith('audio/') ?? false) || durationMs > 0;
+
   bool get hasMedia => mediaName != null;
   bool get mediaOnDevice => mediaPath != null;
   bool get isImage =>
@@ -231,6 +267,19 @@ class Message {
     'envelope_skm': envelopeSkm,
     'envelope_dist': envelopeDist,
     'expires_at': expiresAt,
+    'reply_to_id': replyToId,
+    'reply_to_sender': replyToSender,
+    'reply_to_snippet': replyToSnippet,
+    'edited': edited ? 1 : 0,
+    'edited_ts': editedTs,
+    'starred': starred ? 1 : 0,
+    'pinned': pinned ? 1 : 0,
+    'duration_ms': durationMs,
+    'peaks': peaks.isEmpty ? null : peaks.join(','),
+    'media_key': mediaKey,
+    'media_iv': mediaIv,
+    'media_tag': mediaTag,
+    'media_hash': mediaHash,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -255,6 +304,23 @@ class Message {
     envelopeSkm: m['envelope_skm'] as String?,
     envelopeDist: m['envelope_dist'] as String?,
     expiresAt: m['expires_at'] as int?,
+    replyToId: m['reply_to_id'] as String?,
+    replyToSender: m['reply_to_sender'] as String?,
+    replyToSnippet: m['reply_to_snippet'] as String?,
+    edited: ((m['edited'] as int?) ?? 0) == 1,
+    editedTs: m['edited_ts'] as int?,
+    starred: ((m['starred'] as int?) ?? 0) == 1,
+    pinned: ((m['pinned'] as int?) ?? 0) == 1,
+    durationMs: (m['duration_ms'] as int?) ?? 0,
+    peaks: ((m['peaks'] as String?) ?? '')
+        .split(',')
+        .where((e) => e.isNotEmpty)
+        .map((e) => int.tryParse(e) ?? 0)
+        .toList(),
+    mediaKey: m['media_key'] as String?,
+    mediaIv: m['media_iv'] as String?,
+    mediaTag: m['media_tag'] as String?,
+    mediaHash: m['media_hash'] as String?,
   );
 
   Message copyWith({
@@ -262,11 +328,16 @@ class Message {
     String? mediaUrl,
     String? mediaData,
     bool clearDelivery = false,
+    String? body,
+    bool? starred,
+    bool? pinned,
+    bool? edited,
+    int? editedTs,
   }) => Message(
     id: id,
     chatId: chatId,
     sender: sender,
-    body: body,
+    body: body ?? this.body,
     createdAt: createdAt,
     mine: mine,
     status: status,
@@ -284,7 +355,38 @@ class Message {
     envelopeSkm: envelopeSkm,
     envelopeDist: envelopeDist,
     expiresAt: expiresAt,
+    replyToId: replyToId,
+    replyToSender: replyToSender,
+    replyToSnippet: replyToSnippet,
+    edited: edited ?? this.edited,
+    editedTs: editedTs ?? this.editedTs,
+    starred: starred ?? this.starred,
+    pinned: pinned ?? this.pinned,
+    durationMs: durationMs,
+    peaks: peaks,
+    mediaKey: clearDelivery ? null : mediaKey,
+    mediaIv: clearDelivery ? null : mediaIv,
+    mediaTag: clearDelivery ? null : mediaTag,
+    mediaHash: clearDelivery ? null : mediaHash,
   );
+}
+
+/// One reaction on a message (PWA reactions[targetId][byId]).
+class Reaction {
+  const Reaction({
+    required this.chatId,
+    required this.targetId,
+    required this.byId,
+    required this.byName,
+    required this.emoji,
+    required this.ts,
+  });
+  final String chatId;
+  final String targetId;
+  final String byId;
+  final String byName;
+  final String emoji;
+  final int ts;
 }
 
 class Person {

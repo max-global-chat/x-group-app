@@ -29,6 +29,36 @@ abstract final class Envelope {
     return exp;
   }
 
+  static String? _cleanB64(Object? v, int maxLen) =>
+      v is String &&
+          v.isNotEmpty &&
+          v.length <= maxLen &&
+          RegExp(r'^[A-Za-z0-9+/=]+$').hasMatch(v)
+      ? v
+      : null;
+
+  static List<int> _cleanPeaks(Object? v) {
+    if (v is! List) return const [];
+    return v
+        .take(64)
+        .whereType<num>()
+        .map((e) => e.round().clamp(0, 100))
+        .toList();
+  }
+
+  static String? _replyField(Map raw, String key) {
+    final r = raw['replyTo'];
+    if (r is! Map) return null;
+    final v = r[key];
+    if (v is! String || v.isEmpty) return null;
+    final max = key == 'snippet'
+        ? 240
+        : key == 'sender'
+        ? 60
+        : 128;
+    return v.length > max ? v.substring(0, max) : v;
+  }
+
   static Map<String, dynamic> plainText({
     required Message message,
     required String fromId,
@@ -49,6 +79,12 @@ abstract final class Envelope {
     'ts': message.createdAt,
     '_room': message.chatId,
     'expiresAt': ?message.expiresAt,
+    if (message.replyToId != null)
+      'replyTo': {
+        'id': message.replyToId,
+        'sender': message.replyToSender ?? '',
+        'snippet': message.replyToSnippet ?? '',
+      },
   };
 
   /// Media object, PWA-shaped: small files inline as data URL,
@@ -61,10 +97,20 @@ abstract final class Envelope {
     String? code,
     String? dataUrl,
     String? url,
+    String? mediaKey,
+    String? mediaIv,
+    String? mediaTag,
+    String? mediaHash,
   }) => {
     'v': 1,
     'id': message.id,
-    'type': message.isImage ? 'image' : 'file',
+    'type': message.isVoice
+        ? 'audio'
+        : message.isImage
+        ? 'image'
+        : (message.mediaType?.startsWith('video/') ?? false)
+        ? 'video'
+        : 'file',
     'text': message.body,
     'fromId': fromId,
     'name': name,
@@ -77,6 +123,20 @@ abstract final class Envelope {
     'fileSize': message.mediaSize,
     'data': ?dataUrl,
     'url': ?url,
+    // Hosted-media AES-256-GCM material (PWA fields); this object
+    // is Signal-encrypted before leaving the phone.
+    'mediaKey': ?mediaKey,
+    'mediaIv': ?mediaIv,
+    'mediaTag': ?mediaTag,
+    'mediaHash': ?mediaHash,
+    if (message.durationMs > 0) 'duration': message.durationMs / 1000,
+    if (message.peaks.isNotEmpty) 'peaks': message.peaks,
+    if (message.replyToId != null)
+      'replyTo': {
+        'id': message.replyToId,
+        'sender': message.replyToSender ?? '',
+        'snippet': message.replyToSnippet ?? '',
+      },
     'expiresAt': ?message.expiresAt,
   };
 
@@ -205,6 +265,22 @@ abstract final class Envelope {
             : 0,
         mediaUrl: isMedia ? raw['url'] as String? : null,
         mediaData: isMedia ? raw['data'] as String? : null,
+        mediaKey: isMedia ? _cleanB64(raw['mediaKey'], 44) : null,
+        mediaIv: isMedia ? _cleanB64(raw['mediaIv'], 16) : null,
+        mediaTag: isMedia ? _cleanB64(raw['mediaTag'], 24) : null,
+        mediaHash:
+            isMedia &&
+                raw['mediaHash'] is String &&
+                RegExp(r'^[0-9a-f]{64}$').hasMatch(raw['mediaHash'] as String)
+            ? raw['mediaHash'] as String
+            : null,
+        durationMs: raw['duration'] is num
+            ? ((raw['duration'] as num) * 1000).round().clamp(0, 3600000)
+            : 0,
+        peaks: _cleanPeaks(raw['peaks']),
+        replyToId: _replyField(raw, 'id'),
+        replyToSender: _replyField(raw, 'sender'),
+        replyToSnippet: _replyField(raw, 'snippet'),
         expiresAt: _validExpiresAt(raw['expiresAt'], ts),
       ),
       ownEcho: own,

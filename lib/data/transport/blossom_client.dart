@@ -23,8 +23,20 @@ class BlossomClient {
     required File file,
     required List<int> secret,
     required String contentType,
+  }) async => uploadBytes(
+    bytes: await file.readAsBytes(),
+    secret: secret,
+    contentType: contentType,
+  );
+
+  /// Upload raw bytes (already AES-GCM ciphertext for hosted
+  /// media). Content-Type is generic for ciphertext so hosts and
+  /// observers learn nothing about the real file type.
+  Future<String?> uploadBytes({
+    required List<int> bytes,
+    required List<int> secret,
+    required String contentType,
   }) async {
-    final bytes = await file.readAsBytes();
     final hash = await Sha256().hash(bytes);
     final hex = hash.bytes
         .map((b) => b.toRadixString(16).padLeft(2, '0'))

@@ -38,6 +38,11 @@ const mqttChannels = [
   'joinreq',
   'deletes',
   'presence',
+  'typing',
+  'profile',
+  'reactions',
+  'edits',
+  'pins',
   'keybundle',
   'keydist',
   'keyreq',
@@ -157,7 +162,7 @@ class MqttClientTransport implements MqttTransport {
       for (final channel in mqttChannels) {
         client.subscribe(
           '$room/$channel',
-          channel == 'meta' || channel == 'presence'
+          const {'meta', 'presence', 'typing', 'profile'}.contains(channel)
               ? MqttQos.atMostOnce
               : MqttQos.atLeastOnce,
         );
@@ -184,7 +189,7 @@ class MqttClientTransport implements MqttTransport {
     final builder = MqttClientPayloadBuilder()..addString(jsonEncode(object));
     final payload = builder.payload;
     if (payload == null) return false;
-    if (channel == 'meta' || channel == 'presence') {
+    if (const {'meta', 'presence', 'typing', 'profile'}.contains(channel)) {
       // PWA publishes meta retained at QoS 0; no PUBACK to await.
       client.publishMessage(
         '$room/$channel',

@@ -12,6 +12,7 @@ import '../data/media_store.dart';
 import '../data/models.dart';
 import '../data/permission_service.dart';
 import '../data/notification_service.dart';
+import '../data/fcm_service.dart';
 import '../data/transport/mqtt_transport.dart';
 import '../data/transport/nostr_event.dart';
 import '../data/transport/sync_engine.dart';
@@ -67,6 +68,33 @@ class AppState extends ChangeNotifier {
   bool autoDownloadMedia = true;
   bool ready = false;
 
+  /// Slice 6 awareness: room -> (id -> (name, expiryMs)).
+  final Map<String, Map<String, (String, int)>> _typers = {};
+  final Map<String, Map<String, int>> _online = {};
+  FcmPushService? push;
+
+  List<String> typingNames(String room) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final map = _typers[room] ?? const {};
+    return map.values
+        .where((v) => v.$2 > now)
+        .map((v) => v.$1)
+        .take(3)
+        .toList();
+  }
+
+  int onlineCount(String room) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return (_online[room] ?? const {}).values
+        .where((t) => now - t < 90000)
+        .length;
+  }
+
+  bool get pushConfigured => push?.configured ?? false;
+  String get pushStatus =>
+      push?.transportName ??
+      'Local only — closed-app push needs the Firebase project';
+
   Future<void> bootstrap() async {
     await identity.ensureIdentity();
     profile = Profile(
@@ -103,7 +131,30 @@ class AppState extends ChangeNotifier {
         autoDownloadMedia: autoDownloadMedia,
         groupService: groups,
       );
+      sync!.onTyping = (room, id, name) {
+        (_typers[room] ??= {})[id] = (
+          name,
+          DateTime.now().millisecondsSinceEpoch + 4000,
+        );
+        notifyListeners();
+      };
+      sync!.onPresence = (room, id, name) {
+        (_online[room] ??= {})[id] = DateTime.now().millisecondsSinceEpoch;
+        notifyListeners();
+      };
       unawaited(sync!.start());
+      // FCM scaffold: live only when google-services.json exists;
+      // wake = pull ciphertext, decrypt on-device, notify locally.
+      push = FcmPushService(
+        api: api,
+        deviceId: () => identity.deviceId ?? '',
+        onWake: (room) async {
+          if (room != null) await sync?.pullRoom(room);
+          await sync?.syncNow();
+          await reloadChats();
+        },
+      );
+      unawaited(push!.tryInit().then((_) => notifyListeners()));
     }
   }
 
@@ -144,6 +195,9 @@ class AppState extends ChangeNotifier {
     required String? mimeType,
     required int size,
     String caption = '',
+    Message? replyTo,
+    int durationMs = 0,
+    List<int> peaks = const [],
   }) async {
     await _requireCanSend(chat);
     final id = Ids.newId('msg');
@@ -171,6 +225,11 @@ class AppState extends ChangeNotifier {
       mediaName: fileName,
       mediaType: mimeType,
       mediaSize: size,
+      durationMs: durationMs,
+      peaks: peaks,
+      replyToId: replyTo?.id,
+      replyToSender: replyTo?.sender,
+      replyToSnippet: replyTo == null ? null : snippetOf(replyTo),
     );
     if (chat.kind == ChatKind.saved) {
       await db.insertIncoming(message, countUnread: false);
@@ -394,7 +453,7 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<Message> sendText(Chat chat, String text) async {
+  Future<Message> sendText(Chat chat, String text, {Message? replyTo}) async {
     await _requireCanSend(chat);
     final message = Message(
       id: Ids.newId('msg'),
@@ -410,6 +469,9 @@ class AppState extends ChangeNotifier {
       status: chat.kind == ChatKind.saved
           ? MessageStatus.sent
           : MessageStatus.pending,
+      replyToId: replyTo?.id,
+      replyToSender: replyTo?.sender,
+      replyToSnippet: replyTo == null ? null : snippetOf(replyTo),
     );
     if (chat.kind == ChatKind.saved) {
       await db.insertIncoming(message, countUnread: false);
@@ -452,6 +514,115 @@ class AppState extends ChangeNotifier {
     showPreview = value;
     sync?.showPreview = value;
     await db.setSetting('show_preview', value ? '1' : '0');
+    notifyListeners();
+  }
+
+  static String snippetOf(Message m) {
+    final text = m.deleted
+        ? 'This message was deleted'
+        : m.body.isNotEmpty
+        ? m.body
+        : m.isVoice
+        ? '🎤 Voice note'
+        : m.hasMedia
+        ? '📎 ${m.mediaName ?? 'File'}'
+        : 'Message';
+    return text.length > 240 ? text.substring(0, 240) : text;
+  }
+
+  Future<List<Reaction>> reactions(String chatId) => db.reactionsFor(chatId);
+  Future<List<Message>> pinned(String chatId) => db.pinnedMessages(chatId);
+  Future<List<Message>> starred() => db.starredMessages();
+
+  void notifyTyping(String chatId) =>
+      unawaited(sync?.publishTyping(chatId) ?? Future.value());
+
+  /// Toggle my reaction (PWA toggleReaction semantics).
+  Future<void> toggleReaction(Chat chat, Message message, String emoji) async {
+    final mine = (await db.reactionsFor(chat.id))
+        .where((r) => r.targetId == message.id && r.byId == identity.deviceId)
+        .firstOrNull;
+    final event = {
+      'kind': 'reaction',
+      'v': 1,
+      'id': 'r_${Ids.newId('x').substring(2)}',
+      'targetId': message.id,
+      'emoji': (mine?.emoji == emoji) ? null : emoji,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'reactions', event);
+    } else {
+      await db.applyReaction(
+        event['emoji'] == null
+            ? null
+            : Reaction(
+                chatId: chat.id,
+                targetId: message.id,
+                byId: identity.deviceId ?? '',
+                byName: profile.displayName,
+                emoji: emoji,
+                ts: event['ts'] as int,
+              ),
+        chatId: chat.id,
+        targetId: message.id,
+        byId: identity.deviceId ?? '',
+      );
+    }
+    notifyListeners();
+  }
+
+  Future<void> editMessage(Chat chat, Message message, String text) async {
+    final trimmed = text.trim();
+    if (!message.mine || message.hasMedia || trimmed.isEmpty) return;
+    if (DateTime.now().millisecondsSinceEpoch - message.createdAt >
+        15 * 60 * 1000) {
+      throw StateError('Messages can be edited for 15 minutes.');
+    }
+    final event = {
+      'kind': 'edit',
+      'v': 1,
+      'id': 'e_${Ids.newId('x').substring(2)}',
+      'targetId': message.id,
+      'text': trimmed,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'edits', event);
+    } else {
+      await db.applyEdit(message.id, trimmed, event['ts'] as int);
+    }
+    notifyListeners();
+  }
+
+  Future<void> toggleStar(Message message) async {
+    await db.setStarred(message.id, !message.starred);
+    notifyListeners();
+  }
+
+  /// Shared pin, max 3 per chat on send (WhatsApp/PWA PIN_MAX).
+  Future<void> togglePin(Chat chat, Message message) async {
+    if (!message.pinned && (await db.pinnedMessages(chat.id)).length >= 3) {
+      throw StateError('Only 3 messages can be pinned. Unpin one first.');
+    }
+    final event = {
+      'kind': message.pinned ? 'unpin' : 'pin',
+      'v': 1,
+      'id': 'p_${Ids.newId('x').substring(2)}',
+      'targetId': message.id,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'pins', event);
+    } else {
+      await db.applyPin(message.id, !message.pinned, event['ts'] as int);
+    }
     notifyListeners();
   }
 
