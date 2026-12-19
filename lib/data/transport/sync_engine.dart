@@ -129,16 +129,19 @@ class SyncEngine {
     var remaining = legs.length;
     for (final leg in legs) {
       unawaited(
-        leg.then((ok) {
-          if (ok && !completer.isCompleted) completer.complete(true);
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }, onError: (_) {
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }),
+        leg.then(
+          (ok) {
+            if (ok && !completer.isCompleted) completer.complete(true);
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+          onError: (_) {
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+        ),
       );
     }
     return completer.future;
@@ -316,7 +319,14 @@ class SyncEngine {
   Future<bool> _publish(Message message) async {
     final p = profile();
     Map<String, dynamic> object;
-    if (message.hasMedia && message.mediaPath != null) {
+    if (message.isSticker && message.mediaPath == null) {
+      object = Envelope.plainSticker(
+        message: message,
+        fromId: _deviceId,
+        name: p.displayName,
+        code: p.code,
+      );
+    } else if (message.hasMedia && message.mediaPath != null) {
       final file = File(message.mediaPath!);
       if (!await file.exists()) return false;
       String? dataUrl;
@@ -398,10 +408,18 @@ class SyncEngine {
             'group': '',
             'kind': message.isPoll
                 ? 'poll'
+                : message.isSticker
+                ? 'sticker'
+                : message.isGif
+                ? 'gif'
                 : message.hasMedia
                 ? (message.isImage ? 'photo' : 'file')
                 : 'text',
-            'text': message.hasMedia
+            'text': message.isSticker
+                ? 'Sticker'
+                : message.isGif
+                ? 'GIF'
+                : message.hasMedia
                 ? (message.mediaName ?? 'File')
                 : (message.body.length > 120
                       ? message.body.substring(0, 120)
@@ -569,11 +587,7 @@ class SyncEngine {
           final from = object['from'];
           if (from is String) {
             unawaited(
-              crypto.requestKeys(
-                room,
-                from,
-                dist: object['dist'] as String?,
-              ),
+              crypto.requestKeys(room, from, dist: object['dist'] as String?),
             );
           }
         }
@@ -809,7 +823,9 @@ class SyncEngine {
 
   String get cryptoDiagnostics {
     final c = crypto;
-    final extra = c is SignalCrypto ? c.diagnostics : 'crypto: ready=${c.isReady}';
+    final extra = c is SignalCrypto
+        ? c.diagnostics
+        : 'crypto: ready=${c.isReady}';
     return 'Locked messages: $lastLockedCount'
         '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
         '$extra';
@@ -878,6 +894,10 @@ class SyncEngine {
           replyToId: inbound.message.replyToId,
           replyToSender: inbound.message.replyToSender,
           replyToSnippet: inbound.message.replyToSnippet,
+          stickerId: inbound.message.stickerId,
+          forwardFromName: inbound.message.forwardFromName,
+          forwardCount: inbound.message.forwardCount,
+          poll: inbound.message.poll,
         ),
       );
       changed = true;

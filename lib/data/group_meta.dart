@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'scale_policy.dart';
 import 'transport/nostr_event.dart';
 
 /// Group meta protocol — byte-compatible with the PWA
@@ -369,8 +370,14 @@ class GroupSafety {
     final safety = GroupSafety(raw);
     raw['approveJoin'] = safety.approveJoin;
     raw['approveSince'] = safety.approveJoin ? safety.approveSince : 0;
-    raw['approved'] = cleanDecisions(raw['approved'], 5000);
-    raw['declined'] = cleanDecisions(raw['declined'], 500);
+    raw['approved'] = cleanDecisions(
+      raw['approved'],
+      GroupScale.maxExplicitDecisions,
+    );
+    raw['declined'] = cleanDecisions(
+      raw['declined'],
+      GroupScale.maxExplicitDeclines,
+    );
     safety._resolveOverlap();
     return safety;
   }
@@ -381,8 +388,10 @@ class GroupSafety {
     return v is num && v.isFinite && v > 0 ? GroupMetaProtocol.clock(v, 0) : 0;
   }
 
-  List<List<dynamic>> get approved => cleanDecisions(raw['approved'], 5000);
-  List<List<dynamic>> get declined => cleanDecisions(raw['declined'], 500);
+  List<List<dynamic>> get approved =>
+      cleanDecisions(raw['approved'], GroupScale.maxExplicitDecisions);
+  List<List<dynamic>> get declined =>
+      cleanDecisions(raw['declined'], GroupScale.maxExplicitDeclines);
 
   static List<List<dynamic>> cleanDecisions(Object? value, int cap) {
     final byId = <String, (int, String)>{};
@@ -421,13 +430,31 @@ class GroupSafety {
   }
 
   void _resolveOverlap() {
-    final approvedAt = {for (final e in approved) e[0] as String: e[1] as int};
-    final declinedAt = {for (final e in declined) e[0] as String: e[1] as int};
-    raw['approved'] = approved
-        .where((e) => (declinedAt[e[0]] ?? 0) <= (e[1] as int))
+    // Operate on the raw lists directly: the approved/declined
+    // getters re-clean+sort on every access, which made decide()
+    // O(n^2 log n) over a join queue.
+    List<List<dynamic>> rawList(String key) {
+      final v = raw[key];
+      if (v is! List) return const [];
+      return [
+        for (final e in v)
+          if (e is List && e.length >= 2) e,
+      ];
+    }
+
+    final approvedList = rawList('approved');
+    final declinedList = rawList('declined');
+    final approvedAt = {
+      for (final e in approvedList) e[0] as String: (e[1] as num).toInt(),
+    };
+    final declinedAt = {
+      for (final e in declinedList) e[0] as String: (e[1] as num).toInt(),
+    };
+    raw['approved'] = approvedList
+        .where((e) => (declinedAt[e[0]] ?? 0) <= (e[1] as num).toInt())
         .toList();
-    raw['declined'] = declined
-        .where((e) => (approvedAt[e[0]] ?? 0) < (e[1] as int))
+    raw['declined'] = declinedList
+        .where((e) => (approvedAt[e[0]] ?? 0) < (e[1] as num).toInt())
         .toList();
   }
 
@@ -435,8 +462,14 @@ class GroupSafety {
   /// admins): per-id latest wins. Returns true when changed.
   bool mergeDecisionsFrom(GroupSafety other) {
     final before = jsonEncode([approved, declined]);
-    raw['approved'] = cleanDecisions([...approved, ...other.approved], 5000);
-    raw['declined'] = cleanDecisions([...declined, ...other.declined], 500);
+    raw['approved'] = cleanDecisions([
+      ...approved,
+      ...other.approved,
+    ], GroupScale.maxExplicitDecisions);
+    raw['declined'] = cleanDecisions([
+      ...declined,
+      ...other.declined,
+    ], GroupScale.maxExplicitDeclines);
     _resolveOverlap();
     return jsonEncode([approved, declined]) != before;
   }
@@ -458,11 +491,26 @@ class GroupSafety {
 
   /// approved | waiting | declined for [id] (admins always pass;
   /// caller checks admin first, as the PWA does).
-  String stateFor(String id) {
+  ///
+  /// Epoch grandfathering (scale): [memberSinceMs] is when this
+  /// device first saw the member (or, for self, when the group
+  /// was joined locally). Someone who was already a member when
+  /// approval was switched on ([approveSince]) is approved
+  /// without being enumerated in meta — enumerating 100k ids
+  /// would make every meta publish megabytes. An explicit
+  /// decline after the epoch still wins. Unknown member-since
+  /// (0) is NOT grandfathered for peers; callers pass a real
+  /// first-seen/join time or rely on the explicit list.
+  String stateFor(String id, {int memberSinceMs = 0}) {
     if (!approveJoin) return 'approved';
     final d = decisionFor(id);
     if (d.approvedAt > 0 && d.approvedAt >= d.declinedAt) return 'approved';
     if (d.declinedAt > d.approvedAt) return 'declined';
+    if (approveSince > 0 &&
+        memberSinceMs > 0 &&
+        memberSinceMs <= approveSince) {
+      return 'approved';
+    }
     return 'waiting';
   }
 
@@ -478,14 +526,32 @@ class GroupSafety {
     String pub = '',
     required int nowMs,
   }) {
-    final list = approve ? approved : declined;
-    list.removeWhere((e) => e[0] == id);
-    list.add(pub.isEmpty ? <dynamic>[id, nowMs] : <dynamic>[id, nowMs, pub]);
-    raw[approve ? 'approved' : 'declined'] = cleanDecisions(
-      list,
-      approve ? 5000 : 500,
-    );
-    _resolveOverlap();
+    final key = approve ? 'approved' : 'declined';
+    final cap = approve
+        ? GroupScale.maxExplicitDecisions
+        : GroupScale.maxExplicitDeclines;
+    final entry = pub.isEmpty
+        ? <dynamic>[id, nowMs]
+        : <dynamic>[id, nowMs, pub];
+    // Fast path: raw list is already clean (fromMeta/decide keep
+    // it so) and this is a fresh id under the cap — append after
+    // an O(n) scan instead of re-cleaning/sorting the whole list
+    // per decision (an admin working a join queue in a mega
+    // group decides hundreds of times).
+    final rawList = raw[key];
+    if (rawList is List &&
+        rawList.length < cap &&
+        !rawList.any((e) => e is List && e.isNotEmpty && e[0] == id)) {
+      raw[key] = [...rawList, entry];
+    } else {
+      final list = approve ? approved : declined;
+      list.removeWhere((e) => e[0] == id);
+      list.add(entry);
+      raw[key] = cleanDecisions(list, cap);
+    }
+    // Overlap only possible when the opposite list is non-empty.
+    final opposite = raw[approve ? 'declined' : 'approved'];
+    if (opposite is List && opposite.isNotEmpty) _resolveOverlap();
   }
 
   Map<String, dynamic> toJson() => raw;

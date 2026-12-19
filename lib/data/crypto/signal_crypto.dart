@@ -9,6 +9,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../database.dart';
 import '../identity_service.dart';
+import '../scale_policy.dart';
 import '../transport/nostr_event.dart';
 import 'signal_stores.dart';
 
@@ -81,6 +82,12 @@ class SignalCrypto implements CryptoService {
       '${lastDecryptError != null ? ', last decrypt error: $lastDecryptError' : ''}';
   final Map<String, int> _lastKeyReqAt = {};
   final Map<String, Timer> _joinRotateTimers = {};
+  final Map<String, Timer> _distBatchTimers = {};
+  final Map<String, int> _memberTouchedAt = {};
+  final RateLimiter _keyReqAnswerLimiter = RateLimiter(
+    maxEvents: GroupScale.keyReqAnswersPerMinute,
+    windowMs: 60 * 1000,
+  );
 
   Future<void> _queue = Future.value();
 
@@ -526,6 +533,9 @@ class SignalCrypto implements CryptoService {
     }
   }
 
+  /// All known member pubkeys, most-recently-active first.
+  /// Legacy/small-group callers; hot paths use the batched
+  /// pending-distribution query instead of materialising 100k.
   @override
   Future<List<String>> knownMembers(String room) async {
     final rows = await _raw.query(
@@ -533,8 +543,111 @@ class SignalCrypto implements CryptoService {
       columns: ['pubkey'],
       where: 'room = ?',
       whereArgs: [room],
+      orderBy: 'last_seen DESC',
     );
     return rows.map((r) => r['pubkey']! as String).toList();
+  }
+
+  Future<int> knownMemberCount(String room) async {
+    final rows = await _raw.rawQuery(
+      'SELECT COUNT(*) AS n FROM signal_room_members WHERE room = ?',
+      [room],
+    );
+    return (rows.first['n'] as int?) ?? 0;
+  }
+
+  Future<bool> _isRoomMember(String room, String pub) async {
+    final rows = await _raw.query(
+      'signal_room_members',
+      columns: ['pubkey'],
+      where: 'room = ? AND pubkey = ?',
+      whereArgs: [room, pub],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
+  /// Record member activity (throttled to one write/hour/member)
+  /// so the active-first distribution window reflects people who
+  /// actually message, not only bundle republishes.
+  Future<void> _touchRoomMember(String room, String pub) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final key = '$room|$pub';
+    if (now - (_memberTouchedAt[key] ?? 0) < 60 * 60 * 1000) return;
+    if (_memberTouchedAt.length > 5000) _memberTouchedAt.clear();
+    _memberTouchedAt[key] = now;
+    await _raw.update(
+      'signal_room_members',
+      {'last_seen': now},
+      where: 'room = ? AND pubkey = ?',
+      whereArgs: [room, pub],
+    );
+  }
+
+  /// Members who do not yet hold [dist], most-recently-active
+  /// first, one batch. This indexed anti-join replaces the old
+  /// "loop every member, one DB query each, on every send".
+  Future<List<String>> _pendingDistribution(
+    String room,
+    String dist, {
+    int limit = GroupScale.keyDistBatchSize,
+    int? activeSinceMs,
+  }) async {
+    final rows = await _raw.rawQuery(
+      'SELECT m.pubkey AS pubkey FROM signal_room_members m '
+      'LEFT JOIN signal_dist_sent s '
+      'ON s.room = m.room AND s.pubkey = m.pubkey AND s.dist = ? '
+      'WHERE m.room = ? AND s.pubkey IS NULL '
+      '${activeSinceMs == null ? '' : 'AND m.last_seen >= ? '}'
+      'ORDER BY m.last_seen DESC LIMIT ?',
+      [dist, room, ?activeSinceMs, limit],
+    );
+    return rows.map((r) => r['pubkey']! as String).toList();
+  }
+
+  /// Distribute the current sender key to one batch of pending
+  /// members (active first). Returns how many were attempted.
+  /// Remaining active members continue in background batches;
+  /// inactive members are NOT chased — they pull lazily with a
+  /// key request when they return, which is what makes rotation
+  /// O(active) instead of O(members) at 100k.
+  Future<int> _fanOutDistribution(String room) async {
+    await _createDistribution(room);
+    final st = await _roomKey(room);
+    if (st.dist == null) return 0;
+    final activeSince =
+        DateTime.now().millisecondsSinceEpoch -
+        GroupScale.keyDistActiveWindowMs;
+    // DMs: the peer is the room — always distribute, activity
+    // window or not.
+    final pending = await _pendingDistribution(
+      room,
+      st.dist!,
+      activeSinceMs: Rooms.isDm(room) ? null : activeSince,
+    );
+    var attempted = 0;
+    for (final pub in pending) {
+      if (!_dmEligible(room, pub)) continue;
+      attempted++;
+      try {
+        await _sendDistributionTo(room, pub);
+      } catch (_) {}
+    }
+    if (pending.length >= GroupScale.keyDistBatchSize) {
+      _scheduleDistBatch(room);
+    }
+    return attempted;
+  }
+
+  void _scheduleDistBatch(String room) {
+    if (_distBatchTimers.containsKey(room)) return;
+    _distBatchTimers[room] = Timer(
+      const Duration(milliseconds: GroupScale.keyDistBatchPauseMs),
+      () {
+        _distBatchTimers.remove(room);
+        unawaited(_serialized(() => _fanOutDistribution(room)));
+      },
+    );
   }
 
   // ------------------------------------------------------- room key state
@@ -677,12 +790,10 @@ class SignalCrypto implements CryptoService {
         prevTs: DateTime.now().millisecondsSinceEpoch,
       );
       await _createDistribution(room);
-      for (final pub in await knownMembers(room)) {
-        if (_dmEligible(room, pub)) {
-          await _sendDistributionTo(room, pub);
-          if (!await _isKnown(room, pub)) await _sendArchiveTo(room, pub);
-        }
-      }
+      // Batched, active-first (see _fanOutDistribution). Archive
+      // for full history is served per-member on bundle/keyreq,
+      // not blasted to the whole roster on every rotation.
+      await _fanOutDistribution(room);
       return true;
     } catch (_) {
       return false;
@@ -691,10 +802,19 @@ class SignalCrypto implements CryptoService {
 
   void _scheduleJoinRotate(String room) {
     if (_joinRotateTimers.containsKey(room)) return;
-    _joinRotateTimers[room] = Timer(const Duration(seconds: 5), () {
-      _joinRotateTimers.remove(room);
-      unawaited(_serialized(() => _rotate(room)));
-    });
+    // Coalesce window grows with group size: every member
+    // rotating on every join is O(n^2) in a join storm.
+    unawaited(() async {
+      final known = await knownMemberCount(room);
+      if (_joinRotateTimers.containsKey(room)) return;
+      _joinRotateTimers[room] = Timer(
+        Duration(milliseconds: GroupScale.joinRotateCoalesceMs(known)),
+        () {
+          _joinRotateTimers.remove(room);
+          unawaited(_serialized(() => _rotate(room)));
+        },
+      );
+    }());
   }
 
   /// Test/maintenance hook: rotate now instead of after debounce.
@@ -1017,13 +1137,21 @@ class SignalCrypto implements CryptoService {
 
     await _publishBundle(room);
     final bundle = await _bundleFor(from);
-    final members = await knownMembers(room);
     final plausible =
         bundle != null &&
-        (members.contains(from) ||
+        (await _isRoomMember(room, from) ||
             Rooms.isDm(room) ||
             await _isKnown(room, from));
     if (!plausible) return 'bundle-only';
+    // Global answer budget: one phone must not become a key
+    // server for a 100k join storm. Requesters retry with
+    // backoff; DMs (one peer) are exempt.
+    if (!Rooms.isDm(room) &&
+        !_keyReqAnswerLimiter.tryAcquire(
+          DateTime.now().millisecondsSinceEpoch,
+        )) {
+      return 'rate-limited';
+    }
 
     await _resetSession(from); // answer as a prekey message (PWA heal)
     final st = await _roomKey(room);
@@ -1075,14 +1203,11 @@ class SignalCrypto implements CryptoService {
         st = await _roomKey(room);
       }
       if (st.dist == null) return null;
-      // Fan this room's sender key out before the ciphertext.
-      for (final pub in await knownMembers(room)) {
-        if (_dmEligible(room, pub)) {
-          try {
-            await _sendDistributionTo(room, pub);
-          } catch (_) {}
-        }
-      }
+      // Fan this room's sender key out before the ciphertext:
+      // one active-first batch synchronously (the whole group
+      // when small), the rest in background / lazily on keyreq.
+      // The old loop was O(members) DB queries per message.
+      await _fanOutDistribution(room);
       final plaintext = utf8.encode(jsonEncode(object));
       final ct = await _groupCipher.encrypt(_myAddr, st.dist!, plaintext);
       // Sender-key record was persisted by the store before encrypt
@@ -1138,6 +1263,7 @@ class SignalCrypto implements CryptoService {
       if (decoded is! Map<String, dynamic>) return null;
       final innerRoom = decoded['_room'];
       if (innerRoom != null && innerRoom != room) return null;
+      await _touchRoomMember(room, from);
       return decoded;
     } catch (e) {
       // Reason class only (e.g. no sender key yet vs bad MAC):
@@ -1152,5 +1278,9 @@ class SignalCrypto implements CryptoService {
       timer.cancel();
     }
     _joinRotateTimers.clear();
+    for (final timer in _distBatchTimers.values) {
+      timer.cancel();
+    }
+    _distBatchTimers.clear();
   }
 }

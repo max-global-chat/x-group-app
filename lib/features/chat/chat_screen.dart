@@ -15,6 +15,7 @@ import '../../data/models.dart';
 import '../../data/group_meta.dart';
 import '../../data/image_compressor.dart';
 import '../../data/permission_service.dart';
+import '../../data/stickers.dart';
 import '../../data/voice_service.dart';
 import '../group/group_avatar.dart';
 import '../group/group_info_screen.dart';
@@ -137,6 +138,20 @@ class _ChatScreenState extends State<ChatScreen> {
               onTap: () => Navigator.pop(context, 'media'),
             ),
             ListTile(
+              leading: const Icon(Icons.gif_box),
+              title: const Text('GIF'),
+              subtitle: const Text(
+                'Animated GIF from this phone — sent as-is, '
+                'never compressed to a still photo',
+              ),
+              onTap: () => Navigator.pop(context, 'gif'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.emoji_emotions),
+              title: const Text('Sticker'),
+              onTap: () => Navigator.pop(context, 'sticker'),
+            ),
+            ListTile(
               leading: const Icon(Icons.attach_file),
               title: const Text('File'),
               onTap: () => Navigator.pop(context, 'file'),
@@ -173,6 +188,16 @@ class _ChatScreenState extends State<ChatScreen> {
         await perms.request(AppPermission.videos);
         final picked = await ImagePicker().pickMedia();
         if (picked != null) await _sendPicked(picked.path, picked.name);
+      case 'gif':
+        await perms.request(AppPermission.photos);
+        final result = await FilePicker.platform.pickFiles(
+          type: FileType.custom,
+          allowedExtensions: ['gif'],
+        );
+        final f = result?.files.single;
+        if (f?.path != null) await _sendPicked(f!.path!, f.name);
+      case 'sticker':
+        await _stickerSheet();
       case 'file':
         final result = await FilePicker.platform.pickFiles();
         final f = result?.files.single;
@@ -207,6 +232,42 @@ class _ChatScreenState extends State<ChatScreen> {
           _snack('Could not get location.');
         }
     }
+  }
+
+  Future<void> _stickerSheet() async {
+    final id = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: GridView.count(
+            crossAxisCount: 4,
+            shrinkWrap: true,
+            children: [
+              for (final sticker in Stickers.pack)
+                InkWell(
+                  onTap: () => Navigator.pop(context, sticker.id),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(sticker.glyph, style: const TextStyle(fontSize: 44)),
+                      Text(sticker.name, style: const TextStyle(fontSize: 11)),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (id == null || !mounted) return;
+    try {
+      await widget.state.sendSticker(widget.chat, id, replyTo: _replyTo);
+      setState(() => _replyTo = null);
+    } on StateError catch (e) {
+      _snack(e.message);
+    }
+    await _load();
   }
 
   Future<void> _createPoll() async {
@@ -506,7 +567,9 @@ class _ChatScreenState extends State<ChatScreen> {
     // Photos: auto-resize/compress like WhatsApp, show size.
     // Other files (and unreadable images) send as-is, explained.
     final mime = lookupMimeType(name) ?? '';
-    if (mime.startsWith('image/')) {
+    // GIFs bypass photo compression entirely: recompressing to
+    // JPEG would kill the animation (web handleFile parity).
+    if (mime.startsWith('image/') && mime != 'image/gif') {
       final bytes = await file.readAsBytes();
       final compressed = ImageCompressor.compress(bytes, ImageTargets.media);
       if (compressed != null && compressed.bytes.length < bytes.length) {
@@ -547,6 +610,16 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _mediaBubble(Message m) {
+    if (m.isSticker) {
+      final sticker = Stickers.byId(m.stickerId);
+      return Semantics(
+        label: 'Sticker: ${sticker?.name ?? 'sticker'}',
+        child: Text(
+          sticker?.glyph ?? '🩷',
+          style: const TextStyle(fontSize: 96),
+        ),
+      );
+    }
     if (!m.hasMedia) return const SizedBox.shrink();
     if (m.isVoice) return _voiceBubble(m);
     final children = <Widget>[];
@@ -554,12 +627,26 @@ class _ChatScreenState extends State<ChatScreen> {
       children.add(
         ClipRRect(
           borderRadius: BorderRadius.circular(12),
-          child: Image.file(
-            File(m.mediaPath!),
-            width: 240,
-            fit: BoxFit.cover,
-            // Decode at display size, not full camera resolution.
-            cacheWidth: 720,
+          child: Stack(
+            children: [
+              Image.file(
+                File(m.mediaPath!),
+                width: 240,
+                fit: BoxFit.cover,
+                // Decode at display size, not full camera
+                // resolution. GIFs animate natively here.
+                cacheWidth: 720,
+              ),
+              if (m.isGif)
+                const Positioned(
+                  left: 6,
+                  bottom: 6,
+                  child: Chip(
+                    label: Text('GIF', style: TextStyle(fontSize: 10)),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ),
+            ],
           ),
         ),
       );
@@ -751,6 +838,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final canEdit =
         message.mine &&
         !message.hasMedia &&
+        !message.isSticker &&
         !message.deleted &&
         DateTime.now().millisecondsSinceEpoch - message.createdAt <
             15 * 60 * 1000;
@@ -783,6 +871,12 @@ class _ChatScreenState extends State<ChatScreen> {
                   leading: const Icon(Icons.reply),
                   title: const Text('Reply'),
                   onTap: () => Navigator.pop(context, 'reply'),
+                ),
+              if (!message.deleted && !message.locked)
+                ListTile(
+                  leading: const Icon(Icons.forward),
+                  title: const Text('Forward'),
+                  onTap: () => Navigator.pop(context, 'forward'),
                 ),
               if (canEdit)
                 ListTile(
@@ -827,6 +921,9 @@ class _ChatScreenState extends State<ChatScreen> {
       } else if (choice == 'reply') {
         setState(() => _replyTo = message);
         return;
+      } else if (choice == 'forward') {
+        await _forwardPicker(message);
+        return;
       } else if (choice == 'edit') {
         await _editMessage(message);
         return;
@@ -840,6 +937,75 @@ class _ChatScreenState extends State<ChatScreen> {
       } else if (choice == 'me') {
         await widget.state.deleteMessageForMe(message);
       }
+    } on StateError catch (e) {
+      _snack(e.message);
+    }
+    await _load();
+  }
+
+  Future<void> _pinnedSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(title: Text('${_pinned.length} pinned messages')),
+            for (final m in _pinned)
+              ListTile(
+                leading: const Icon(Icons.push_pin),
+                title: Text(
+                  AppState.snippetOf(m),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(m.sender),
+                trailing: IconButton(
+                  icon: const Icon(Icons.close),
+                  tooltip: 'Unpin',
+                  onPressed: () async {
+                    await widget.state.togglePin(_chat, m);
+                    if (context.mounted) Navigator.pop(context);
+                    await _load();
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _forwardPicker(Message message) async {
+    final targets = widget.state.chats.where((c) => !c.left).toList();
+    final target = await showModalBottomSheet<Chat>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(title: Text('Forward to')),
+            if (targets.isEmpty) const ListTile(title: Text('No chats yet')),
+            for (final chat in targets)
+              ListTile(
+                leading: Icon(
+                  chat.kind == ChatKind.group
+                      ? Icons.group
+                      : chat.kind == ChatKind.dm
+                      ? Icons.person
+                      : Icons.bookmark,
+                ),
+                title: Text(chat.title),
+                onTap: () => Navigator.pop(context, chat),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (target == null || !mounted) return;
+    try {
+      await widget.state.forwardMessage(target, message);
+      _snack('Forwarded to ${target.title}.');
     } on StateError catch (e) {
       _snack(e.message);
     }
@@ -981,11 +1147,22 @@ class _ChatScreenState extends State<ChatScreen> {
             MaterialBanner(
               leading: const Icon(Icons.push_pin),
               content: Text(
-                'Pinned: ${AppState.snippetOf(_pinned.last)}',
+                _pinned.length == 1
+                    ? 'Pinned: ${AppState.snippetOf(_pinned.last)}'
+                    : '${_pinned.length} pinned · '
+                          '${AppState.snippetOf(_pinned.last)}',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
-              actions: const [SizedBox.shrink()],
+              actions: [
+                if (_pinned.length > 1)
+                  TextButton(
+                    onPressed: _pinnedSheet,
+                    child: const Text('View all'),
+                  )
+                else
+                  const SizedBox.shrink(),
+              ],
             ),
           Expanded(
             child: _messages.isEmpty
@@ -1043,6 +1220,21 @@ class _ChatScreenState extends State<ChatScreen> {
                                         fontWeight: FontWeight.w700,
                                       ),
                                     ),
+                                  if (!m.deleted && m.isForwarded)
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 4),
+                                      child: Text(
+                                        m.forwardCount >= 5
+                                            ? '↪ Forwarded many times · '
+                                                  'from ${m.forwardFromName ?? 'Someone'}'
+                                            : '↪ Forwarded from '
+                                                  '${m.forwardFromName ?? 'Someone'}',
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontStyle: FontStyle.italic,
+                                        ),
+                                      ),
+                                    ),
                                   if (!m.deleted && m.replyToSnippet != null)
                                     Container(
                                       margin: const EdgeInsets.only(bottom: 6),
@@ -1081,7 +1273,9 @@ class _ChatScreenState extends State<ChatScreen> {
                                   else ...[
                                     _mediaBubble(m),
                                     if (m.isPoll && !m.deleted) _pollBubble(m),
-                                    if (m.body.isNotEmpty && !m.isPoll)
+                                    if (m.body.isNotEmpty &&
+                                        !m.isPoll &&
+                                        !m.isSticker)
                                       Text(
                                         m.body,
                                         style: m.locked

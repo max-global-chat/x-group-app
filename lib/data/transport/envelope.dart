@@ -85,6 +85,46 @@ abstract final class Envelope {
         'sender': message.replyToSender ?? '',
         'snippet': message.replyToSnippet ?? '',
       },
+    if (message.isForwarded)
+      'forwardOf': {
+        'id': message.id,
+        'fromName': message.forwardFromName ?? 'Someone',
+        'count': message.forwardCount,
+      },
+  };
+
+  /// Sticker object, PWA sendSticker shape: only the pack id
+  /// travels (art lives in the app). User stickers carry data.
+  static Map<String, dynamic> plainSticker({
+    required Message message,
+    required String fromId,
+    required String name,
+    String? code,
+  }) => {
+    'v': 1,
+    'id': message.id,
+    'type': 'sticker',
+    'stickerId': message.stickerId,
+    'text': '',
+    'fromId': fromId,
+    'name': name,
+    'code': code ?? '',
+    'country': '',
+    'ts': message.createdAt,
+    '_room': message.chatId,
+    if (message.replyToId != null)
+      'replyTo': {
+        'id': message.replyToId,
+        'sender': message.replyToSender ?? '',
+        'snippet': message.replyToSnippet ?? '',
+      },
+    if (message.isForwarded)
+      'forwardOf': {
+        'id': message.id,
+        'fromName': message.forwardFromName ?? 'Someone',
+        'count': message.forwardCount,
+      },
+    'expiresAt': ?message.expiresAt,
   };
 
   /// Media object, PWA-shaped: small files inline as data URL,
@@ -137,6 +177,12 @@ abstract final class Envelope {
         'sender': message.replyToSender ?? '',
         'snippet': message.replyToSnippet ?? '',
       },
+    if (message.isForwarded)
+      'forwardOf': {
+        'id': message.id,
+        'fromName': message.forwardFromName ?? 'Someone',
+        'count': message.forwardCount,
+      },
     'expiresAt': ?message.expiresAt,
   };
 
@@ -159,6 +205,12 @@ abstract final class Envelope {
     'country': '',
     'ts': message.createdAt,
     '_room': message.chatId,
+    if (message.isForwarded)
+      'forwardOf': {
+        'id': message.id,
+        'fromName': message.forwardFromName ?? 'Someone',
+        'count': message.forwardCount,
+      },
     'expiresAt': ?message.expiresAt,
   };
 
@@ -204,6 +256,22 @@ abstract final class Envelope {
       tags: tags,
       content: jsonEncode(object),
     );
+  }
+
+  static String? _forwardField(Map raw, String key) {
+    final f = raw['forwardOf'];
+    if (f is! Map) return null;
+    final v = f[key];
+    if (v is! String || v.isEmpty) return null;
+    return v.length > 60 ? v.substring(0, 60) : v;
+  }
+
+  static int _forwardCount(Map raw) {
+    final f = raw['forwardOf'];
+    if (f is! Map) return 0;
+    final c = f['count'];
+    if (c is! num || !c.isFinite) return 1;
+    return c.toInt().clamp(1, 1000000);
   }
 
   /// Parse an inner object (MQTT payload or event content).
@@ -262,15 +330,19 @@ abstract final class Envelope {
     final text = raw['text'] as String? ?? '';
     final isMedia = const {
       'image',
+      'gif',
       'video',
       'hosted-video',
       'audio',
       'file',
       'document',
+      'sticker',
     }.contains(type);
     final body = switch (type) {
       'text' => text,
       'image' => text.isNotEmpty ? text : '📷 Photo',
+      'gif' => text.isNotEmpty ? text : 'GIF',
+      'sticker' => 'Sticker',
       'video' || 'hosted-video' => text.isNotEmpty ? text : '🎬 Video',
       'audio' => '🎤 Voice note',
       'file' ||
@@ -298,8 +370,18 @@ abstract final class Envelope {
         status: MessageStatus.sent,
         senderPubkey: authorPubkey,
         senderId: fromId.isEmpty ? null : fromId,
-        mediaName: isMedia ? (raw['fileName'] as String? ?? 'file') : null,
-        mediaType: isMedia ? raw['fileType'] as String? : null,
+        mediaName: isMedia
+            ? (raw['fileName'] as String? ??
+                  (type == 'sticker' ? 'sticker.png' : 'file'))
+            : null,
+        mediaType: isMedia
+            ? (raw['fileType'] as String? ??
+                  (type == 'gif'
+                      ? 'image/gif'
+                      : type == 'sticker'
+                      ? 'image/png'
+                      : null))
+            : null,
         mediaSize: isMedia && raw['fileSize'] is num
             ? (raw['fileSize'] as num).toInt()
             : 0,
@@ -323,6 +405,14 @@ abstract final class Envelope {
         replyToSnippet: _replyField(raw, 'snippet'),
         expiresAt: _validExpiresAt(raw['expiresAt'], ts),
         poll: type == 'poll' ? PollData.fromWire(raw) : null,
+        stickerId:
+            type == 'sticker' &&
+                raw['stickerId'] is String &&
+                (raw['stickerId'] as String).length <= 64
+            ? raw['stickerId'] as String
+            : null,
+        forwardFromName: _forwardField(raw, 'fromName'),
+        forwardCount: _forwardCount(raw),
       ),
       ownEcho: own,
       senderUsername: raw['username'] is String

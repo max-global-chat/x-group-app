@@ -1,0 +1,589 @@
+--- a/index.html
++++ b/index.html
+@@ -2765,7 +2765,7 @@
+   <div class="modal-bg" id="inviteModalBg">
+     <div class="modal">
+       <h2><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><path d="M20 8v6M23 11h-6"/></svg> Invite people</h2>
+-      <p id="inviteNoteText">Share this link with anyone — groups hold up to 5,000 members, and there is <b>no login</b>.
++      <p id="inviteNoteText">Share this link with anyone — groups hold up to 100,000 members, and there is <b>no login</b>.
+       They open it, tap Join Now, and create their ID — no login, no phone number.</p>
+       <div id="inviteExpiryWrap">
+         <div class="invite-expiry-row"><label for="inviteExpirySelect">Link expires</label>
+@@ -3746,7 +3746,7 @@
+         <img class="about-logo" src="/icons/icon-192.png" alt="X Group">
+         <p class="small" id="settingsAboutInfo"></p>
+         <p class="small">Download the X Group app for group chats and direct messages: no account needed, no ads.</p>
+-        <p class="small">Groups hold about 5,000 known members.</p>
++        <p class="small">Groups hold about 100,000 known members.</p>
+         <div class="row">
+           <button class="btn ghost" id="settingsInviteFriendBtn" type="button">Invite a friend</button>
+           <button class="btn ghost" id="settingsCheckUpdateBtn" type="button">Check for updates</button>
+@@ -4671,7 +4671,7 @@
+ inviteFriendsTo:'Invite friends to {name}',lastOpenedChat:'Last opened chat: {name} — {n} message{s} loaded on this device.',
+ currentChat:'Current chat: {name} — {n} message{s} loaded on this device.',alertWordsSavedOne:'{n} alert word saved on this device.',
+ alertWordsSavedMany:'{n} alert words saved on this device.',noAlertWords:'No alert words saved.',quietTimesToast:'Quiet hours need different From and To times.',
+-editNameLogo:'Edit name & logo',members:'Members',membersButton:'Members ({live} online · {seen} seen)',giTabMedia:'Media',giTabSettings:'Settings',addMembers:'Add members',pendingRequests:'Pending Requests',addMemberTag:'Add member tag',yourMemberTag:'Your member tag',memberTagNote:'Only on this device — other members do not see this tag. Shown next to your name in this group here.',saveTag:'Save tag',seeAllMore:'See all ({n} more)',viewMemberChanges:'View member changes',noMemberChanges:'No member changes recorded on this device yet.',changeJoined:'{name} joined',changeLeft:'{name} left',changeAdminAdded:'{name} became an admin',changeAdminRemoved:'{name} is no longer an admin',changeApproved:'{name} was approved to join',changeDeclined:'{name} was declined',groupAdminBadge:'Group Admin',mediaLinksDocs:'Media, links and docs',manageStorage:'Manage storage',keptMessages:'Kept messages',keptAdminOnly:'Only admins can keep or unkeep messages in this group.',noKeptMessages:'No kept messages yet.',groupPermissions:'Group permissions',groupReactions:'Group reactions',groupReactionsNote:'Members can react to messages',transcripts:'Transcripts',translateMessages:'Translate messages',translateGroupNote:'On this device, into your app language',addToFavorites:'Add to Favorites',removeFromFavorites:'Remove from Favorites',addToList:'Add to list',exportChat:'Export chat',clearChat:'Clear chat',reportGroup:'Report group',reportGroupTitle:'Report this group?',reportGroupBody:'The report is saved on this device and the group is muted here. There is no central server to send it to — leave the group or block a member for stronger action.',reportedToast:'Group reported and muted on this device.',createdByLine:'Created by {name}, {date}',createdUnknown:'Created date is not known on this device.',addGroupDescription:'Add group description',statusAction:'Status',favoritesList:'Favorites',addedToFavorites:'Added to Favorites',removedFromFavorites:'Removed from Favorites',reactionsOffToast:'Reactions are off in this group.',keepAdminOnlyToast:'Only admins can keep or unkeep messages in this group.',groupFullAddNote:'This group is full at 5,000 members — no one new can be added until someone leaves. Existing members keep full access.',groupStatus:'Group status',
++editNameLogo:'Edit name & logo',members:'Members',membersButton:'Members ({live} online · {seen} seen)',giTabMedia:'Media',giTabSettings:'Settings',addMembers:'Add members',pendingRequests:'Pending Requests',addMemberTag:'Add member tag',yourMemberTag:'Your member tag',memberTagNote:'Only on this device — other members do not see this tag. Shown next to your name in this group here.',saveTag:'Save tag',seeAllMore:'See all ({n} more)',viewMemberChanges:'View member changes',noMemberChanges:'No member changes recorded on this device yet.',changeJoined:'{name} joined',changeLeft:'{name} left',changeAdminAdded:'{name} became an admin',changeAdminRemoved:'{name} is no longer an admin',changeApproved:'{name} was approved to join',changeDeclined:'{name} was declined',groupAdminBadge:'Group Admin',mediaLinksDocs:'Media, links and docs',manageStorage:'Manage storage',keptMessages:'Kept messages',keptAdminOnly:'Only admins can keep or unkeep messages in this group.',noKeptMessages:'No kept messages yet.',groupPermissions:'Group permissions',groupReactions:'Group reactions',groupReactionsNote:'Members can react to messages',transcripts:'Transcripts',translateMessages:'Translate messages',translateGroupNote:'On this device, into your app language',addToFavorites:'Add to Favorites',removeFromFavorites:'Remove from Favorites',addToList:'Add to list',exportChat:'Export chat',clearChat:'Clear chat',reportGroup:'Report group',reportGroupTitle:'Report this group?',reportGroupBody:'The report is saved on this device and the group is muted here. There is no central server to send it to — leave the group or block a member for stronger action.',reportedToast:'Group reported and muted on this device.',createdByLine:'Created by {name}, {date}',createdUnknown:'Created date is not known on this device.',addGroupDescription:'Add group description',statusAction:'Status',favoritesList:'Favorites',addedToFavorites:'Added to Favorites',removedFromFavorites:'Removed from Favorites',reactionsOffToast:'Reactions are off in this group.',keepAdminOnlyToast:'Only admins can keep or unkeep messages in this group.',groupFullAddNote:'This group is full at 100,000 members — no one new can be added until someone leaves. Existing members keep full access.',groupStatus:'Group status',
+ setStatus:'Set status',clear:'Clear',groupDescription:'Group description',setDescription:'Set description',welcomeMessage:'Welcome message',
+ setWelcome:'Set welcome',groupAdmins:'Group admins',groupSafety:'Group safety',slowMode:'Slow mode',onlyAdminsSend:'Only admins can send',
+ newMembersTextOnly:'New members: text only for 24 hours',hiddenWords:'Hidden words',saveHiddenWords:'Save hidden words',addPeople:'Add people',
+@@ -4691,8 +4691,8 @@
+ remove:'Remove',addAdmin:'Add admin',someoneAdminFirst:'Someone else became an admin first.',removeAdmin:'Remove admin?',removeAdminLabel:'Remove admin',
+ removeLastAdminSelf:'This is the last admin. Removing yourself leaves the group with no admins, so anyone can become an admin.',
+ removeLastAdminThem:'This is the last admin. Removing them leaves the group with no admins, so anyone can become an admin.',
+-removeAdminBody:'They will lose admin controls in this group.',groupFull:'This group is full — about 5,000 known members. New members cannot join; existing members can still open it.',
+-groupAlmostFull:'Almost full — {n} of about 5,000 known members.',groupSeenCount:'{n} total member{s} seen',onlyAdminsSendHere:'Only admins can send messages here',
++removeAdminBody:'They will lose admin controls in this group.',groupFull:'This group is full — about 100,000 known members. New members cannot join; existing members can still open it.',
++groupAlmostFull:'Almost full — {n} of about 100,000 known members.',groupSeenCount:'{n} total member{s} seen',onlyAdminsSendHere:'Only admins can send messages here',
+ slowModeWait:'Slow mode — you can send again in {n}s',newMemberHold:'New members can send text only for the first 24 hours',
+ slowModeLine:'Slow mode: one message every {label}.',secondOne:'{n} second',secondMany:'{n} seconds',minuteOne:'{n} minute',minuteMany:'{n} minutes',
+ hiddenWordsLineOne:'{n} hidden word in this group.',hiddenWordsLineMany:'{n} hidden words in this group.',
+@@ -4713,7 +4713,7 @@
+ removeItem:'Remove item {n}',messageNotLoaded:'That message is not loaded on this device any more.',
+ scheduleTitle:'Schedule message',scheduleNote:'Sends when the app is next open.',tonight:'Tonight',tomorrowMorning:'Tomorrow morning',schedule:'Schedule',
+ remindNote:'Reminds you when the app is next open.',cancelReminder:'Cancel reminder',todayAt:'today {time}',tomorrowAt:'tomorrow {time}',
+-deleteMessageTitle:'Delete message?',deleteForEveryone:'Delete for everyone',deleteForMe:'Delete for me',nothingHere:'Nothing here yet.',e2eeStopped:'Encryption stopped working — please reload the app to restart it. Messages stay encrypted; nothing was sent as plaintext.',e2eeStartingRoom:'Encryption is starting… your messages will be encrypted once it is ready. Nothing is sent as plaintext while the room is encrypted.',e2eeStartingAuto:'Encryption is starting… it switches on automatically for the whole room once it is ready.',e2eeReadyAuto:'Encryption is ready on this device. It switches on automatically for the whole room.',event:'Event',file:'File',poll:'Poll',message:'Message',view:'View',finishEditing:'Finish editing first.',joinGroupText:'Join the {name} group on X Group',locationUnavailableToast:'Location is not available on this device.',locationAllowedToast:'Location allowed — you can share it from the attach menu.',locationDeniedToast:'Location was not allowed — you can still chat without it.',messageTooLong:'Message is too long — shorten it to {n} characters.',notifUnsupportedFull:'Notifications are not supported in this browser.',notifBlockedFull:'Notifications are blocked for this site — turn them on in your browser’s site settings to get them.',notifNotYetFull:'Notifications are not turned on yet — turn them on here.',pickFutureTime:'Pick a time in the future.',reminder:'Reminder',reminderBody:'Reminder: {body}',reminderCancelled:'Reminder cancelled.',reminderSet:'Reminder set for {when}.',scheduledCancelled:'Scheduled message cancelled.',scheduledFor:'Scheduled for {when} — sends when the app is next open.',stickerLabel:'Sticker: {name}',tapHiddenFirst:'Tap the hidden message to view it first.',thisGroup:'this group',thisPerson:'this person',tooManyReminders:'Too many reminders — cancel one first.',tooManyScheduled:'Too many scheduled messages — cancel one first.',typeFirstSchedule:'Type a message first, then schedule it.',aboutFree:'Download the X Group app for group chats and direct messages: no account needed, no ads.',aboutCap:'Groups hold about 5,000 known members.',
++deleteMessageTitle:'Delete message?',deleteForEveryone:'Delete for everyone',deleteForMe:'Delete for me',nothingHere:'Nothing here yet.',e2eeStopped:'Encryption stopped working — please reload the app to restart it. Messages stay encrypted; nothing was sent as plaintext.',e2eeStartingRoom:'Encryption is starting… your messages will be encrypted once it is ready. Nothing is sent as plaintext while the room is encrypted.',e2eeStartingAuto:'Encryption is starting… it switches on automatically for the whole room once it is ready.',e2eeReadyAuto:'Encryption is ready on this device. It switches on automatically for the whole room.',event:'Event',file:'File',poll:'Poll',message:'Message',view:'View',finishEditing:'Finish editing first.',joinGroupText:'Join the {name} group on X Group',locationUnavailableToast:'Location is not available on this device.',locationAllowedToast:'Location allowed — you can share it from the attach menu.',locationDeniedToast:'Location was not allowed — you can still chat without it.',messageTooLong:'Message is too long — shorten it to {n} characters.',notifUnsupportedFull:'Notifications are not supported in this browser.',notifBlockedFull:'Notifications are blocked for this site — turn them on in your browser’s site settings to get them.',notifNotYetFull:'Notifications are not turned on yet — turn them on here.',pickFutureTime:'Pick a time in the future.',reminder:'Reminder',reminderBody:'Reminder: {body}',reminderCancelled:'Reminder cancelled.',reminderSet:'Reminder set for {when}.',scheduledCancelled:'Scheduled message cancelled.',scheduledFor:'Scheduled for {when} — sends when the app is next open.',stickerLabel:'Sticker: {name}',tapHiddenFirst:'Tap the hidden message to view it first.',thisGroup:'this group',thisPerson:'this person',tooManyReminders:'Too many reminders — cancel one first.',tooManyScheduled:'Too many scheduled messages — cancel one first.',typeFirstSchedule:'Type a message first, then schedule it.',aboutFree:'Download the X Group app for group chats and direct messages: no account needed, no ads.',aboutCap:'Groups hold about 100,000 known members.',
+ thread:'Thread',threadRepliesOne:'{n} reply',threadRepliesMany:'{n} replies',inThread:'in thread',
+ threadTitle:'Thread',threadPlaceholder:'Reply in thread',threadSend:'Send thread reply',threadBack:'Back to chat',
+ threadEmpty:'No replies yet — start the thread below.',threadOriginalDeleted:'Original message deleted',
+@@ -4734,7 +4734,7 @@
+ couldNotCreateAccount:'Could not create the account — try again.',signedOut:'Signed out.',serverSignedInLine:'Signed in as {name} — your encrypted backup can bring your ID and chats back on a new phone.',serverNotSignedInLine:'Not signed in. Optional: create an account so you can get your ID and chats back on a new phone.',editedLabel:'Edited',notEncrypted:'not encrypted',unverified:'unverified',couldNotSend:'Could not send',
+ welcomeTitle:'Welcome to X Group',welcomeLine:'Download the X Group app for notifications and one-tap access. No account, no phone number.',
+ welcomeIdentity:'You’re {name} · {code} — created automatically, no account or phone number.',
+-createAGroup:'Create a group',yourChats:'Your chats',emptyChatsLine:'No chats yet. Create a group, or start a chat with someone you know.',groupRemoved:'This group was removed.',groupRemovedNote:'Create your own group, or start a chat with someone you know.',joinNow:'Join Now',requestToJoin:'Request to join',notNow:'Not now',invitedToJoin:"You're invited to join this group.",inviteLoading:'Loading group…',inviteApprovalNote:'An admin approves new members. You can read and send once approved.',inviteExpiredTitle:'This invite link has expired',inviteExpiredNote:'Ask the person who shared it for a new link, or create your own group.',inviteFullNote:'This group is full at 5,000 members. New members cannot join until someone leaves. Existing members keep full access.',inviteNotFoundTitle:'No group found',inviteNotFoundNote:'This invite may be for a group that does not exist. Check the link, or create your own group.',createYourId:'Create your ID',createIdAndJoin:'Create ID & join',createIdAndRequest:'Create ID & request to join',yourIdCode:'Your ID: {code}',pickUsernameFirst:'Pick a username first.',setupSaveFailed:'Could not save that username — try another.',setupCharCount:'{n}/5',usernameTakenNote:'“{wanted}” was already taken, so you are now “{name}”. Tap again to keep it.',backBtn:'Back',goToMyChats:'Go to my chats',welcomeIdentityNoCode:'You’re {name} — created automatically, no account or phone number.',dmSeenNote:'People this device already knows.',
++createAGroup:'Create a group',yourChats:'Your chats',emptyChatsLine:'No chats yet. Create a group, or start a chat with someone you know.',groupRemoved:'This group was removed.',groupRemovedNote:'Create your own group, or start a chat with someone you know.',joinNow:'Join Now',requestToJoin:'Request to join',notNow:'Not now',invitedToJoin:"You're invited to join this group.",inviteLoading:'Loading group…',inviteApprovalNote:'An admin approves new members. You can read and send once approved.',inviteExpiredTitle:'This invite link has expired',inviteExpiredNote:'Ask the person who shared it for a new link, or create your own group.',inviteFullNote:'This group is full at 100,000 members. New members cannot join until someone leaves. Existing members keep full access.',inviteNotFoundTitle:'No group found',inviteNotFoundNote:'This invite may be for a group that does not exist. Check the link, or create your own group.',createYourId:'Create your ID',createIdAndJoin:'Create ID & join',createIdAndRequest:'Create ID & request to join',yourIdCode:'Your ID: {code}',pickUsernameFirst:'Pick a username first.',setupSaveFailed:'Could not save that username — try another.',setupCharCount:'{n}/5',usernameTakenNote:'“{wanted}” was already taken, so you are now “{name}”. Tap again to keep it.',backBtn:'Back',goToMyChats:'Go to my chats',welcomeIdentityNoCode:'You’re {name} — created automatically, no account or phone number.',dmSeenNote:'People this device already knows.',
+ lockedMessage:'Locked message — sent before this device had the key. It may unlock when the sender is online.',
+ tryAgain:'Try again',joinAnyway:'Join anyway',inviteNotFoundAnywayNote:'We could not load this group\'s details — it may be quiet or the connection is slow. The link itself is valid, so you can still join.',clearSearch:'Clear search',pinnedSection:'Pinned',membersCount:'{n} members',
+ scanToJoin:'Scan to join {name}',scanToChat:'Scan to chat with me',sending:'Sending…',
+@@ -4758,7 +4758,7 @@
+ themeNote:'Wallpaper and bubble colour, your way. The group wallpaper is shared — everyone in the room sees it. Your own wallpaper and bubble colour are personal, only on this device.',
+ groupWallpaper:'Group wallpaper — everyone sees this',groupWallpaperNote:'Any member can change the group wallpaper, like the group name and logo.',
+ groupWallpaperName:'Group wallpaper',done:'Done',
+-inviteNote:'Share this link with anyone — groups hold about 5,000 known members, and there is no login. They open it, tap Join Now, and create their ID.',
++inviteNote:'Share this link with anyone — groups hold about 100,000 known members, and there is no login. They open it, tap Join Now, and create their ID.',
+ shareTextLabel:'Share text you can paste anywhere:',
+ statusPlaceholder:'e.g. Weekend hike on Sunday',descPlaceholder:'e.g. Rules, links and info for everyone in the group',
+ welcomePlaceholder:'Shown once when someone first opens this group',keywordsPlaceholder:'word, another word',
+@@ -4787,7 +4787,7 @@
+ identityWarning:'Strong warning: anyone with this identity file and its password can send messages as you. Export is password-encrypted. If you forget the password, the file cannot be opened and there is no reset. Your identity lives in this browser at x-group.is-a.dev — export it before changing phone, browser or address, then import it there. Notifications also need turning on again on a new device or address.',exportPassword:'Export password',repeatExportPassword:'Repeat export password',choosePassword:'Choose a password',repeatPassword:'Repeat the password',identityCopyDisabled:'Copy identity (disabled)',identityCopyDisabledNote:'Copy is disabled for identity safety — export the encrypted file instead.',identityPasswordShort:'Use a password of at least 8 characters.',identityPasswordMismatch:'The two passwords do not match.',identityEncryptedExported:'Encrypted identity exported — keep the file and password safe, and never share them.',identityExportFailed:'Export failed — nothing was exported.',identityImportPassword:'Identity file password',identityImportPasswordPlaceholder:'Password for this identity file',identityWrongPassword:'Wrong password, or the file is damaged — nothing was changed.',identityPlainWarning:'This is an older unencrypted identity file. Anyone with it can send messages as you.',identityFileLoaded:'File loaded — tick the box and tap Import identity.',identityFileLoadedPassword:'Encrypted file loaded — enter its password, tick the box, and tap Import identity.',identityImported:'Identity imported — reloading as the imported identity.',identityNotValid:'That does not look like an X Group identity — nothing was changed.',identityNothingImport:'Nothing to import — choose a file or paste an exported identity first.',identityTickFirst:'Tick the box first — importing replaces the identity on this device.',encryptionStarting:'Encryption is still starting — try again in a moment.',cryptoUnavailable:'Password encryption is not available in this browser — nothing was exported.',
+ deleteEverything:'Delete everything on this device',deleteEverythingNote:'Removes your identity, chats and settings from this device. Messages already sent and copies on other devices are not deleted.',deleteEverythingTitle:'Delete everything on this device?',deleteEverythingBody:'This removes your identity, chats, groups and settings from this device and starts fresh. Messages already sent, copies on other devices, and any server account are not deleted. Export your identity first if you may need it.',deleteEverythingConfirm:'Delete everything',deleteEverythingDone:'Everything on this device was deleted. Starting fresh…',
+ smartReplies:'Suggested replies',mentionEveryone:'Everyone in the group',photoCaption:'Add a caption (optional)',photoPreview:'Photo preview',sendPhotoTitle:'Send photo',attachFileHint:'Any file — photos, videos and other files',attachDocumentHint:'Documents such as PDF, Word or spreadsheets',replyHint:'Reply in this chat',threadHint:'Open a separate thread for replies',starHint:'Save for yourself in Starred messages',keepHint:'Keep past the disappearing timer on this device',newMessagesCount:'{n} new message{s} ↓',jumpLatestCount:'Jump to latest ({n} new)',
+-toastInviteExpired:'This invite link has expired',toastGroupFull:'This group is full — about 5,000 known members. New members cannot join; existing members can still open it.',toastGroupNameFirst:'Give the group a name first.',toastGroupCreated:'Group “{name}” created — share its invite link to bring people in.',toastInviteSentOne:'Invite sent to {name}',toastInviteSentMany:'Invite sent to {n} people',toastNoInviteSent:'No invite sent — they may already be invited',toastPickPerson:'Pick at least one person first',toastUnblocked:'Unblocked — their new messages will show again.',toastMuted:'This chat is muted. Alert words in Settings can still notify you.',toastUnmuted:'This chat is unmuted.',toastChatDeleted:'Chat deleted',toastChatLinkSettingUp:'Your chat link is being set up — try again in a moment.',toastChatLinkCopied:'Your chat link copied',toastPhotoTooBig:'That photo is too big to use. Try a smaller one.',toastPhotoUnusable:'That photo could not be used. Try a smaller one.',toastGroupNameChanged:'The group name was changed by someone else just now.',toastGroupPictureChanged:'The group picture was changed by someone else just now.',toastChatStarting:'Starting your chat… please try again in a moment.',toastPdfInvalid:'That file is not a valid PDF, so it was not opened.',toastLockedKeys:'Still can’t open this message — its keys never arrived.',toastOutboxFull:'Too many unsent messages — the oldest unsent message was dropped.',toastHeldOtherChat:'Message held — it belongs to another chat and will send when you open it.',toastLocationUnavailable:'Could not read your location.',toastLocationDenied:'Could not get your location — permission was denied or is unavailable.',toastMicUnavailable:'Microphone is not available in this browser. You can still attach an audio file instead.',toastLinkCopied:'Link copied — paste it anywhere to share.',toastCopyLink:'Copy this link: {url}',toastLogoUnusable:'That image could not be used as a logo. Try a smaller photo.',toastForwarded:'Forwarded',toastOpening:'Opening…',toastVideoOpenFailed:'Could not open this video — your one view was not used.',toastNothingExport:'Nothing to export yet.',toastChatExported:'Chat exported — keep this file somewhere safe.',toastChatBackupCopied:'Chat backup copied.',toastImportedMessages:'Imported {n} message{s} into this chat.',toastCopyFailed:'Copy failed — try again.',
++toastInviteExpired:'This invite link has expired',toastGroupFull:'This group is full — about 100,000 known members. New members cannot join; existing members can still open it.',toastGroupNameFirst:'Give the group a name first.',toastGroupCreated:'Group “{name}” created — share its invite link to bring people in.',toastInviteSentOne:'Invite sent to {name}',toastInviteSentMany:'Invite sent to {n} people',toastNoInviteSent:'No invite sent — they may already be invited',toastPickPerson:'Pick at least one person first',toastUnblocked:'Unblocked — their new messages will show again.',toastMuted:'This chat is muted. Alert words in Settings can still notify you.',toastUnmuted:'This chat is unmuted.',toastChatDeleted:'Chat deleted',toastChatLinkSettingUp:'Your chat link is being set up — try again in a moment.',toastChatLinkCopied:'Your chat link copied',toastPhotoTooBig:'That photo is too big to use. Try a smaller one.',toastPhotoUnusable:'That photo could not be used. Try a smaller one.',toastGroupNameChanged:'The group name was changed by someone else just now.',toastGroupPictureChanged:'The group picture was changed by someone else just now.',toastChatStarting:'Starting your chat… please try again in a moment.',toastPdfInvalid:'That file is not a valid PDF, so it was not opened.',toastLockedKeys:'Still can’t open this message — its keys never arrived.',toastOutboxFull:'Too many unsent messages — the oldest unsent message was dropped.',toastHeldOtherChat:'Message held — it belongs to another chat and will send when you open it.',toastLocationUnavailable:'Could not read your location.',toastLocationDenied:'Could not get your location — permission was denied or is unavailable.',toastMicUnavailable:'Microphone is not available in this browser. You can still attach an audio file instead.',toastLinkCopied:'Link copied — paste it anywhere to share.',toastCopyLink:'Copy this link: {url}',toastLogoUnusable:'That image could not be used as a logo. Try a smaller photo.',toastForwarded:'Forwarded',toastOpening:'Opening…',toastVideoOpenFailed:'Could not open this video — your one view was not used.',toastNothingExport:'Nothing to export yet.',toastChatExported:'Chat exported — keep this file somewhere safe.',toastChatBackupCopied:'Chat backup copied.',toastImportedMessages:'Imported {n} message{s} into this chat.',toastCopyFailed:'Copy failed — try again.',
+ p2pSendDirect:'Send directly (no upload)',p2pTitle:'Direct file transfer',p2pOfferFrom:'{name} wants to send you a file directly — no upload, device to device. Both of you must stay online.',p2pOfferGroup:'{name} offers a file directly — no upload, device to device. First to accept gets it; both of you must stay online.',p2pWaitingAccept:'Waiting for someone to accept… first to accept gets it. Keep this chat open and stay online.',p2pWaitingAcceptDm:'Waiting for them to accept… keep this chat open and stay online.',p2pAccept:'Accept',p2pDecline:'Decline',p2pPause:'Pause',p2pResume:'Resume',p2pCancel:'Cancel',p2pDismiss:'Dismiss',p2pConnecting:'Connecting directly…',p2pSending:'Sending directly… {pct}% · {done} of {total}',p2pReceiving:'Receiving directly… {pct}% · {done} of {total}',p2pPaused:'Paused',p2pDoneSent:'Sent directly ✓',p2pDoneReceived:'Received and saved ✓',p2pDoneVerified:'Received, saved, and SHA-256 verified ✓',p2pHashMismatch:'The received file does not match its SHA-256 check — it was not saved. Ask the sender to try again.',p2pHashMismatchSaved:'The received file does not match its SHA-256 check — delete the saved copy and ask the sender to try again.',p2pTaken:'Someone else accepted this file first.',p2pExpired:'This direct offer expired.',p2pDeclined:'They declined the file.',p2pCancelled:'Direct transfer cancelled.',p2pFailedNat:'Could not connect directly — the networks may block device-to-device links (NAT/firewall), or the other person went offline. Try the normal Attach a file instead.',p2pUnsupported:'Direct transfer is not supported in this browser. Use the normal Attach a file instead.',p2pNoChat:'Open a chat first, then send directly.',p2pMemoryNote:'This browser cannot save straight to a file, so the file is held in memory until it downloads — very large files may fail here.',p2pSaveNote:'You will choose where to save it when you accept.',p2pPreparing:'Preparing direct offer…',p2pAcceptedBy:'Accepted by {name} — connecting…',filePreview:'Preview',fileDownload:'Download',fileCopyText:'Copy text',fileCopied:'Copied',fileLoading:'Opening…',fileTapPreview:'Tap to preview',fileTapDownload:'Tap for options',filePdfNote:'Page, zoom and search controls come from your browser’s PDF viewer. If the PDF stays blank here, download it and open it in another app.',filePdfFallback:'This browser cannot show the PDF here. Download it to open it.',fileTextTruncated:'Showing the first {n} characters. Download for the full file.',fileNoPreview:'No in-app preview for this file type yet. Download it to open it in another app.',fileNotDownloaded:'This file is not on your device yet. Download it first — for a direct transfer the sender must stay online — then tap Preview.',fileNotStored:'This file is not stored on this device yet. It is in the shared history and loads from the live connection.',fileEmpty:'This file is empty.',fileBinaryNote:'This file looks like binary data, so it is not shown as text. Download it instead.',fileOwnWaiting:'Your file — waiting for a downloader',fileDirectNote:'Direct transfer — the sender must stay online while you download. For a permanent link, ask the sender to paste a Drive / Dropbox link.',fileKindPdf:'PDF',fileKindText:'Text',fileKindDoc:'Document',fileKindSheet:'Spreadsheet',fileKindSlides:'Slides',fileKindArchive:'Archive',fileKindAudio:'Audio',fileKindImage:'Image',fileKindVideo:'Video',fileKindFile:'File',topics:'Topics',newTopic:'New topic',createTopic:'Create topic',topicName:'Topic name',topicNamePlaceholder:'e.g. Photos',topicIcon:'Topic icon',topicCreated:'Topic created',topicNameNeeded:'Give the topic a name first.',topicLimit:'This group already has {n} topics. Delete one first.',topicArchivedLabel:'Archived topic',topicArchivedNote:'This topic is archived — unarchive it in the group to write here.',topicDelete:'Delete topic',topicDeleteTitle:'Delete topic \u201c{name}\u201d?',topicDeleteBody:'The topic and its messages will be removed for everyone in the group. This cannot be undone.',topicDeleted:'Topic deleted',topicAdminOnly:'Only group admins can archive or delete topics.',topicInGroup:'Topic in {name}',backToGroup:'Back to {name}',topicsNote:'Topics are sub-rooms inside this group — same members, separate messages. Each topic has its own link.',noTopicsYet:'No topics yet.',topicGeneral:'General',topicShareLink:'Copy topic link',topicCount:'{n} of {max} topics',topicOpen:'Open',topicParentGroup:'Parent group',topicManageNote:'Archive or delete topics from the parent group.',topicNestedNote:'Topics live in the parent group — open it to add one.',audioPlay:'Play voice note',audioPause:'Pause voice note',audioSeek:'Seek voice note',audioSpeed:'Playback speed {rate}. Tap to change.',
+ sendVideoTitle:'Send video',sendFileTitle:'Send file',videoPreview:'Video preview',mediaCaption:'Add a caption (optional)',attachTypeUnknown:'Unknown type',uploading:'Uploading…',
+ uploadingPct:'Uploading… {pct}%',uploadPaused:'Paused — tap to resume',uploadPausedPct:'Paused at {pct}% — tap to resume',uploadResuming:'Resuming…',uploadNeedsFile:'Upload paused — pick the file again to resume',uploadFailed:'Couldn’t upload — tap Retry to try again, or send it as a direct transfer instead.',
+@@ -4963,7 +4963,7 @@
+ inviteFriendsTo:'{name} में दोस्तों को बुलाएँ',lastOpenedChat:'आख़िरी खुली चैट: {name} — इस डिवाइस पर {n} मैसेज लोड हैं।',
+ currentChat:'अभी की चैट: {name} — इस डिवाइस पर {n} मैसेज लोड हैं।',alertWordsSavedOne:'{n} अलर्ट शब्द इस डिवाइस पर सेव हुआ।',
+ alertWordsSavedMany:'{n} अलर्ट शब्द इस डिवाइस पर सेव हुए।',noAlertWords:'कोई अलर्ट शब्द सेव नहीं है।',quietTimesToast:'शांत समय के लिए से और तक का समय अलग होना चाहिए।',
+-editNameLogo:'नाम और लोगो बदलें',members:'सदस्य',membersButton:'सदस्य ({live} ऑनलाइन · {seen} देखे गए)',giTabMedia:'मीडिया',giTabSettings:'सेटिंग',addMembers:'सदस्य जोड़ें',pendingRequests:'लंबित अनुरोध',addMemberTag:'मेंबर टैग जोड़ें',yourMemberTag:'आपका मेंबर टैग',memberTagNote:'सिर्फ़ इस डिवाइस पर — दूसरे सदस्य यह टैग नहीं देखते। यहाँ इस ग्रुप में आपके नाम के साथ दिखेगा।',saveTag:'टैग सेव करें',seeAllMore:'सभी देखें ({n} और)',viewMemberChanges:'सदस्य बदलाव देखें',noMemberChanges:'इस डिवाइस पर अभी कोई सदस्य बदलाव दर्ज नहीं है।',changeJoined:'{name} जुड़े',changeLeft:'{name} चले गए',changeAdminAdded:'{name} एडमिन बने',changeAdminRemoved:'{name} अब एडमिन नहीं हैं',changeApproved:'{name} को जुड़ने की मंज़ूरी मिली',changeDeclined:'{name} को मना किया गया',groupAdminBadge:'ग्रुप एडमिन',mediaLinksDocs:'मीडिया, लिंक और दस्तावेज़',manageStorage:'स्टोरेज संभालें',keptMessages:'रखे गए मैसेज',keptAdminOnly:'इस ग्रुप में सिर्फ़ एडमिन मैसेज रख या हटा सकते हैं।',noKeptMessages:'अभी कोई रखा गया मैसेज नहीं है।',groupPermissions:'ग्रुप अनुमतियाँ',groupReactions:'ग्रुप रिएक्शन',groupReactionsNote:'सदस्य मैसेज पर रिएक्ट कर सकते हैं',transcripts:'ट्रांसक्रिप्ट',translateMessages:'मैसेज अनुवाद करें',translateGroupNote:'इस डिवाइस पर, आपकी ऐप भाषा में',addToFavorites:'पसंदीदा में जोड़ें',removeFromFavorites:'पसंदीदा से हटाएँ',addToList:'सूची में जोड़ें',exportChat:'चैट एक्सपोर्ट करें',clearChat:'चैट साफ़ करें',reportGroup:'ग्रुप की रिपोर्ट करें',reportGroupTitle:'इस ग्रुप की रिपोर्ट करें?',reportGroupBody:'रिपोर्ट इस डिवाइस पर सेव होगी और ग्रुप यहाँ म्यूट हो जाएगा। भेजने के लिए कोई केंद्रीय सर्वर नहीं है — मज़बूत कार्रवाई के लिए ग्रुप छोड़ें या सदस्य ब्लॉक करें।',reportedToast:'ग्रुप की रिपोर्ट हो गई और इस डिवाइस पर म्यूट हो गया।',createdByLine:'{name} द्वारा बनाया गया, {date}',createdUnknown:'इस डिवाइस पर बनने की तारीख़ ज्ञात नहीं है।',addGroupDescription:'ग्रुप विवरण जोड़ें',statusAction:'स्टेटस',favoritesList:'पसंदीदा',addedToFavorites:'पसंदीदा में जुड़ गया',removedFromFavorites:'पसंदीदा से हट गया',reactionsOffToast:'इस ग्रुप में रिएक्शन बंद हैं।',keepAdminOnlyToast:'इस ग्रुप में सिर्फ़ एडमिन मैसेज रख या हटा सकते हैं।',groupFullAddNote:'यह ग्रुप 5,000 सदस्यों पर भर गया है — कोई नया सदस्य नहीं जुड़ सकता। मौजूदा सदस्यों की पहुँच बनी रहेगी।',groupStatus:'ग्रुप स्टेटस',
++editNameLogo:'नाम और लोगो बदलें',members:'सदस्य',membersButton:'सदस्य ({live} ऑनलाइन · {seen} देखे गए)',giTabMedia:'मीडिया',giTabSettings:'सेटिंग',addMembers:'सदस्य जोड़ें',pendingRequests:'लंबित अनुरोध',addMemberTag:'मेंबर टैग जोड़ें',yourMemberTag:'आपका मेंबर टैग',memberTagNote:'सिर्फ़ इस डिवाइस पर — दूसरे सदस्य यह टैग नहीं देखते। यहाँ इस ग्रुप में आपके नाम के साथ दिखेगा।',saveTag:'टैग सेव करें',seeAllMore:'सभी देखें ({n} और)',viewMemberChanges:'सदस्य बदलाव देखें',noMemberChanges:'इस डिवाइस पर अभी कोई सदस्य बदलाव दर्ज नहीं है।',changeJoined:'{name} जुड़े',changeLeft:'{name} चले गए',changeAdminAdded:'{name} एडमिन बने',changeAdminRemoved:'{name} अब एडमिन नहीं हैं',changeApproved:'{name} को जुड़ने की मंज़ूरी मिली',changeDeclined:'{name} को मना किया गया',groupAdminBadge:'ग्रुप एडमिन',mediaLinksDocs:'मीडिया, लिंक और दस्तावेज़',manageStorage:'स्टोरेज संभालें',keptMessages:'रखे गए मैसेज',keptAdminOnly:'इस ग्रुप में सिर्फ़ एडमिन मैसेज रख या हटा सकते हैं।',noKeptMessages:'अभी कोई रखा गया मैसेज नहीं है।',groupPermissions:'ग्रुप अनुमतियाँ',groupReactions:'ग्रुप रिएक्शन',groupReactionsNote:'सदस्य मैसेज पर रिएक्ट कर सकते हैं',transcripts:'ट्रांसक्रिप्ट',translateMessages:'मैसेज अनुवाद करें',translateGroupNote:'इस डिवाइस पर, आपकी ऐप भाषा में',addToFavorites:'पसंदीदा में जोड़ें',removeFromFavorites:'पसंदीदा से हटाएँ',addToList:'सूची में जोड़ें',exportChat:'चैट एक्सपोर्ट करें',clearChat:'चैट साफ़ करें',reportGroup:'ग्रुप की रिपोर्ट करें',reportGroupTitle:'इस ग्रुप की रिपोर्ट करें?',reportGroupBody:'रिपोर्ट इस डिवाइस पर सेव होगी और ग्रुप यहाँ म्यूट हो जाएगा। भेजने के लिए कोई केंद्रीय सर्वर नहीं है — मज़बूत कार्रवाई के लिए ग्रुप छोड़ें या सदस्य ब्लॉक करें।',reportedToast:'ग्रुप की रिपोर्ट हो गई और इस डिवाइस पर म्यूट हो गया।',createdByLine:'{name} द्वारा बनाया गया, {date}',createdUnknown:'इस डिवाइस पर बनने की तारीख़ ज्ञात नहीं है।',addGroupDescription:'ग्रुप विवरण जोड़ें',statusAction:'स्टेटस',favoritesList:'पसंदीदा',addedToFavorites:'पसंदीदा में जुड़ गया',removedFromFavorites:'पसंदीदा से हट गया',reactionsOffToast:'इस ग्रुप में रिएक्शन बंद हैं।',keepAdminOnlyToast:'इस ग्रुप में सिर्फ़ एडमिन मैसेज रख या हटा सकते हैं।',groupFullAddNote:'यह ग्रुप 100,000 सदस्यों पर भर गया है — कोई नया सदस्य नहीं जुड़ सकता। मौजूदा सदस्यों की पहुँच बनी रहेगी।',groupStatus:'ग्रुप स्टेटस',
+ setStatus:'स्टेटस लगाएँ',clear:'साफ़ करें',groupDescription:'ग्रुप जानकारी',setDescription:'जानकारी लगाएँ',welcomeMessage:'स्वागत मैसेज',
+ setWelcome:'स्वागत मैसेज लगाएँ',groupAdmins:'ग्रुप एडमिन',groupSafety:'ग्रुप सुरक्षा',slowMode:'स्लो मोड',onlyAdminsSend:'सिर्फ़ एडमिन भेज सकते हैं',
+ newMembersTextOnly:'नए सदस्य: 24 घंटे सिर्फ़ टेक्स्ट',hiddenWords:'छिपे शब्द',saveHiddenWords:'छिपे शब्द सेव करें',addPeople:'लोग जोड़ें',
+@@ -4983,8 +4983,8 @@
+ remove:'हटाएँ',addAdmin:'एडमिन जोड़ें',someoneAdminFirst:'कोई और पहले एडमिन बन गया।',removeAdmin:'एडमिन हटाएँ?',removeAdminLabel:'एडमिन हटाएँ',
+ removeLastAdminSelf:'यह आख़िरी एडमिन है। खुद को हटाने से ग्रुप में कोई एडमिन नहीं रहेगा, फिर कोई भी एडमिन बन सकेगा।',
+ removeLastAdminThem:'यह आख़िरी एडमिन है। उन्हें हटाने से ग्रुप में कोई एडमिन नहीं रहेगा, फिर कोई भी एडमिन बन सकेगा।',
+-removeAdminBody:'इस ग्रुप में उनके एडमिन अधिकार खत्म हो जाएँगे।',groupFull:'यह ग्रुप भर गया है — 5,000 सदस्य। नए सदस्य नहीं जुड़ सकते।',
+-groupAlmostFull:'लगभग भर गया है — 5,000 में से {n} सदस्य।',groupSeenCount:'कुल {n} सदस्य देखे गए',onlyAdminsSendHere:'यहाँ सिर्फ़ एडमिन मैसेज भेज सकते हैं',
++removeAdminBody:'इस ग्रुप में उनके एडमिन अधिकार खत्म हो जाएँगे।',groupFull:'यह ग्रुप भर गया है — 100,000 सदस्य। नए सदस्य नहीं जुड़ सकते।',
++groupAlmostFull:'लगभग भर गया है — 100,000 में से {n} सदस्य।',groupSeenCount:'कुल {n} सदस्य देखे गए',onlyAdminsSendHere:'यहाँ सिर्फ़ एडमिन मैसेज भेज सकते हैं',
+ slowModeWait:'स्लो मोड — {n} सेकंड बाद फिर भेज सकते हैं',newMemberHold:'नए सदस्य पहले 24 घंटे सिर्फ़ टेक्स्ट भेज सकते हैं',
+ slowModeLine:'स्लो मोड: हर {label} में एक मैसेज।',secondOne:'{n} सेकंड',secondMany:'{n} सेकंड',minuteOne:'{n} मिनट',minuteMany:'{n} मिनट',
+ hiddenWordsLineOne:'इस ग्रुप में {n} छिपा शब्द है।',hiddenWordsLineMany:'इस ग्रुप में {n} छिपे शब्द हैं।',
+@@ -5005,7 +5005,7 @@
+ removeItem:'आइटम {n} हटाएँ',messageNotLoaded:'वह मैसेज अब इस डिवाइस पर लोड नहीं है।',
+ scheduleTitle:'मैसेज बाद में भेजें',scheduleNote:'ऐप अगली बार खुलने पर भेजा जाएगा।',tonight:'आज रात',tomorrowMorning:'कल सुबह',schedule:'बाद में भेजें',
+ remindNote:'ऐप अगली बार खुलने पर याद दिलाएगा।',cancelReminder:'रिमाइंडर रद्द करें',todayAt:'आज {time}',tomorrowAt:'कल {time}',
+-deleteMessageTitle:'मैसेज मिटाएँ?',deleteForEveryone:'सबके लिए मिटाएँ',deleteForMe:'मेरे लिए मिटाएँ',nothingHere:'अभी यहाँ कुछ नहीं है।',e2eeStopped:'एन्क्रिप्शन काम करना बंद कर गया — ऐप फिर से लोड करें। मैसेज एन्क्रिप्ट ही रहेंगे; कुछ भी खुला नहीं भेजा गया।',e2eeStartingRoom:'एन्क्रिप्शन शुरू हो रहा है… तैयार होते ही आपके मैसेज एन्क्रिप्ट होंगे।',e2eeStartingAuto:'एन्क्रिप्शन शुरू हो रहा है… यह पूरे ग्रुप के लिए अपने आप चालू हो जाएगा।',e2eeReadyAuto:'इस डिवाइस पर एन्क्रिप्शन तैयार है। यह पूरे ग्रुप के लिए अपने आप चालू हो जाएगा।',event:'इवेंट',file:'फ़ाइल',poll:'पोल',message:'मैसेज',view:'देखें',finishEditing:'पहले बदलाव पूरा करें।',joinGroupText:'X Group पर {name} ग्रुप से जुड़ें',locationUnavailableToast:'इस डिवाइस पर लोकेशन उपलब्ध नहीं है।',locationAllowedToast:'लोकेशन की इजाज़त मिल गई — अटैच मेन्यू से साझा कर सकते हैं।',locationDeniedToast:'लोकेशन की इजाज़त नहीं मिली — बिना इसके भी चैट कर सकते हैं।',messageTooLong:'मैसेज बहुत लंबा है — {n} अक्षरों तक छोटा करें।',notifUnsupportedFull:'इस ब्राउज़र में नोटिफ़िकेशन नहीं चलते।',notifBlockedFull:'इस साइट के नोटिफ़िकेशन बंद हैं — ब्राउज़र की साइट सेटिंग से चालू करें।',notifNotYetFull:'नोटिफ़िकेशन अभी चालू नहीं हैं — यहाँ से चालू करें।',pickFutureTime:'आगे का समय चुनें।',reminder:'रिमाइंडर',reminderBody:'रिमाइंडर: {body}',reminderCancelled:'रिमाइंडर रद्द हो गया।',reminderSet:'{when} के लिए रिमाइंडर लग गया।',scheduledCancelled:'बाद वाला मैसेज रद्द हो गया।',scheduledFor:'{when} के लिए तय हो गया — ऐप अगली बार खुलने पर भेजा जाएगा।',stickerLabel:'स्टिकर: {name}',tapHiddenFirst:'पहले छिपे मैसेज को दबाकर देखें।',thisGroup:'यह ग्रुप',thisPerson:'यह व्यक्ति',tooManyReminders:'बहुत ज़्यादा रिमाइंडर हैं — पहले एक रद्द करें।',tooManyScheduled:'बहुत ज़्यादा बाद वाले मैसेज हैं — पहले एक रद्द करें।',typeFirstSchedule:'पहले मैसेज लिखें, फिर बाद के लिए तय करें।',aboutFree:'ग्रुप चैट और डायरेक्ट मैसेज के लिए X Group ऐप डाउनलोड करें: कोई अकाउंट नहीं, कोई विज्ञापन नहीं।',aboutCap:'ग्रुप में करीब 5,000 ज्ञात सदस्य हो सकते हैं।',
++deleteMessageTitle:'मैसेज मिटाएँ?',deleteForEveryone:'सबके लिए मिटाएँ',deleteForMe:'मेरे लिए मिटाएँ',nothingHere:'अभी यहाँ कुछ नहीं है।',e2eeStopped:'एन्क्रिप्शन काम करना बंद कर गया — ऐप फिर से लोड करें। मैसेज एन्क्रिप्ट ही रहेंगे; कुछ भी खुला नहीं भेजा गया।',e2eeStartingRoom:'एन्क्रिप्शन शुरू हो रहा है… तैयार होते ही आपके मैसेज एन्क्रिप्ट होंगे।',e2eeStartingAuto:'एन्क्रिप्शन शुरू हो रहा है… यह पूरे ग्रुप के लिए अपने आप चालू हो जाएगा।',e2eeReadyAuto:'इस डिवाइस पर एन्क्रिप्शन तैयार है। यह पूरे ग्रुप के लिए अपने आप चालू हो जाएगा।',event:'इवेंट',file:'फ़ाइल',poll:'पोल',message:'मैसेज',view:'देखें',finishEditing:'पहले बदलाव पूरा करें।',joinGroupText:'X Group पर {name} ग्रुप से जुड़ें',locationUnavailableToast:'इस डिवाइस पर लोकेशन उपलब्ध नहीं है।',locationAllowedToast:'लोकेशन की इजाज़त मिल गई — अटैच मेन्यू से साझा कर सकते हैं।',locationDeniedToast:'लोकेशन की इजाज़त नहीं मिली — बिना इसके भी चैट कर सकते हैं।',messageTooLong:'मैसेज बहुत लंबा है — {n} अक्षरों तक छोटा करें।',notifUnsupportedFull:'इस ब्राउज़र में नोटिफ़िकेशन नहीं चलते।',notifBlockedFull:'इस साइट के नोटिफ़िकेशन बंद हैं — ब्राउज़र की साइट सेटिंग से चालू करें।',notifNotYetFull:'नोटिफ़िकेशन अभी चालू नहीं हैं — यहाँ से चालू करें।',pickFutureTime:'आगे का समय चुनें।',reminder:'रिमाइंडर',reminderBody:'रिमाइंडर: {body}',reminderCancelled:'रिमाइंडर रद्द हो गया।',reminderSet:'{when} के लिए रिमाइंडर लग गया।',scheduledCancelled:'बाद वाला मैसेज रद्द हो गया।',scheduledFor:'{when} के लिए तय हो गया — ऐप अगली बार खुलने पर भेजा जाएगा।',stickerLabel:'स्टिकर: {name}',tapHiddenFirst:'पहले छिपे मैसेज को दबाकर देखें।',thisGroup:'यह ग्रुप',thisPerson:'यह व्यक्ति',tooManyReminders:'बहुत ज़्यादा रिमाइंडर हैं — पहले एक रद्द करें।',tooManyScheduled:'बहुत ज़्यादा बाद वाले मैसेज हैं — पहले एक रद्द करें।',typeFirstSchedule:'पहले मैसेज लिखें, फिर बाद के लिए तय करें।',aboutFree:'ग्रुप चैट और डायरेक्ट मैसेज के लिए X Group ऐप डाउनलोड करें: कोई अकाउंट नहीं, कोई विज्ञापन नहीं।',aboutCap:'ग्रुप में करीब 100,000 ज्ञात सदस्य हो सकते हैं।',
+ thread:'थ्रेड',threadRepliesOne:'{n} जवाब',threadRepliesMany:'{n} जवाब',inThread:'थ्रेड में',
+ threadTitle:'थ्रेड',threadPlaceholder:'थ्रेड में जवाब लिखें',threadSend:'थ्रेड जवाब भेजें',threadBack:'चैट पर वापस',
+ threadEmpty:'अभी कोई जवाब नहीं है — नीचे थ्रेड शुरू करें।',threadOriginalDeleted:'असली मैसेज मिटा दिया गया',
+@@ -5026,7 +5026,7 @@
+ couldNotCreateAccount:'अकाउंट नहीं बन सका — फिर कोशिश करें।',signedOut:'साइन आउट हो गया।',serverSignedInLine:'{name} के रूप में साइन इन है — आपका एन्क्रिप्टेड बैकअप नए फ़ोन पर आपकी ID और चैट वापस ला सकता है।',serverNotSignedInLine:'साइन इन नहीं है। वैकल्पिक: अकाउंट बनाएँ ताकि नए फ़ोन पर आपकी ID और चैट वापस मिल सकें।',editedLabel:'बदला गया',notEncrypted:'एन्क्रिप्ट नहीं है',unverified:'जाँचा नहीं गया',couldNotSend:'भेजा नहीं जा सका',
+ welcomeTitle:'X Group में आपका स्वागत है',welcomeLine:'नोटिफ़िकेशन और एक टैप में खोलने के लिए X Group ऐप डाउनलोड करें। कोई अकाउंट नहीं, कोई फ़ोन नंबर नहीं।',
+ welcomeIdentity:'आप {name} · {code} हैं — अपने आप बना है, कोई अकाउंट या फ़ोन नंबर नहीं।',
+-createAGroup:'ग्रुप बनाएँ',yourChats:'आपकी चैट',emptyChatsLine:'अभी कोई चैट नहीं है। ग्रुप बनाएँ, या किसी जानने वाले से चैट शुरू करें।',groupRemoved:'यह ग्रुप हटा दिया गया है।',groupRemovedNote:'अपना ग्रुप बनाएँ, या किसी जान-पहचान वाले से चैट शुरू करें।',joinNow:'अभी जुड़ें',requestToJoin:'जुड़ने का अनुरोध करें',notNow:'अभी नहीं',invitedToJoin:'आपको इस ग्रुप में जुड़ने का न्योता है।',inviteLoading:'ग्रुप लोड हो रहा है…',inviteApprovalNote:'एडमिन नए सदस्यों को मंज़ूरी देते हैं। मंज़ूरी मिलने पर आप पढ़ और भेज सकेंगे।',inviteExpiredTitle:'यह न्योता लिंक खत्म हो गया है',inviteExpiredNote:'जिसने भेजा था उससे नया लिंक माँगें, या अपना ग्रुप बनाएँ।',inviteFullNote:'यह ग्रुप 5,000 सदस्यों पर भर गया है। कोई नया सदस्य नहीं जुड़ सकता। मौजूदा सदस्यों की पहुँच बनी रहेगी।',inviteNotFoundTitle:'कोई ग्रुप नहीं मिला',inviteNotFoundNote:'यह न्योता किसी ऐसे ग्रुप का हो सकता है जो है ही नहीं। लिंक जाँचें, या अपना ग्रुप बनाएँ।',createYourId:'अपनी ID बनाएँ',createIdAndJoin:'ID बनाएँ और जुड़ें',createIdAndRequest:'ID बनाएँ और जुड़ने का अनुरोध करें',yourIdCode:'आपकी ID: {code}',pickUsernameFirst:'पहले यूज़रनेम चुनें।',setupSaveFailed:'वह यूज़रनेम सेव नहीं हो सका — दूसरा आज़माएँ।',setupCharCount:'{n}/5',usernameTakenNote:'“{wanted}” पहले से लिया हुआ था, इसलिए अब आप “{name}” हैं। रखने के लिए फिर दबाएँ।',backBtn:'पीछे',goToMyChats:'मेरी चैट पर जाएँ',welcomeIdentityNoCode:'आप {name} हैं — अपने आप बना है, कोई अकाउंट या फ़ोन नंबर नहीं।',dmSeenNote:'वे लोग जिन्हें यह डिवाइस किसी ग्रुप में पहले देख चुका है।',
++createAGroup:'ग्रुप बनाएँ',yourChats:'आपकी चैट',emptyChatsLine:'अभी कोई चैट नहीं है। ग्रुप बनाएँ, या किसी जानने वाले से चैट शुरू करें।',groupRemoved:'यह ग्रुप हटा दिया गया है।',groupRemovedNote:'अपना ग्रुप बनाएँ, या किसी जान-पहचान वाले से चैट शुरू करें।',joinNow:'अभी जुड़ें',requestToJoin:'जुड़ने का अनुरोध करें',notNow:'अभी नहीं',invitedToJoin:'आपको इस ग्रुप में जुड़ने का न्योता है।',inviteLoading:'ग्रुप लोड हो रहा है…',inviteApprovalNote:'एडमिन नए सदस्यों को मंज़ूरी देते हैं। मंज़ूरी मिलने पर आप पढ़ और भेज सकेंगे।',inviteExpiredTitle:'यह न्योता लिंक खत्म हो गया है',inviteExpiredNote:'जिसने भेजा था उससे नया लिंक माँगें, या अपना ग्रुप बनाएँ।',inviteFullNote:'यह ग्रुप 100,000 सदस्यों पर भर गया है। कोई नया सदस्य नहीं जुड़ सकता। मौजूदा सदस्यों की पहुँच बनी रहेगी।',inviteNotFoundTitle:'कोई ग्रुप नहीं मिला',inviteNotFoundNote:'यह न्योता किसी ऐसे ग्रुप का हो सकता है जो है ही नहीं। लिंक जाँचें, या अपना ग्रुप बनाएँ।',createYourId:'अपनी ID बनाएँ',createIdAndJoin:'ID बनाएँ और जुड़ें',createIdAndRequest:'ID बनाएँ और जुड़ने का अनुरोध करें',yourIdCode:'आपकी ID: {code}',pickUsernameFirst:'पहले यूज़रनेम चुनें।',setupSaveFailed:'वह यूज़रनेम सेव नहीं हो सका — दूसरा आज़माएँ।',setupCharCount:'{n}/5',usernameTakenNote:'“{wanted}” पहले से लिया हुआ था, इसलिए अब आप “{name}” हैं। रखने के लिए फिर दबाएँ।',backBtn:'पीछे',goToMyChats:'मेरी चैट पर जाएँ',welcomeIdentityNoCode:'आप {name} हैं — अपने आप बना है, कोई अकाउंट या फ़ोन नंबर नहीं।',dmSeenNote:'वे लोग जिन्हें यह डिवाइस किसी ग्रुप में पहले देख चुका है।',
+ lockedMessage:'लॉक मैसेज — यह उस समय भेजा गया था जब इस डिवाइस के पास चाबी नहीं थी। भेजने वाला ऑनलाइन आए तो खुल सकता है।',
+ tryAgain:'फिर कोशिश करें',joinAnyway:'फिर भी जुड़ें',inviteNotFoundAnywayNote:'इस ग्रुप की जानकारी लोड नहीं हुई — ग्रुप शांत हो सकता है या कनेक्शन धीमा है। लिंक सही है, आप फिर भी जुड़ सकते हैं।',clearSearch:'खोज साफ़ करें',pinnedSection:'पिन किए',membersCount:'{n} सदस्य',
+ scanToJoin:'{name} से जुड़ने के लिए स्कैन करें',scanToChat:'मुझसे चैट करने के लिए स्कैन करें',sending:'भेजा जा रहा है…',
+@@ -5050,7 +5050,7 @@
+ themeNote:'वॉलपेपर और बबल का रंग, आपके अंदाज़ में। ग्रुप वॉलपेपर साझा है — ग्रुप में सबको दिखता है। आपका अपना वॉलपेपर और बबल रंग सिर्फ़ इस डिवाइस पर है।',
+ groupWallpaper:'ग्रुप वॉलपेपर — सबको दिखता है',groupWallpaperNote:'कोई भी सदस्य ग्रुप वॉलपेपर बदल सकता है, ग्रुप नाम और लोगो की तरह।',
+ groupWallpaperName:'ग्रुप वॉलपेपर',done:'हो गया',
+-inviteNote:'यह लिंक किसी को भी शेयर करें — ग्रुप में 5,000 तक सदस्य हो सकते हैं, और लॉगिन नहीं चाहिए। वे लिंक खोलकर "अभी जुड़ें" दबाएँगे और अपनी ID बनाएँगे।',
++inviteNote:'यह लिंक किसी को भी शेयर करें — ग्रुप में 100,000 तक सदस्य हो सकते हैं, और लॉगिन नहीं चाहिए। वे लिंक खोलकर "अभी जुड़ें" दबाएँगे और अपनी ID बनाएँगे।',
+ shareTextLabel:'कहीं भी चिपकाने के लिए शेयर टेक्स्ट:',
+ statusPlaceholder:'जैसे रविवार को पहाड़ी सैर',descPlaceholder:'जैसे ग्रुप के नियम, लिंक और जानकारी',
+ welcomePlaceholder:'जब कोई पहली बार यह ग्रुप खोले, एक बार दिखेगा',keywordsPlaceholder:'शब्द, दूसरा शब्द',
+@@ -5079,7 +5079,7 @@
+ identityWarning:'कड़ी चेतावनी: जिसके पास यह पहचान फ़ाइल और उसका पासवर्ड होगा, वह आपके नाम से मैसेज भेज सकेगा। एक्सपोर्ट पासवर्ड से एन्क्रिप्ट होता है। पासवर्ड भूल गए तो फ़ाइल नहीं खुलेगी और रीसेट नहीं है। आपकी पहचान इस ब्राउज़र में x-group.is-a.dev पर रहती है — फ़ोन, ब्राउज़र या पता बदलने से पहले एक्सपोर्ट करें, फिर वहाँ इंपोर्ट करें। नए डिवाइस या पते पर नोटिफ़िकेशन भी फिर से चालू करने होंगे।',exportPassword:'एक्सपोर्ट पासवर्ड',repeatExportPassword:'एक्सपोर्ट पासवर्ड फिर लिखें',choosePassword:'पासवर्ड चुनें',repeatPassword:'पासवर्ड फिर लिखें',identityCopyDisabled:'पहचान कॉपी करें (बंद है)',identityCopyDisabledNote:'सुरक्षा के लिए कॉपी बंद है — एन्क्रिप्ट की हुई फ़ाइल एक्सपोर्ट करें।',identityPasswordShort:'कम से कम 8 अक्षरों का पासवर्ड रखें।',identityPasswordMismatch:'दोनों पासवर्ड एक जैसे नहीं हैं।',identityEncryptedExported:'एन्क्रिप्ट पहचान एक्सपोर्ट हो गई — फ़ाइल और पासवर्ड सुरक्षित रखें, शेयर न करें।',identityExportFailed:'एक्सपोर्ट नहीं हुआ — कुछ एक्सपोर्ट नहीं हुआ।',identityImportPassword:'पहचान फ़ाइल का पासवर्ड',identityImportPasswordPlaceholder:'इस पहचान फ़ाइल का पासवर्ड',identityWrongPassword:'गलत पासवर्ड, या फ़ाइल खराब है — कुछ नहीं बदला।',identityPlainWarning:'यह पुरानी बिना एन्क्रिप्शन वाली पहचान फ़ाइल है। जिसके पास होगी, वह आपके नाम से मैसेज भेज सकेगा।',identityFileLoaded:'फ़ाइल लोड हो गई — बॉक्स टिक करके पहचान इंपोर्ट करें दबाएँ।',identityFileLoadedPassword:'एन्क्रिप्ट फ़ाइल लोड हो गई — पासवर्ड लिखें, बॉक्स टिक करें, और पहचान इंपोर्ट करें दबाएँ।',identityImported:'पहचान इंपोर्ट हो गई — इंपोर्ट की पहचान से फिर लोड हो रहा है।',identityNotValid:'यह X Group पहचान नहीं लगती — कुछ नहीं बदला।',identityNothingImport:'इंपोर्ट करने को कुछ नहीं है — फ़ाइल चुनें या एक्सपोर्ट पहचान चिपकाएँ।',identityTickFirst:'पहले बॉक्स टिक करें — इंपोर्ट से इस डिवाइस की पहचान बदल जाएगी।',encryptionStarting:'एन्क्रिप्शन अभी शुरू हो रहा है — थोड़ी देर में फिर कोशिश करें।',cryptoUnavailable:'इस ब्राउज़र में पासवर्ड एन्क्रिप्शन उपलब्ध नहीं है — कुछ एक्सपोर्ट नहीं हुआ।',
+ deleteEverything:'इस डिवाइस पर सब कुछ मिटाएँ',deleteEverythingNote:'इस डिवाइस से आपकी पहचान, चैट और सेटिंग हट जाती हैं। पहले भेजे मैसेज और दूसरे डिवाइस की कॉपी नहीं मिटतीं।',deleteEverythingTitle:'इस डिवाइस पर सब कुछ मिटाएँ?',deleteEverythingBody:'इससे इस डिवाइस से आपकी पहचान, चैट, ग्रुप और सेटिंग हट जाएँगी और नई शुरुआत होगी। पहले भेजे मैसेज, दूसरे डिवाइस की कॉपी और सर्वर अकाउंट नहीं मिटेंगे। ज़रूरत हो सकती है तो पहले पहचान एक्सपोर्ट करें।',deleteEverythingConfirm:'सब कुछ मिटाएँ',deleteEverythingDone:'इस डिवाइस पर सब कुछ मिट गया। नई शुरुआत हो रही है…',
+ smartReplies:'सुझाए गए जवाब',mentionEveryone:'ग्रुप में सभी',photoCaption:'कैप्शन जोड़ें (वैकल्पिक)',photoPreview:'फ़ोटो झलक',sendPhotoTitle:'फ़ोटो भेजें',attachFileHint:'कोई भी फ़ाइल — फ़ोटो, वीडियो और अन्य फ़ाइलें',attachDocumentHint:'PDF, Word या स्प्रेडशीट जैसे दस्तावेज़',replyHint:'इसी चैट में जवाब दें',threadHint:'जवाबों के लिए अलग थ्रेड खोलें',starHint:'अपने लिए स्टार किए मैसेज में सेव करें',keepHint:'इस डिवाइस पर गायब होने वाले टाइमर के बाद भी रखें',newMessagesCount:'{n} नए मैसेज ↓',jumpLatestCount:'आख़िरी पर जाएँ ({n} नए)',
+-toastInviteExpired:'यह न्योता लिंक खत्म हो गया है',toastGroupFull:'यह ग्रुप भर गया है — करीब 5,000 ज्ञात सदस्य। नए सदस्य नहीं जुड़ सकते; मौजूदा सदस्य फिर भी खोल सकते हैं।',toastGroupNameFirst:'पहले ग्रुप का नाम लिखें।',toastGroupCreated:'ग्रुप “{name}” बन गया — लोगों को लाने के लिए न्योता लिंक शेयर करें।',toastInviteSentOne:'{name} को न्योता भेजा गया',toastInviteSentMany:'{n} लोगों को न्योता भेजा गया',toastNoInviteSent:'कोई न्योता नहीं भेजा गया — शायद पहले से बुलाए गए हैं',toastPickPerson:'पहले कम से कम एक व्यक्ति चुनें',toastUnblocked:'ब्लॉक हट गया — उनके नए मैसेज फिर दिखेंगे।',toastMuted:'यह चैट म्यूट है। सेटिंग के अलर्ट शब्द फिर भी सूचना दे सकते हैं।',toastUnmuted:'यह चैट अनम्यूट है।',toastChatDeleted:'चैट मिट गई',toastChatLinkSettingUp:'आपका चैट लिंक तैयार हो रहा है — थोड़ी देर में फिर कोशिश करें।',toastChatLinkCopied:'आपका चैट लिंक कॉपी हो गया',toastPhotoTooBig:'यह फ़ोटो इस्तेमाल के लिए बहुत बड़ी है। छोटी फ़ोटो आज़माएँ।',toastPhotoUnusable:'यह फ़ोटो इस्तेमाल नहीं हो सकी। छोटी फ़ोटो आज़माएँ।',toastGroupNameChanged:'ग्रुप का नाम अभी किसी और ने बदल दिया।',toastGroupPictureChanged:'ग्रुप की तस्वीर अभी किसी और ने बदल दी।',toastChatStarting:'आपकी चैट शुरू हो रही है… थोड़ी देर में फिर कोशिश करें।',toastPdfInvalid:'यह फ़ाइल सही PDF नहीं है, इसलिए नहीं खोली गई।',toastLockedKeys:'यह मैसेज अभी नहीं खुल सका — उसकी चाबियाँ कभी नहीं आईं।',toastOutboxFull:'बहुत ज़्यादा बिना भेजे मैसेज — सबसे पुराना बिना भेजा मैसेज हटा दिया गया।',toastHeldOtherChat:'मैसेज रुका है — यह दूसरी चैट का है और वह चैट खोलने पर भेजा जाएगा।',toastLocationUnavailable:'आपकी जगह नहीं पढ़ी जा सकी।',toastLocationDenied:'आपकी जगह नहीं मिली — अनुमति नहीं है या उपलब्ध नहीं है।',toastMicUnavailable:'इस ब्राउज़र में माइक उपलब्ध नहीं है। आप ऑडियो फ़ाइल जोड़ सकते हैं।',toastLinkCopied:'लिंक कॉपी हो गया — शेयर करने के लिए कहीं भी चिपकाएँ।',toastCopyLink:'यह लिंक कॉपी करें: {url}',toastLogoUnusable:'यह तस्वीर लोगो के रूप में इस्तेमाल नहीं हो सकी। छोटी फ़ोटो आज़माएँ।',toastForwarded:'फ़ॉरवर्ड हो गया',toastOpening:'खुल रहा है…',toastVideoOpenFailed:'यह वीडियो नहीं खुल सका — आपका एक बार देखना इस्तेमाल नहीं हुआ।',toastNothingExport:'अभी एक्सपोर्ट करने को कुछ नहीं है।',toastChatExported:'चैट एक्सपोर्ट हो गई — फ़ाइल सुरक्षित जगह रखें।',toastChatBackupCopied:'चैट बैकअप कॉपी हो गया।',toastImportedMessages:'इस चैट में {n} मैसेज इंपोर्ट हुए।',toastCopyFailed:'कॉपी नहीं हुआ — फिर कोशिश करें।',
++toastInviteExpired:'यह न्योता लिंक खत्म हो गया है',toastGroupFull:'यह ग्रुप भर गया है — करीब 100,000 ज्ञात सदस्य। नए सदस्य नहीं जुड़ सकते; मौजूदा सदस्य फिर भी खोल सकते हैं।',toastGroupNameFirst:'पहले ग्रुप का नाम लिखें।',toastGroupCreated:'ग्रुप “{name}” बन गया — लोगों को लाने के लिए न्योता लिंक शेयर करें।',toastInviteSentOne:'{name} को न्योता भेजा गया',toastInviteSentMany:'{n} लोगों को न्योता भेजा गया',toastNoInviteSent:'कोई न्योता नहीं भेजा गया — शायद पहले से बुलाए गए हैं',toastPickPerson:'पहले कम से कम एक व्यक्ति चुनें',toastUnblocked:'ब्लॉक हट गया — उनके नए मैसेज फिर दिखेंगे।',toastMuted:'यह चैट म्यूट है। सेटिंग के अलर्ट शब्द फिर भी सूचना दे सकते हैं।',toastUnmuted:'यह चैट अनम्यूट है।',toastChatDeleted:'चैट मिट गई',toastChatLinkSettingUp:'आपका चैट लिंक तैयार हो रहा है — थोड़ी देर में फिर कोशिश करें।',toastChatLinkCopied:'आपका चैट लिंक कॉपी हो गया',toastPhotoTooBig:'यह फ़ोटो इस्तेमाल के लिए बहुत बड़ी है। छोटी फ़ोटो आज़माएँ।',toastPhotoUnusable:'यह फ़ोटो इस्तेमाल नहीं हो सकी। छोटी फ़ोटो आज़माएँ।',toastGroupNameChanged:'ग्रुप का नाम अभी किसी और ने बदल दिया।',toastGroupPictureChanged:'ग्रुप की तस्वीर अभी किसी और ने बदल दी।',toastChatStarting:'आपकी चैट शुरू हो रही है… थोड़ी देर में फिर कोशिश करें।',toastPdfInvalid:'यह फ़ाइल सही PDF नहीं है, इसलिए नहीं खोली गई।',toastLockedKeys:'यह मैसेज अभी नहीं खुल सका — उसकी चाबियाँ कभी नहीं आईं।',toastOutboxFull:'बहुत ज़्यादा बिना भेजे मैसेज — सबसे पुराना बिना भेजा मैसेज हटा दिया गया।',toastHeldOtherChat:'मैसेज रुका है — यह दूसरी चैट का है और वह चैट खोलने पर भेजा जाएगा।',toastLocationUnavailable:'आपकी जगह नहीं पढ़ी जा सकी।',toastLocationDenied:'आपकी जगह नहीं मिली — अनुमति नहीं है या उपलब्ध नहीं है।',toastMicUnavailable:'इस ब्राउज़र में माइक उपलब्ध नहीं है। आप ऑडियो फ़ाइल जोड़ सकते हैं।',toastLinkCopied:'लिंक कॉपी हो गया — शेयर करने के लिए कहीं भी चिपकाएँ।',toastCopyLink:'यह लिंक कॉपी करें: {url}',toastLogoUnusable:'यह तस्वीर लोगो के रूप में इस्तेमाल नहीं हो सकी। छोटी फ़ोटो आज़माएँ।',toastForwarded:'फ़ॉरवर्ड हो गया',toastOpening:'खुल रहा है…',toastVideoOpenFailed:'यह वीडियो नहीं खुल सका — आपका एक बार देखना इस्तेमाल नहीं हुआ।',toastNothingExport:'अभी एक्सपोर्ट करने को कुछ नहीं है।',toastChatExported:'चैट एक्सपोर्ट हो गई — फ़ाइल सुरक्षित जगह रखें।',toastChatBackupCopied:'चैट बैकअप कॉपी हो गया।',toastImportedMessages:'इस चैट में {n} मैसेज इंपोर्ट हुए।',toastCopyFailed:'कॉपी नहीं हुआ — फिर कोशिश करें।',
+ p2pSendDirect:'सीधे भेजें (अपलोड नहीं)',p2pTitle:'सीधी फ़ाइल ट्रांसफ़र',p2pOfferFrom:'{name} आपको सीधे फ़ाइल भेजना चाहते हैं — अपलोड नहीं, डिवाइस से डिवाइस। दोनों को ऑनलाइन रहना होगा।',p2pOfferGroup:'{name} सीधे फ़ाइल दे रहे हैं — अपलोड नहीं, डिवाइस से डिवाइस। पहले स्वीकार करने वाले को मिलेगी; दोनों को ऑनलाइन रहना होगा।',p2pWaitingAccept:'किसी के स्वीकार करने का इंतज़ार… पहले स्वीकार करने वाले को मिलेगी। यह चैट खुली रखें और ऑनलाइन रहें।',p2pWaitingAcceptDm:'उनके स्वीकार करने का इंतज़ार… यह चैट खुली रखें और ऑनलाइन रहें।',p2pAccept:'स्वीकार करें',p2pDecline:'मना करें',p2pPause:'रोकें',p2pResume:'फिर शुरू करें',p2pCancel:'रद्द करें',p2pDismiss:'हटाएँ',p2pConnecting:'सीधे कनेक्ट हो रहा है…',p2pSending:'सीधे भेजा जा रहा है… {pct}% · {total} में से {done}',p2pReceiving:'सीधे मिल रहा है… {pct}% · {total} में से {done}',p2pPaused:'रुका हुआ है',p2pDoneSent:'सीधे भेज दिया गया ✓',p2pDoneReceived:'मिल गया और सेव हो गया ✓',p2pDoneVerified:'मिल गया, सेव हो गया, और SHA-256 जाँच सही है ✓',p2pHashMismatch:'मिली फ़ाइल SHA-256 जाँच से मेल नहीं खाती — सेव नहीं की गई। भेजने वाले से फिर कोशिश करने को कहें।',p2pHashMismatchSaved:'मिली फ़ाइल SHA-256 जाँच से मेल नहीं खाती — सेव की हुई कॉपी मिटा दें और भेजने वाले से फिर कोशिश करने को कहें।',p2pTaken:'यह फ़ाइल पहले किसी और ने स्वीकार कर ली।',p2pExpired:'यह सीधा ऑफ़र खत्म हो गया।',p2pDeclined:'उन्होंने फ़ाइल मना कर दी।',p2pCancelled:'सीधी ट्रांसफ़र रद्द हो गई।',p2pFailedNat:'सीधे कनेक्ट नहीं हो सका — नेटवर्क डिवाइस-से-डिवाइस लिंक रोक सकते हैं (NAT/फ़ायरवॉल), या दूसरा व्यक्ति ऑफ़लाइन हो गया। सामान्य फ़ाइल जोड़ें आज़माएँ।',p2pUnsupported:'इस ब्राउज़र में सीधी ट्रांसफ़र उपलब्ध नहीं है। सामान्य फ़ाइल जोड़ें इस्तेमाल करें।',p2pNoChat:'पहले चैट खोलें, फिर सीधे भेजें।',p2pMemoryNote:'यह ब्राउज़र सीधे फ़ाइल में सेव नहीं कर सकता, इसलिए फ़ाइल डाउनलोड होने तक मेमोरी में रहेगी — बहुत बड़ी फ़ाइल यहाँ असफल हो सकती है।',p2pSaveNote:'स्वीकार करते समय आप चुनेंगे कि कहाँ सेव करना है।',p2pPreparing:'सीधा ऑफ़र तैयार हो रहा है…',p2pAcceptedBy:'{name} ने स्वीकार किया — कनेक्ट हो रहा है…',filePreview:'झलक देखें',fileDownload:'डाउनलोड',fileCopyText:'टेक्स्ट कॉपी करें',fileCopied:'कॉपी हो गया',fileLoading:'खुल रहा है…',fileTapPreview:'झलक के लिए दबाएँ',fileTapDownload:'विकल्पों के लिए दबाएँ',filePdfNote:'पेज, ज़ूम और खोज के नियंत्रण आपके ब्राउज़र के PDF व्यूअर से आते हैं। PDF यहाँ खाली रहे तो उसे डाउनलोड करके किसी और ऐप में खोलें।',filePdfFallback:'यह ब्राउज़र PDF यहाँ नहीं दिखा सकता। खोलने के लिए डाउनलोड करें।',fileTextTruncated:'पहले {n} अक्षर दिखाए जा रहे हैं। पूरी फ़ाइल के लिए डाउनलोड करें।',fileNoPreview:'इस फ़ाइल प्रकार की ऐप में झलक अभी नहीं है। किसी और ऐप में खोलने के लिए डाउनलोड करें।',fileNotDownloaded:'यह फ़ाइल अभी आपके डिवाइस पर नहीं है। पहले डाउनलोड करें — सीधी ट्रांसफ़र के लिए भेजने वाले को ऑनलाइन रहना होगा — फिर झलक दबाएँ।',fileNotStored:'यह फ़ाइल अभी इस डिवाइस पर सेव नहीं है। यह साझा इतिहास में है और लाइव कनेक्शन से लोड होती है।',fileEmpty:'यह फ़ाइल खाली है।',fileBinaryNote:'यह फ़ाइल बाइनरी डेटा लगती है, इसलिए टेक्स्ट के रूप में नहीं दिखाई गई। इसके बजाय डाउनलोड करें।',fileOwnWaiting:'आपकी फ़ाइल — डाउनलोड करने वाले का इंतज़ार',fileDirectNote:'सीधी ट्रांसफ़र — डाउनलोड करते समय भेजने वाले को ऑनलाइन रहना होगा। स्थायी लिंक के लिए भेजने वाले से Drive / Dropbox लिंक चिपकाने को कहें।',fileKindPdf:'PDF दस्तावेज़',fileKindText:'टेक्स्ट',fileKindDoc:'दस्तावेज़',fileKindSheet:'स्प्रेडशीट',fileKindSlides:'स्लाइड',fileKindArchive:'आर्काइव',fileKindAudio:'ऑडियो',fileKindImage:'तस्वीर',fileKindVideo:'वीडियो',fileKindFile:'फ़ाइल',topics:'विषय',newTopic:'नया विषय',createTopic:'विषय बनाएँ',topicName:'विषय का नाम',topicNamePlaceholder:'जैसे फ़ोटो',topicIcon:'विषय का आइकन',topicCreated:'विषय बन गया',topicNameNeeded:'पहले विषय का नाम लिखें।',topicLimit:'इस ग्रुप में पहले से {n} विषय हैं। पहले एक मिटाएँ।',topicArchivedLabel:'आर्काइव किया विषय',topicArchivedNote:'यह विषय आर्काइव है — यहाँ लिखने के लिए ग्रुप में इसे आर्काइव से निकालें।',topicDelete:'विषय मिटाएँ',topicDeleteTitle:'विषय \u201c{name}\u201d मिटाएँ?',topicDeleteBody:'विषय और उसके मैसेज ग्रुप के सभी लोगों के लिए हट जाएँगे। यह वापस नहीं होगा।',topicDeleted:'विषय मिट गया',topicAdminOnly:'सिर्फ़ ग्रुप एडमिन विषय आर्काइव या मिटा सकते हैं।',topicInGroup:'{name} में विषय',backToGroup:'{name} पर वापस',topicsNote:'विषय इस ग्रुप के अंदर के छोटे कमरे हैं — वही सदस्य, अलग मैसेज। हर विषय का अपना लिंक है।',noTopicsYet:'अभी कोई विषय नहीं है।',topicGeneral:'सामान्य',topicShareLink:'विषय का लिंक कॉपी करें',topicCount:'{max} में से {n} विषय',topicOpen:'खोलें',topicParentGroup:'मुख्य ग्रुप',topicManageNote:'विषय मुख्य ग्रुप से आर्काइव या मिटाएँ।',topicNestedNote:'विषय मुख्य ग्रुप में रहते हैं — नया जोड़ने के लिए उसे खोलें।',audioPlay:'वॉइस नोट चलाएँ',audioPause:'वॉइस नोट रोकें',audioSeek:'वॉइस नोट आगे-पीछे करें',audioSpeed:'चलने की गति {rate}। बदलने के लिए दबाएँ।',
+ sendVideoTitle:'वीडियो भेजें',sendFileTitle:'फ़ाइल भेजें',videoPreview:'वीडियो झलक',mediaCaption:'कैप्शन जोड़ें (वैकल्पिक)',attachTypeUnknown:'अज्ञात प्रकार',uploading:'अपलोड हो रहा है…',
+ uploadingPct:'अपलोड हो रहा है… {pct}%',uploadPaused:'रुका हुआ है — फिर शुरू करने के लिए दबाएँ',uploadPausedPct:'{pct}% पर रुका है — फिर शुरू करने के लिए दबाएँ',uploadResuming:'फिर शुरू हो रहा है…',uploadNeedsFile:'अपलोड रुका है — फिर शुरू करने के लिए फ़ाइल फिर चुनें',uploadFailed:'अपलोड नहीं हो सका — फिर कोशिश के लिए Retry दबाएँ, या सीधी ट्रांसफ़र से भेजें।',
+@@ -5332,7 +5332,7 @@
+     'Tomorrow morning':'tomorrowMorning','Schedule':'schedule','Remind me':'remindMe','Reminds you when the app is next open.':'remindNote',
+     'Cancel reminder':'cancelReminder','Delete message?':'deleteMessageTitle','Delete for everyone':'deleteForEveryone','Delete for me':'deleteForMe',
+     'Nothing here yet.':'nothingHere','Pinned messages':'pinnedMessages','Editing':'editing','From':'from','To':'to',
+-    'Download the X Group app for group chats and direct messages: no account needed, no ads.':'aboutFree','Groups hold about 5,000 known members.':'aboutCap',
++    'Download the X Group app for group chats and direct messages: no account needed, no ads.':'aboutFree','Groups hold about 100,000 known members.':'aboutCap',
+     'Cancel':'cancel','Done':'done','Close':'close','Block':'block','Chat theme':'chatTheme',
+     'Wallpaper and bubble colour, your way. The group wallpaper is shared — everyone in the room sees it. Your own wallpaper and bubble colour are personal, only on this device.':'themeNote',
+     'Group wallpaper — everyone sees this':'groupWallpaper','Any member can change the group wallpaper, like the group name and logo.':'groupWallpaperNote',
+@@ -7425,7 +7425,7 @@
+     if(!dmRoom && typeof data.memberCount==='number' && isFinite(data.memberCount)){
+       var mmcts=metaClock(data.memberCountTs,gts);
+       if(mmcts>=(sm.memberCountTs||0)){
+-        var nmc=Math.min(5000,Math.max(0, Math.floor(data.memberCount)));
++        var nmc=Math.min(100000,Math.max(0, Math.floor(data.memberCount)));
+         if(nmc>(sm.memberCount||0) && memberCountIncreaseAllowed(data, roomId, nmc)){ sm.memberCount=nmc; changed=true; }
+         if(mmcts>(sm.memberCountTs||0) && nmc<=(sm.memberCount||0)){ sm.memberCountTs=mmcts; changed=true; }
+       }
+@@ -8017,7 +8017,7 @@
+    with the room's meta; until then the registry shows "Group". */
+ function joinGroupById(id, seed, opts){
+   if(!validGroupId(id)) return false;
+-  /* 5,000-member cap: a NEW join into a group already known to be
++  /* 100,000-member cap: a NEW join into a group already known to be
+      full is refused — and no room entry is created, so the group
+      never appears in My groups. A registry entry means this device
+      is already a member, and existing members are never locked out:
+@@ -8167,7 +8167,7 @@
+   var note=$('inviteLandingNote');
+   if(note) note.textContent=(st==='loading') ? L('inviteCheckingNote')
+     : (st==='expired') ? L('inviteExpiredNote')
+-    : (inviteLanding.memberCount>=5000) ? L('inviteFullNote')
++    : (inviteLanding.memberCount>=100000) ? L('inviteFullNote')
+     : (st==='notfound') ? L('inviteNotFoundAnywayNote')
+     : (inviteLanding.approveJoin) ? ((inviteLanding.parent?L('topicInGroup',{name:inviteLanding.parent.name})+' · ':'')+L('inviteApprovalNote'))
+     : (inviteLanding.parent) ? L('topicInGroup',{name:inviteLanding.parent.name})+' · '+L('invitedToJoin')
+@@ -11747,7 +11747,7 @@
+    someone to — selected people get a DM invite with the group
+    link and tap to join (inviteMembersToGroup). Blocked people,
+    existing members and already-invited people cannot be picked,
+-   and a full group (5,000 cap) disables Add entirely. */
++   and a full group (100,000 cap) disables Add entirely. */
+ var memberPickerPicks={create:{},step:{},add:{}};   /* scope -> peerPub -> person */
+ var memberPickerQuery={};   /* hostId -> query (survives re-renders) */
+ var memberPickerFound={};   /* hostId -> directory-found person */
+@@ -11846,7 +11846,7 @@
+   if(!person || !person.peerPub) return {label:L('chatLinkUnknown'), disabled:true};
+   if(personBlocked(person)) return {label:L('blockedPerson'), disabled:true};
+   if(groupId && typeof groupIsFull==='function' && groupIsFull(groupId)) return {label:L('addPerson'), disabled:true};
+-  if(scope==='create' && memberPickerSelected(scope).length+1>=5000) return {label:L('addPerson'), disabled:true};
++  if(scope==='create' && memberPickerSelected(scope).length+1>=100000) return {label:L('addPerson'), disabled:true};
+   if(groupId){
+     try{
+       var memberIds=(typeof membersSeenIds==='function')?membersSeenIds(groupId):{};
+@@ -12511,7 +12511,7 @@
+ async function inviteMembersToGroup(picks, groupId){
+   groupId=groupId||currentGroupId;
+   if(!validGroupId(groupId) || !Array.isArray(picks) || !picks.length) return 0;
+-  /* 5,000-member cap: no invites go out into a full group. */
++  /* 100,000-member cap: no invites go out into a full group. */
+   if(groupIsFull(groupId)){ showToast(L('toastGroupFull')); return 0; }
+   /* Admin-only picker: a non-admin of the open group shares the
+      invite link instead (see renderAddPeople). The create-group
+@@ -12551,7 +12551,7 @@
+      before the history entry is replaced, so the publish runs
+      while the DM is current. */
+   groupId=groupId||currentGroupId;
+-  /* 5,000-member cap: no invite goes out into a full group. */
++  /* 100,000-member cap: no invite goes out into a full group. */
+   if(groupIsFull(groupId)){ showToast(L('toastGroupFull')); return false; }
+   if(groupId===currentGroupId && !canAddPeoplePicker()){ showToast(L('addPeopleNote')); return false; }
+   var ok=false;
+@@ -13552,7 +13552,7 @@
+ var PEER_CAP     = 500;   /* max presence peers kept in memory */
+ /* Stream 4 (launch release): presence sampling — in a big room the
+    heartbeat flood itself is the load. Every member heartbeats
+-   every 20–60s, so a 5,000-member room delivers ~80–250 presence
++   every 20–60s, so a 100,000-member room delivers ~80–250 presence
+    events a second to every client, each one touching the peer map
+    and re-rendering the header. Process at most
+    PRESENCE_SAMPLE_PER_SEC presence events per second (both legs
+@@ -15903,7 +15903,7 @@
+ var lastDisappearTs = 0;   /* timestamp of the last disappearing-timer change this client knows about (see applyMeta) */
+ var lastNameTs = 0;        /* timestamp of the last group-name change this client knows (see applyMeta) */
+ var lastLogoTs = 0;        /* timestamp of the last group-logo change this client knows (see applyMeta) */
+-var groupMemberCount = 0;  /* members known in this room, carried in the group meta (see the 5,000-member cap) */
++var groupMemberCount = 0;  /* members known in this room, carried in the group meta (see the 100,000-member cap) */
+ var lastMemberCountTs = 0; /* timestamp of the last member-count change this client knows (see applyMeta) */
+ /* ---- Retention window + one-time history wipe (1 Dec 2026; fresh start 9 Dec 2026) ----
+    ROOM_RESET_AT is the one-time wipe: every message older than it
+@@ -16577,7 +16577,7 @@
+ /* Member-count poisoning guard: an increase ABOVE what this
+    device has itself seen needs a bound actor proof for the count
+    value; at/below seen is locally corroborated. Without this a
+-   forged memberCount=5000 could lock a group. */
++   forged memberCount=100000 could lock a group. */
+ function memberCountIncreaseAllowed(data, roomId, newCount){
+   var seen=0;
+   try{ seen=Object.keys(membersSeenIds(roomId)).length; }catch(e){}
+@@ -16620,7 +16620,7 @@
+   });
+   var out=Object.keys(byId).map(function(id){ return byId[id].pub?[id,byId[id].at,byId[id].pub]:[id,byId[id].at]; });
+   out.sort(function(a,b){ return a[1]-b[1] || (a[0]<b[0]?-1:1); });
+-  return out.slice(-(cap||5000));
++  return out.slice(-(cap||2000));
+ }
+ function resolveSafetyDecisionOverlap(sf){
+   var a={},d={};
+@@ -16635,7 +16635,7 @@
+ function mergeSafetyDecisionsInto(target,source){
+   if(!target || !source) return false;
+   var before=JSON.stringify([target.approved||[],target.declined||[]]);
+-  target.approved=cleanDecisionList((target.approved||[]).concat(source.approved||[]),5000);
++  target.approved=cleanDecisionList((target.approved||[]).concat(source.approved||[]),2000);
+   target.declined=cleanDecisionList((target.declined||[]).concat(source.declined||[]),500);
+   resolveSafetyDecisionOverlap(target);
+   return JSON.stringify([target.approved,target.declined])!==before;
+@@ -16655,7 +16655,7 @@
+   out.approveJoin=v.approveJoin===true;
+   out.approveSince=out.approveJoin?cleanSafetySince(v.approveSince):0;
+   out.reactionsOff=v.reactionsOff===true;
+-  out.approved=cleanDecisionList(v.approved,5000);
++  out.approved=cleanDecisionList(v.approved,2000); /* explicit decisions ride in meta: capped small at any group size; pre-approval members grandfathered by approveSince epoch, never enumerated */
+   out.declined=cleanDecisionList(v.declined,500);
+   return resolveSafetyDecisionOverlap(out);
+ }
+@@ -16719,6 +16719,20 @@
+   var d=safetyDecisionAt(sf,id);
+   if(d.approved && d.approved>=d.declined) return 'approved';
+   if(d.declined && d.declined>d.approved) return 'declined';
++  /* Epoch grandfathering (scale): already a member when approval
++     was switched on => approved, without enumerating up to
++     100,000 ids into meta. Self uses local joinedAt (absent =
++     pre-existing registry entry, never punished); peers use
++     first-seen. Explicit decline above still wins. */
++  if(sf.approveSince){
++    if(id===myId){
++      var joinedAt=myGroupJoinedAt(roomId);
++      if(!joinedAt || joinedAt<=sf.approveSince) return 'approved';
++    }else{
++      var first=memberFirstSeenAt(roomId,id);
++      if(first && first<=sf.approveSince) return 'approved';
++    }
++  }
+   return 'waiting';
+ }
+ function isApprovedInRoom(roomId,id){ return safetyApprovalState(roomId,id)==='approved'; }
+@@ -17265,6 +17279,11 @@
+     admins.forEach(function(a){ if(a && a.id) snap[a.id]=1; });
+     snap[myId]=1;
+     var approved=(groupSafety.approved||[]).slice();
++    /* Scale: enumerating a mega-group into meta.approved would
++       make every meta publish megabytes. Above 2,000 seen,
++       epoch grandfathering (approveSince) covers existing
++       members and the explicit list stays small. */
++    if(Object.keys(snap).length>2000) snap={};
+     Object.keys(snap).forEach(function(id){
+       if(!id || declinedIds[id]) return;
+       var _gp=''; try{ if(typeof E2EE!=='undefined' && E2EE.pubForId) _gp=E2EE.pubForId(id)||''; }catch(e){}
+@@ -17432,10 +17451,10 @@
+    link, which the picker always shows. This set is NOT seenMembers():
+    it feeds only the picker and the count, never the directory,
+    mentions, diagnostics or the admin-candidate select. The set is
+-   capped at MEMBERS_SEEN_CAP (5,000) per room — see the cap note
++   capped at MEMBERS_SEEN_CAP per room — see the cap note
+    above. */
+ var LS_MEMBERS_SEEN='gc_members_seen_v1';
+-var MEMBERS_SEEN_CAP=5000;   /* B-15 audit: the persisted seen-member set was capped at 500/room, so a client could never count past 500 members. Raised to 5,000 so counting to the group cap is possible (ids are short; ~5,000 ids is ~100 KB in localStorage). The live-presence peer map stays capped at PEER_CAP (500) — that is a different, live-only structure. */
++var MEMBERS_SEEN_CAP=20000;   /* Scale: persisted seen-member set is bounded by localStorage (~20,000 short ids is ~400 KB/room; 100,000 would be ~2 MB and blow the origin quota with a second group). Counting to the 100,000 cap beyond the seen set rides the monotonic meta memberCount (bound-proof guarded). Live-presence peer map stays capped at PEER_CAP (500). Native keeps the full roster in indexed SQLite instead. */
+ var _membersSeenCache=null;
+ function membersSeenCache(){
+   if(_membersSeenCache) return _membersSeenCache;
+@@ -17471,7 +17490,7 @@
+   }
+   return s;
+ }
+-/* ---------- 5,000-member cap per group (DMs unaffected — a DM is 2 people) ----------
++/* ---------- 100,000-member cap per group (DMs unaffected — a DM is 2 people) ----------
+    HONEST LIMIT, stated plainly: this is a SOFT cap enforced by
+    honest clients. There is no server on this stack, so a modified
+    client could ignore it and join anyway. Every normal user of the
+@@ -17491,8 +17510,8 @@
+    peers, deduplicated). The cap check uses the persisted seen set +
+    meta count, NOT the live peer map (which stays capped at
+    PEER_CAP). */
+-var GROUP_MEMBER_CAP=5000;
+-var GROUP_ALMOST_FULL_AT=4500;
++var GROUP_MEMBER_CAP=100000;
++var GROUP_ALMOST_FULL_AT=90000;
+ function groupKnownCount(id){
+   var meta=0;
+   try{
+@@ -17853,7 +17872,7 @@
+       else if(ets>lastE2eeTs){ lastE2eeTs=ets; }
+     }
+   }
+-  /* Member count (5,000-member cap): its own clock (memberCountTs),
++  /* Member count (100,000-member cap): its own clock (memberCountTs),
+      MONOTONIC — a smaller count never lowers the stored count, and
+      a stale clock never moves it either. Leavers are not tracked,
+      so the count over-counts leavers, which is fail-safe for the
+@@ -17861,7 +17880,7 @@
+   var appliedMemberCount=false, memberCountChanged=false;
+   var mcts = metaClock(data.memberCountTs,gts);
+   if(!dmRoom && typeof data.memberCount==='number' && isFinite(data.memberCount) && mcts >= lastMemberCountTs){
+-    var mc=Math.min(5000,Math.max(0, Math.floor(data.memberCount)));
++    var mc=Math.min(100000,Math.max(0, Math.floor(data.memberCount)));
+     appliedMemberCount=true;
+     if(mc>groupMemberCount && memberCountIncreaseAllowed(data, currentGroupId, mc)){ groupMemberCount=mc; lastMemberCountTs=mcts; memberCountChanged=true; }
+     else if(mc<=groupMemberCount && mcts>lastMemberCountTs){ lastMemberCountTs=mcts; }
+@@ -23313,7 +23332,7 @@
+    That gives three things the free stack cannot: a store that
+    re-delivers (a message sent while you were offline is there
+    when you come back, even if every relay dropped it), real
+-   enforcement for server-routed messages (the 5,000-member cap,
++   enforcement for server-routed messages (the 100,000-member cap,
+    admin delete, disappearing messages, view-once), and opt-in
+    accounts that work across devices.
+    The API base URL comes from transports.json (the "api" field),
+@@ -23331,7 +23350,7 @@
+    the room's first publisher) and is separate from the app's
+    in-meta admin list; shared-hosting process limits mean the
+    server is a reliability/accounts layer, not a realtime
+-   replacement for wss at 5,000-member scale. */
++   replacement for wss at 100,000-member scale. */
+ var SERVER_FETCH_TIMEOUT_MS=8000;   /* one API request may take at most 8 s (a hung server fails fast, never stalls a send) */
+ var SERVER_EVENT_MAX_BYTES=65536;   /* same size gate as the Blossom leg: a message too big for a relay event is too big for a server row */
+ var SERVER_POLL_BASE_MS=30000;      /* re-poll after 30 s; resets to this on any new message */
+@@ -25584,15 +25603,9 @@
+       var st=rk(roomId);
+       if(st.distId && st.distTs && Date.now()-st.distTs>EPOCH_MS) await rotateSenderKey(roomId);
+       else await createDistribution(roomId);
+-      var pubs=memberPubs();
+-      for(var i=0;i<pubs.length;i++){
+-        try{ await sendDistributionTo(pubs[i], false, roomId); }catch(e){}
+-        /* Full history: a member who has not had this room's
+-           archive (or the legacy global keys) gets them now. */
+-        if(!st.known[pubs[i]]){
+-          try{ await sendArchiveTo(pubs[i], roomId); }catch(e){}
+-        }
+-      }
++      await distributeBatch(roomId);
++      /* Full-history archive is served per member on bundle /
++         keyreq, not blasted to the whole roster. */
+     }catch(e){}
+   }
+   async function sendArchiveTo(peerPub, roomId){
+@@ -26045,6 +26058,28 @@
+   function memberPubs(){
+     return Object.keys(members).filter(function(pub){ return peerApprovedForRoom(currentGroupId,pub); });
+   }
++  /* Scale: sender-key distribution is batched (250), most-
++     recently-active first; the rest continue in background
++     batches and inactive members pull lazily via keyreq when
++     they return. Eager fanout to 100k members per rotation /
++     per send is the O(n)/O(n^2) storm this replaces. Small
++     groups are covered in the first batch, unchanged. */
++  var KEYDIST_BATCH=250, KEYDIST_ACTIVE_MS=30*24*60*60*1000, distBatchTimers={};
++  async function distributeBatch(room){
++    var st=rk(room);
++    await createDistribution(room);
++    var pubs=(room===currentGroupId?memberPubs():memberPubsForRoom(room))
++      .filter(function(pub){ return st.distSent[pub]!==st.distId; })
++      .sort(function(a,b){ return ((members[b]||{}).lastSeen||0)-((members[a]||{}).lastSeen||0); });
++    var activeSince=Date.now()-KEYDIST_ACTIVE_MS;
++    var batch=isDM(room)?pubs:pubs.filter(function(pub){ return ((members[pub]||{}).lastSeen||0)>=activeSince; }).slice(0,KEYDIST_BATCH);
++    for(var i=0;i<batch.length;i++){ try{ await sendDistributionTo(batch[i], false, room); }catch(e){} }
++    var remaining=isDM(room)?0:pubs.filter(function(pub){ return st.distSent[pub]!==st.distId && ((members[pub]||{}).lastSeen||0)>=activeSince; }).length;
++    if(remaining>0 && !distBatchTimers[room]){
++      distBatchTimers[room]=setTimeout(function(){ delete distBatchTimers[room]; distributeBatch(room); },1000);
++    }
++    return batch.length;
++  }
+   function memberPubsForRoom(room){
+     if(room===currentGroupId) return memberPubs();
+     var out={}, st=rk(room);
+@@ -26257,7 +26292,12 @@
+   function scheduleJoinRotate(){
+     if(joinRotateTimer) return;
+     var room=currentGroupId;
+-    joinRotateTimer=setTimeout(function(){ joinRotateTimer=null; rotateSenderKey(room); }, ROTATE_DEBOUNCE_MS);
++    /* Coalesce window grows with group size (native parity):
++       every member rotating on every join is O(n^2) in a storm. */
++    var known=0;
++    try{ known=groupKnownCount(room); }catch(e){}
++    var wait=known<=1000?ROTATE_DEBOUNCE_MS:(known<=5000?60000:(known<=20000?600000:3600000));
++    joinRotateTimer=setTimeout(function(){ joinRotateTimer=null; rotateSenderKey(room); }, wait);
+   }
+   function scheduleEpoch(){
+     if(epochTimer) return;
+@@ -26283,13 +26323,7 @@
+       st.distId=null; st.distBytes=null; st.distSent={};
+       await createDistribution(room);
+       if(room===currentGroupId){
+-        var pubs=memberPubs();
+-        for(var i=0;i<pubs.length;i++){ try{ await sendDistributionTo(pubs[i], false, room); }catch(e){} }
+-        /* Full history: members new to this room get its archive
+-           (and legacy keys) too. */
+-        for(var j=0;j<pubs.length;j++){
+-          if(!st.known[pubs[j]]){ try{ await sendArchiveTo(pubs[j], room); }catch(e){} }
+-        }
++        await distributeBatch(room);
+       }
+       return true;
+     }catch(e){
+@@ -26750,8 +26784,7 @@
+          hold this distribution before the ciphertext goes out. */
+       if(st.distId && st.distTs && Date.now()-st.distTs>EPOCH_MS) await rotateSenderKey(room);
+       else await createDistribution(room);
+-      var pubs=memberPubsForRoom(room);
+-      for(var i=0;i<pubs.length;i++){ try{ await sendDistributionTo(pubs[i], false, room); }catch(e){} }
++      await distributeBatch(room);
+       var pt=new TextEncoder().encode(JSON.stringify(obj));
+       var ct=await W.encryptGroupMessage(myAddr, st.distId, pt, senderKeyStore);
+       /* Persist the advanced chain BEFORE the envelope leaves, so
+@@ -27254,17 +27287,18 @@
+   if(typeof nostrPublish==='function'){ try{ nostrPublish('presence', hb); }catch(e){} }
+   renderMembers();
+ }
+-/* Scale: heartbeats back off as the room grows (20s in a small room
+-   -> 60s in a huge one) and carry random jitter, so a million
+-   clients do not all heartbeat in lockstep and hammer the broker
+-   at the same instant. A fixed 20s interval for everyone would
+-   mean ~50,000 heartbeats a second at a million users. */
++/* Scale: heartbeats back off as the room grows (60s small ->
++   30min at 100,000 members, same tiers as native) and carry
++   jitter, so 100k clients do not heartbeat in lockstep. At
++   100k/30min a client still receives ~55 heartbeats/s, which
++   presence sampling (PRESENCE_SAMPLE_PER_SEC) absorbs. */
+ var presenceTimer=null;
+ function schedulePresence(){
+   if(presenceTimer) clearTimeout(presenceTimer);
+-  var peerCount=Object.keys(peers).length;
+-  var interval=Math.min(60000, 20000 + Math.round(peerCount/10)*1000);
+-  var jitter=Math.floor(Math.random()*5000);
++  var known=0;
++  try{ known=groupKnownCount(currentGroupId); }catch(e){}
++  var interval=known<=1000?60000:(known<=5000?300000:(known<=20000?900000:1800000));
++  var jitter=Math.floor(Math.random()*(interval/2));
+   presenceTimer=setTimeout(function(){
+     if((client && client.connected) || nostrLive) sendPresence();
+     schedulePresence();
+@@ -32654,7 +32688,7 @@
+   renderNotifSection();   /* per-device notifications toggle + permission state */
+   renderMemberList();      /* lazy member directory + search (multi-group) */
+   try{ renderMetaMediaTab(); renderMetaSettingsTab(); }catch(e){}
+-  renderGroupCapNote();    /* 5,000-member cap: live count / Full / Almost full */
++  renderGroupCapNote();    /* 100,000-member cap: live count / Full / Almost full */
+   renderHeader();
+   updateInstallUI();   /* Install button / iPhone hint reflect the current state */
+   $('metaModalBg').classList.add('open');
+@@ -33531,7 +33565,7 @@
+      button) — Group info no longer lists safety numbers
+    - Storage: counts/sizes computed live from the room keys this
+      device actually stored (gc_msgs_v1[:room]) — no invented numbers
+-   - About: build marker + two short lines (free stack, 5,000 cap)
++   - About: build marker + two short lines (free stack, 100,000 cap)
+      — no Help section: Settings carries no essays
+    - Invite friends: shares the last-opened group's link (navigator.share
+      with a clipboard fallback) — the preview shows only the group
+--- a/tools/server-api/api.php
++++ b/tools/server-api/api.php
+@@ -16,7 +16,7 @@
+  *
+  * What the server enforces (for server-routed messages ONLY —
+  * the Nostr/MQTT paths remain honest-users, see README.md):
+- *  - the 5,000-member cap (distinct sender pubkeys per room),
++ *  - the 100,000-member cap (distinct sender pubkeys per room),
+  *  - admin delete-for-everyone (the server's own admin list),
+  *  - disappearing messages (expired rows are deleted by the cron),
+  *  - view-once (per-recipient delivery, then expiry),
+@@ -277,16 +277,17 @@
+         $st->execute(array($room, $mid));
+         if ($st->fetch()) xg_error(410, 'deleted_message', 'this message was deleted');
+     }
+-    /* The 5,000-member cap: a sender new to this room is refused
+-       once 5,000 distinct senders have already posted here.
+-       Existing members are never locked out. (Now that publishes
+-       are signature-verified, filling the cap needs 5,000 real
+-       keypairs publishing signed events, rate-limited above —
+-       Sybil resistance is still not claimed.) */
++    /* The 100,000-member cap: a sender new to this room is
++       refused once 100,000 distinct senders have already posted
++       here. Existing members are never locked out. (Publishes
++       are signature-verified and rate-limited above, so filling
++       the cap needs 100,000 real keypairs — Sybil resistance is
++       still not claimed, and shared hosting saturates far below
++       the cap; see native docs/SCALE.md.) */
+     $st = $pdo->prepare('SELECT 1 FROM messages WHERE room = ? AND sender_pubkey = ? LIMIT 1');
+     $st->execute(array($room, $sender));
+     if (!$st->fetch()) {
+-        if (xg_room_sender_count($room) >= 5000) xg_error(403, 'room_full', 'This group is full');
++        if (xg_room_sender_count($room) >= XG_GROUP_MEMBER_CAP) xg_error(403, 'room_full', 'This group is full');
+     }
+     $expiresMs = xg_event_expires_at_ms($event);
+     /* Clamp absurd expiries to the 30-day retention window. */
+--- a/tools/server-api/lib.php
++++ b/tools/server-api/lib.php
+@@ -732,14 +732,27 @@
+     }
+ }
+ 
++/* Group member cap (product limit, native/web parity). */
++define('XG_GROUP_MEMBER_CAP', 100000);
++
+ /* Distinct senders in a room (server-routed messages only, last
+    30 days — older rows are cleaned by the cron). Used for the
+-   5,000-member cap. */
++   100,000-member cap. The GROUP BY ... LIMIT form stops at the
++   cap instead of counting a mega-room's whole index on every
++   new-sender publish; it only runs for a sender new to the
++   room. Phase 2 at real 100k scale is a room_senders table
++   maintained on insert (see native docs/SCALE.md) — shared
++   hosting will feel this query long before the cap. */
+ function xg_room_sender_count($room) {
+     try {
+         $pdo = xg_db_try();
+         if ($pdo === null) return 0;
+-        $st = $pdo->prepare('SELECT COUNT(DISTINCT sender_pubkey) AS c FROM messages WHERE room = ?');
++        $st = $pdo->prepare(
++            'SELECT COUNT(*) AS c FROM ('
++            . 'SELECT 1 FROM messages WHERE room = ? '
++            . 'GROUP BY sender_pubkey LIMIT ' . XG_GROUP_MEMBER_CAP
++            . ') AS senders'
++        );
+         $st->execute(array($room));
+         $row = $st->fetch();
+         return $row ? (int)$row['c'] : 0;
+--- a/tools/server-api/README.md
++++ b/tools/server-api/README.md
+@@ -30,7 +30,7 @@
+    it later. A message sent while you were offline is there
+    when you come back — even if every relay dropped it.
+ 2. **Real enforcement, for server-routed messages.** The
+-   5,000-member cap, admin delete-for-everyone, disappearing
++   100,000-member cap, admin delete-for-everyone, disappearing
+    messages and view-once are enforced here by the server
+    instead of trusted to every client.
+ 3. **Accounts that work across devices.** An opt-in server
+@@ -60,7 +60,7 @@
+ - Not realtime. Shared hosting cannot run a persistent
+   WebSocket relay. The server leg is HTTPS polling — a
+   reliability layer, not a realtime replacement for wss at
+-  5,000-member scale.
++  100,000-member scale.
+ - Not a replacement for the free stack. If the API is down,
+   the app works as before (Nostr/MQTT/Blossom) and the server
+   leg fails silent.
+@@ -353,7 +353,7 @@
+   `200 {ok, id, duplicate:true}`, no second push job. A
+   different event reusing a message id is
+   `409 message_id_conflict`.
+-- New sender in a room with 5,000 distinct senders:
++- New sender in a room with 100,000 distinct senders:
+   `403 room_full` ("This group is full"). Existing members
+   are never locked out.
+ - Success: `201 {ok:true, id, storedAt}`.

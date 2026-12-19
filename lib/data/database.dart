@@ -12,7 +12,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 7;
+  static const _version = 8;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -132,6 +132,45 @@ class AppDatabase {
           }
           await _createSlice6Tables(db);
         }
+        if (oldVersion < 8) {
+          // Scale (100k groups): first_seen for approval epoch
+          // grandfathering + indexes so roster pages, member
+          // counts and message pages never scan a whole room.
+          await _createGroupTables(db);
+          await addColumn(
+            'members_seen',
+            'first_seen INTEGER NOT NULL DEFAULT 0',
+          );
+          await db.execute(
+            'UPDATE members_seen SET first_seen = last_seen '
+            'WHERE first_seen = 0',
+          );
+          // Canonicalise the roster: message senders who predate
+          // noteMemberSeen-on-ingest join members_seen once, so
+          // paginated roster queries never need a GROUP BY over
+          // the whole message history again.
+          await db.execute(
+            'INSERT OR IGNORE INTO members_seen'
+            '(chat_id, member_id, name, pubkey, last_seen, first_seen) '
+            'SELECT chat_id, sender_id, sender, sender_pubkey, '
+            'MAX(created_at), MIN(created_at) FROM messages '
+            "WHERE sender_id IS NOT NULL AND sender_id != '' "
+            'GROUP BY chat_id, sender_id',
+          );
+          for (final sql in scaleIndexes) {
+            await db.execute(sql);
+          }
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_signal_room_members_recent '
+            'ON signal_room_members(room, last_seen DESC)',
+          );
+          await addColumn('messages', 'sticker_id TEXT');
+          await addColumn('messages', 'forward_from TEXT');
+          await addColumn(
+            'messages',
+            'forward_count INTEGER NOT NULL DEFAULT 0',
+          );
+        }
       },
       onCreate: (db, _) async {
         final batch = db.batch();
@@ -164,7 +203,8 @@ class AppDatabase {
             pinned_ts INTEGER NOT NULL DEFAULT 0,
             duration_ms INTEGER NOT NULL DEFAULT 0, peaks TEXT,
             media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT,
-            poll_json TEXT)''');
+            poll_json TEXT, sticker_id TEXT, forward_from TEXT,
+            forward_count INTEGER NOT NULL DEFAULT 0)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -206,16 +246,28 @@ class AppDatabase {
     conflictAlgorithm: ConflictAlgorithm.replace,
   );
 
-  Future<List<Message>> messages(String chatId, {int limit = 200}) async {
+  /// One page of chat history, oldest-first within the page.
+  /// Without [beforeMs] this is the LATEST [limit] messages (the
+  /// old query took the oldest 200, so a busy group never showed
+  /// recent history); pass the oldest loaded created_at as
+  /// [beforeMs] to page further back. Indexed by
+  /// idx_messages_chat_time — O(page), not O(history).
+  Future<List<Message>> messages(
+    String chatId, {
+    int limit = 200,
+    int? beforeMs,
+  }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final rows = await _db.query(
       'messages',
-      where: 'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)',
-      whereArgs: [chatId, now],
-      orderBy: 'created_at ASC',
+      where:
+          'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)'
+          '${beforeMs == null ? '' : ' AND created_at < ?'}',
+      whereArgs: [chatId, now, ?beforeMs],
+      orderBy: 'created_at DESC, id DESC',
       limit: limit,
     );
-    return rows.map(Message.fromMap).toList();
+    return rows.reversed.map(Message.fromMap).toList();
   }
 
   /// Disappearing-messages sweep: delete rows whose sender-set
@@ -396,6 +448,7 @@ class AppDatabase {
         name TEXT NOT NULL DEFAULT '', username TEXT, code TEXT,
         country TEXT NOT NULL DEFAULT '', pubkey TEXT,
         last_seen INTEGER NOT NULL DEFAULT 0,
+        first_seen INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(chat_id, member_id))''');
     await db.execute('''
       CREATE TABLE IF NOT EXISTS join_requests(
@@ -414,6 +467,9 @@ class AppDatabase {
       'CREATE INDEX IF NOT EXISTS idx_member_changes_chat '
       'ON member_changes(chat_id, at DESC)',
     );
+    for (final sql in scaleIndexes) {
+      await db.execute(sql);
+    }
   }
 
   // ---- group info (slice 5) ----
@@ -480,11 +536,117 @@ class AppDatabase {
       'last_seen': at > ((old?['last_seen'] as int?) ?? 0)
           ? at
           : old?['last_seen'],
+      // First sighting never moves: approval epoch grandfathering
+      // and "member since" depend on it.
+      'first_seen': ((old?['first_seen'] as int?) ?? 0) > 0
+          ? old!['first_seen']
+          : at,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
+  /// Full seen roster. Legacy/small-group callers only — at
+  /// 100k members this materialises the whole room; UI and hot
+  /// paths must use [membersSeenPage] / [membersSeenCount].
   Future<List<Map<String, Object?>>> membersSeen(String chatId) =>
       _db.query('members_seen', where: 'chat_id = ?', whereArgs: [chatId]);
+
+  static String _likeArg(String query) =>
+      '%${query.toLowerCase().replaceAll('!', '!!').replaceAll('%', '!%').replaceAll('_', '!_')}%';
+
+  /// One indexed page of the seen roster, name-ordered, with
+  /// optional substring search over name/@username/code.
+  /// [excludeIds] (self + admins, <= 51) are rendered separately
+  /// by the caller on the first page, so they never duplicate.
+  Future<List<Map<String, Object?>>> membersSeenPage(
+    String chatId, {
+    String query = '',
+    int limit = 60,
+    int offset = 0,
+    List<String> excludeIds = const [],
+  }) {
+    final q = query.trim();
+    final where = StringBuffer('chat_id = ?');
+    final args = <Object?>[chatId];
+    if (q.isNotEmpty) {
+      where.write(
+        " AND (lower(name) LIKE ? ESCAPE '!' "
+        "OR lower(COALESCE(username,'')) LIKE ? ESCAPE '!' "
+        "OR lower(COALESCE(code,'')) LIKE ? ESCAPE '!')",
+      );
+      final like = _likeArg(q);
+      args.addAll([like, like, like]);
+    }
+    if (excludeIds.isNotEmpty) {
+      where.write(
+        ' AND member_id NOT IN (${List.filled(excludeIds.length, '?').join(',')})',
+      );
+      args.addAll(excludeIds);
+    }
+    return _db.query(
+      'members_seen',
+      where: where.toString(),
+      whereArgs: args,
+      orderBy: 'lower(name) ASC, member_id ASC',
+      limit: limit,
+      offset: offset,
+    );
+  }
+
+  Future<int> membersSeenCount(
+    String chatId, {
+    String query = '',
+    List<String> excludeIds = const [],
+  }) async {
+    final q = query.trim();
+    final where = StringBuffer('chat_id = ?');
+    final args = <Object?>[chatId];
+    if (q.isNotEmpty) {
+      where.write(
+        " AND (lower(name) LIKE ? ESCAPE '!' "
+        "OR lower(COALESCE(username,'')) LIKE ? ESCAPE '!' "
+        "OR lower(COALESCE(code,'')) LIKE ? ESCAPE '!')",
+      );
+      final like = _likeArg(q);
+      args.addAll([like, like, like]);
+    }
+    if (excludeIds.isNotEmpty) {
+      where.write(
+        ' AND member_id NOT IN (${List.filled(excludeIds.length, '?').join(',')})',
+      );
+      args.addAll(excludeIds);
+    }
+    final rows = await _db.rawQuery(
+      'SELECT COUNT(*) AS n FROM members_seen WHERE $where',
+      args,
+    );
+    return (rows.first['n'] as int?) ?? 0;
+  }
+
+  /// Single-row lookups (actor-proof binding, approval epoch) —
+  /// never load the roster to answer one question.
+  Future<Map<String, Object?>?> memberSeen(
+    String chatId,
+    String memberId,
+  ) async {
+    final rows = await _db.query(
+      'members_seen',
+      where: 'chat_id = ? AND member_id = ?',
+      whereArgs: [chatId, memberId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  Future<String?> memberIdForPubkey(String chatId, String pubkey) async {
+    final rows = await _db.query(
+      'members_seen',
+      columns: ['member_id'],
+      where: 'chat_id = ? AND pubkey = ?',
+      whereArgs: [chatId, pubkey],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['member_id'] as String?;
+  }
 
   /// Distinct message senders in a chat (member derivation leg).
   Future<List<Map<String, Object?>>> messageSenders(String chatId) =>
@@ -506,12 +668,18 @@ class AppDatabase {
         'ts': request.ts,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
 
-  Future<List<JoinRequest>> joinRequests(String chatId) async {
+  Future<List<JoinRequest>> joinRequests(
+    String chatId, {
+    int limit = 100,
+    int offset = 0,
+  }) async {
     final rows = await _db.query(
       'join_requests',
       where: 'chat_id = ?',
       whereArgs: [chatId],
       orderBy: 'ts DESC',
+      limit: limit,
+      offset: offset,
     );
     return rows
         .map(
@@ -947,6 +1115,17 @@ extension AppDatabaseStorage on AppDatabase {
   );
 }
 
+/// Indexes that keep 100k-member rooms O(page) on hot paths.
+/// IF NOT EXISTS everywhere: created on fresh install, on the
+/// v8 upgrade, and whenever group tables are (re)created.
+const scaleIndexes = <String>[
+  'CREATE INDEX IF NOT EXISTS idx_members_seen_name ON members_seen(chat_id, lower(name), member_id)',
+  'CREATE INDEX IF NOT EXISTS idx_members_seen_recent ON members_seen(chat_id, last_seen DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_members_seen_pubkey ON members_seen(chat_id, pubkey)',
+  'CREATE INDEX IF NOT EXISTS idx_join_requests_chat ON join_requests(chat_id, ts DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, created_at DESC, id DESC)',
+];
+
 /// Signal (E2EE) tables. Records are the serialized libsignal
 /// records, written durably (SQLite commit) before the store
 /// future completes — see lib/data/crypto/signal_stores.dart.
@@ -966,6 +1145,7 @@ const signalTables = <String>[
   'CREATE TABLE IF NOT EXISTS signal_dist_sent(room TEXT NOT NULL, pubkey TEXT NOT NULL, dist TEXT NOT NULL, PRIMARY KEY(room, pubkey))',
   'CREATE TABLE IF NOT EXISTS signal_archive(room TEXT NOT NULL, dist TEXT NOT NULL, bytes BLOB, ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room, dist))',
   'CREATE TABLE IF NOT EXISTS signal_known(room TEXT NOT NULL, pubkey TEXT NOT NULL, PRIMARY KEY(room, pubkey))',
+  'CREATE INDEX IF NOT EXISTS idx_signal_room_members_recent ON signal_room_members(room, last_seen DESC)',
 ];
 
 extension AppDatabaseE2ee on AppDatabase {
@@ -1016,6 +1196,9 @@ extension AppDatabaseE2ee on AppDatabase {
           'poll_json': message.poll == null
               ? null
               : jsonEncode(message.poll!.toJson()),
+          'sticker_id': message.stickerId,
+          'forward_from': message.forwardFromName,
+          'forward_count': message.forwardCount,
           'peaks': message.peaks.isEmpty ? null : message.peaks.join(','),
         },
         where: 'id = ?',

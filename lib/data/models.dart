@@ -174,6 +174,9 @@ class Message {
     this.mediaTag,
     this.mediaHash,
     this.poll,
+    this.stickerId,
+    this.forwardFromName,
+    this.forwardCount = 0,
   });
 
   final String id; // client UUID = idempotency key
@@ -237,7 +240,23 @@ class Message {
   final String? mediaTag;
   final String? mediaHash;
   final PollData? poll;
+
+  /// Built-in sticker id (web STICKERS pack) for type:'sticker'
+  /// messages; user stickers instead carry image data in
+  /// mediaData/mediaPath with mediaType image/*.
+  final String? stickerId;
+
+  /// Forward attribution (web forwardOf {id,fromName,count}):
+  /// original sender name + chain count (>=5 = forwarded many
+  /// times). 0 = not forwarded.
+  final String? forwardFromName;
+  final int forwardCount;
+  bool get isForwarded => forwardCount > 0;
   bool get isPoll => poll != null;
+  bool get isSticker => stickerId != null;
+  bool get isGif =>
+      mediaType == 'image/gif' ||
+      (mediaName?.toLowerCase().endsWith('.gif') ?? false);
   bool get isVoice =>
       (mediaType?.startsWith('audio/') ?? false) || durationMs > 0;
 
@@ -286,6 +305,9 @@ class Message {
     'media_tag': mediaTag,
     'media_hash': mediaHash,
     'poll_json': poll == null ? null : jsonEncode(poll!.toJson()),
+    'sticker_id': stickerId,
+    'forward_from': forwardFromName,
+    'forward_count': forwardCount,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -328,6 +350,9 @@ class Message {
     mediaTag: m['media_tag'] as String?,
     mediaHash: m['media_hash'] as String?,
     poll: PollData.fromStored(m['poll_json'] as String?),
+    stickerId: m['sticker_id'] as String?,
+    forwardFromName: m['forward_from'] as String?,
+    forwardCount: (m['forward_count'] as int?) ?? 0,
   );
 
   Message copyWith({

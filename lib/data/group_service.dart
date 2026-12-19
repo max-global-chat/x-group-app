@@ -9,6 +9,7 @@ import 'database.dart';
 import 'group_meta.dart';
 import 'identity_service.dart';
 import 'models.dart';
+import 'scale_policy.dart';
 import 'transport/mqtt_transport.dart';
 import 'transport/nostr_event.dart';
 import 'transport/secp256k1.dart';
@@ -25,6 +26,8 @@ class GroupInfoData {
     required this.changes,
     required this.iAmAdmin,
     required this.description,
+    this.seenCount = 0,
+    this.hasMoreMembers = false,
   });
   final Chat chat;
   final Map<String, dynamic> meta;
@@ -36,11 +39,22 @@ class GroupInfoData {
   final bool iAmAdmin;
   final GroupDescription? description;
 
+  /// Members in the first roster page only — [members] is one
+  /// lazy page (see GroupService.membersPage), never the whole
+  /// 100k roster. [seenCount] is the indexed COUNT(*) behind it.
+  final int seenCount;
+  final bool hasMoreMembers;
+
   int get memberCount {
-    final declared = meta['memberCount'];
-    final declaredCount = declared is num ? declared.toInt() : 0;
-    return declaredCount > members.length ? declaredCount : members.length;
+    final declared = GroupScale.clampMemberCount(
+      meta['memberCount'] is num ? meta['memberCount'] as num : null,
+    );
+    final seen = seenCount > members.length ? seenCount : members.length;
+    return declared > seen ? declared : seen;
   }
+
+  bool get isFull => GroupScale.isFull(memberCount);
+  bool get isAlmostFull => GroupScale.isAlmostFull(memberCount);
 }
 
 /// Group meta / members / join-approval / admin service.
@@ -122,6 +136,13 @@ class GroupService {
 
   final Map<String, int> _joinReqPublishedAt = {};
   final Map<String, int> _presencePublishedAt = {};
+  final PresenceSampler _presenceSampler = PresenceSampler();
+  final Map<String, int> _presenceWrittenAt = {};
+
+  /// True while presence ingest is being sampled (mega-group):
+  /// any online count derived from presence is approximate.
+  bool get presenceSampled =>
+      _presenceSampler.sampledRecently(DateTime.now().millisecondsSinceEpoch);
 
   // ---- meta load / defaults ----
 
@@ -176,14 +197,11 @@ class GroupService {
   Future<bool> iAmAdmin(String roomId) async =>
       isAdmin(await metaFor(roomId), myId);
 
-  Future<Map<String, String>> _boundDeviceIds(String roomId) async {
-    final rows = await db.membersSeen(roomId);
-    return {
-      for (final r in rows)
-        if (r['pubkey'] is String && (r['pubkey'] as String).isNotEmpty)
-          r['pubkey'] as String: r['member_id']! as String,
-    };
-  }
+  /// Actor-proof binding for ONE pubkey (the _actorEv signer).
+  /// Loading the whole roster to answer this was O(members) per
+  /// meta apply — untenable at 100k.
+  Future<String> _boundDeviceId(String roomId, String pubkey) async =>
+      pubkey.isEmpty ? '' : (await db.memberIdForPubkey(roomId, pubkey) ?? '');
 
   Future<bool> _verify(
     Map<String, dynamic> meta, {
@@ -192,14 +210,15 @@ class GroupService {
     required String clockField,
     required bool requireBound,
   }) async {
-    final bound = await _boundDeviceIds(roomId);
+    final signerPub = NostrEvent.tryParse(meta['_actorEv'])?.pubkey ?? '';
+    final bound = await _boundDeviceId(roomId, signerPub);
     return GroupMetaProtocol.verifyActor(
       meta,
       actorId: actorId,
       clockField: clockField,
       roomId: roomId,
       requireBound: requireBound,
-      boundDeviceId: (pub) => bound[pub] ?? '',
+      boundDeviceId: (pub) => pub == signerPub ? bound : '',
       myPubkey: myPubkey,
       myDeviceId: myId,
     );
@@ -402,10 +421,10 @@ class GroupService {
     );
     if (data['memberCount'] is num &&
         memberCountTs >= storedClock('memberCountTs')) {
-      final count = (data['memberCount'] as num).toInt().clamp(0, 5000);
+      final count = GroupScale.clampMemberCount(data['memberCount'] as num);
       final current = (meta['memberCount'] as num?)?.toInt() ?? 0;
       if (count > current) {
-        final seen = (await db.membersSeen(roomId)).length;
+        final seen = await db.membersSeenCount(roomId);
         final by = GroupMetaProtocol.cleanCtl(data['memberCountBy'], 128);
         final allowed =
             count <= seen ||
@@ -582,9 +601,16 @@ class GroupService {
     final chat = await db.chat(roomId);
     if (chat == null || chat.left) return;
     final safety = GroupSafety.fromMeta(meta['safety']);
+    // Epoch grandfathering: joined locally at/before approval
+    // was enabled (or legacy chat with no join time) stays in.
     final state = !safety.approveJoin || isAdmin(meta, myId)
         ? 'joined'
-        : safety.stateFor(myId);
+        : safety.stateFor(
+            myId,
+            memberSinceMs: chat.createdAt > 0
+                ? chat.createdAt
+                : safety.approveSince,
+          );
     if (state != chat.joinState) {
       await db.upsertChat(chat.copyWith(joinState: state));
       onChanged?.call();
@@ -660,7 +686,7 @@ class GroupService {
     final now = DateTime.now().millisecondsSinceEpoch;
     change(meta, now);
     // Member count only ever grows (PWA monotonic rule).
-    final derived = (await members(roomId)).length;
+    final derived = await knownMemberCount(roomId);
     final declared = (meta['memberCount'] as num?)?.toInt() ?? 0;
     if (derived > declared) {
       meta['memberCount'] = derived;
@@ -742,18 +768,24 @@ class GroupService {
     await _mutate(roomId, (m, now) {
       final safety = GroupSafety.fromMeta(m['safety'])
         ..setApproveJoin(value, now);
-      // Grandfather everyone already seen, like the PWA, so
-      // switching approval on does not lock out current members.
+      // Grandfather current members so switching approval on
+      // does not lock them out. Small groups enumerate everyone
+      // into the explicit list (legacy exact behaviour). Large
+      // groups must NOT: 100k ids in meta would be megabytes
+      // republished on every edit — epoch grandfathering
+      // (approveSince + first-seen) covers them instead.
       if (value) {
-        for (final member
-            in _lastKnownMembers[roomId] ?? const <GroupMember>[]) {
-          if (member.id != myId) {
-            safety.decide(
-              member.id,
-              approve: true,
-              pub: member.pubkey ?? '',
-              nowMs: now,
-            );
+        final seen = _lastKnownMembers[roomId] ?? const <GroupMember>[];
+        if (seen.length <= GroupScale.enumerateGrandfatherUpTo) {
+          for (final member in seen) {
+            if (member.id != myId) {
+              safety.decide(
+                member.id,
+                approve: true,
+                pub: member.pubkey ?? '',
+                nowMs: now,
+              );
+            }
           }
         }
       }
@@ -808,6 +840,10 @@ class GroupService {
 
   /// Derived roster: me + admins + message senders + everyone in
   /// members_seen. You first, then admins, then by name.
+  ///
+  /// LEGACY / small-group path: materialises the whole roster.
+  /// UI and hot paths use [membersPage]; this remains for tests
+  /// and approval grandfathering in small groups.
   Future<List<GroupMember>> members(String roomId) async {
     final meta = await metaFor(roomId);
     final admins = adminsOf(meta);
@@ -879,8 +915,106 @@ class GroupService {
           if (a.isAdmin != b.isAdmin) return a.isAdmin ? -1 : 1;
           return a.name.toLowerCase().compareTo(b.name.toLowerCase());
         });
-    _lastKnownMembers[roomId] = list;
+    // Only cache small rosters (approval grandfathering); a 100k
+    // list pinned in memory per room is exactly what we avoid.
+    if (list.length <= GroupScale.enumerateGrandfatherUpTo) {
+      _lastKnownMembers[roomId] = list;
+    } else {
+      _lastKnownMembers.remove(roomId);
+    }
     return list;
+  }
+
+  /// Known member count without materialising the roster:
+  /// max(declared meta count, indexed seen COUNT(*) + me).
+  Future<int> knownMemberCount(String roomId) async {
+    final meta = await metaFor(roomId);
+    final declared = GroupScale.clampMemberCount(
+      meta['memberCount'] is num ? meta['memberCount'] as num : null,
+    );
+    final seen = await db.membersSeenCount(roomId) + 1;
+    return declared > seen ? declared : seen;
+  }
+
+  Future<bool> isFull(String roomId) async =>
+      GroupScale.isFull(await knownMemberCount(roomId));
+
+  GroupMember _memberFromRow(Map<String, Object?> row, Set<String> adminIds) =>
+      GroupMember(
+        id: row['member_id']! as String,
+        name: (row['name'] as String?)?.isNotEmpty == true
+            ? row['name']! as String
+            : 'Someone',
+        username: row['username'] as String?,
+        code: row['code'] as String?,
+        country: (row['country'] as String?) ?? '',
+        pubkey: row['pubkey'] as String?,
+        isAdmin: adminIds.contains(row['member_id']),
+        lastSeen: (row['last_seen'] as int?) ?? 0,
+      );
+
+  /// One lazy roster page for Group info: indexed SQL over
+  /// members_seen (name/@username/code search included), with
+  /// me + admins pinned on the first page. [offset] counts
+  /// non-pinned rows. Returns the page, the total matching
+  /// count, and whether more pages exist. O(page) at any size.
+  Future<({List<GroupMember> members, int total, bool hasMore})> membersPage(
+    String roomId, {
+    String query = '',
+    int offset = 0,
+    int limit = GroupScale.rosterPageSize,
+  }) async {
+    final meta = await metaFor(roomId);
+    final admins = adminsOf(meta);
+    final adminIds = admins.map((a) => a.id).toSet();
+    final pinnedIds = <String>[myId, ...adminIds.where((id) => id != myId)];
+    final q = query.trim().toLowerCase();
+    bool matches(GroupMember m) =>
+        q.isEmpty ||
+        m.name.toLowerCase().contains(q) ||
+        (m.username ?? '').toLowerCase().contains(q) ||
+        (m.code ?? '').toLowerCase().contains(q);
+
+    final pinned = <GroupMember>[];
+    if (offset == 0) {
+      final p = profile();
+      final me = GroupMember(
+        id: myId,
+        name: p.displayName,
+        username: p.username,
+        code: p.code,
+        pubkey: myPubkey.isEmpty ? null : myPubkey,
+        isAdmin: adminIds.contains(myId),
+        isMe: true,
+        lastSeen: DateTime.now().millisecondsSinceEpoch,
+      );
+      if (matches(me)) pinned.add(me);
+      for (final admin in admins) {
+        if (admin.id == myId) continue;
+        final row = await db.memberSeen(roomId, admin.id);
+        final member = row == null
+            ? GroupMember(id: admin.id, name: admin.name, isAdmin: true)
+            : _memberFromRow(row, adminIds);
+        if (matches(member)) pinned.add(member);
+      }
+    }
+    final rows = await db.membersSeenPage(
+      roomId,
+      query: query,
+      limit: limit,
+      offset: offset,
+      excludeIds: pinnedIds,
+    );
+    final restTotal = await db.membersSeenCount(
+      roomId,
+      query: query,
+      excludeIds: pinnedIds,
+    );
+    return (
+      members: [...pinned, for (final r in rows) _memberFromRow(r, adminIds)],
+      total: restTotal + pinned.length,
+      hasMore: offset + rows.length < restTotal,
+    );
   }
 
   Future<GroupInfoData> load(String roomId) async {
@@ -889,12 +1023,15 @@ class GroupService {
     final meta = await metaFor(roomId);
     final safety = GroupSafety.fromMeta(meta['safety']);
     final pending = await pendingRequests(roomId, safety);
+    final firstPage = await membersPage(roomId);
     return GroupInfoData(
       chat: chat,
       meta: meta,
       admins: adminsOf(meta),
       safety: safety,
-      members: await members(roomId),
+      members: firstPage.members,
+      seenCount: firstPage.total,
+      hasMoreMembers: firstPage.hasMore,
       pending: pending,
       changes: await db.memberChanges(roomId),
       iAmAdmin: isAdmin(meta, myId),
@@ -912,16 +1049,30 @@ class GroupService {
         safety ?? GroupSafety.fromMeta((await metaFor(roomId))['safety']);
     if (!sf.approveJoin) return const [];
     final now = DateTime.now().millisecondsSinceEpoch;
-    final requests = await db.joinRequests(roomId);
-    return requests.where((r) {
-      if (r.ts < now - 7 * 24 * 60 * 60 * 1000) return false;
-      if (sf.stateFor(r.memberId) == 'approved') return false;
+    // First page only for the admin badge/list; a join storm in
+    // a mega-group must not load every request to render info.
+    final requests = await db.joinRequests(
+      roomId,
+      limit: GroupScale.pendingPageSize,
+    );
+    final pending = <JoinRequest>[];
+    for (final r in requests) {
+      if (r.ts < now - 7 * 24 * 60 * 60 * 1000) continue;
+      // Epoch grandfathering keys off when this phone first saw
+      // the member, never the request timestamp: a fresh joiner
+      // whose clock/request predates approveSince must still wait.
+      final seen = await db.memberSeen(roomId, r.memberId);
+      final firstSeen = (seen?['first_seen'] as int?) ?? 0;
+      if (sf.stateFor(r.memberId, memberSinceMs: firstSeen) == 'approved') {
+        continue;
+      }
       final declinedAt = sf.decisionFor(r.memberId).declinedAt;
       if (declinedAt > 0 && r.ts <= declinedAt + 24 * 60 * 60 * 1000) {
-        return false;
+        continue;
       }
-      return true;
-    }).toList();
+      pending.add(r);
+    }
+    return pending;
   }
 
   /// Ingest a signed join request from `<room>/joinreq`
@@ -960,7 +1111,10 @@ class GroupService {
     final meta = await metaFor(roomId);
     final safety = GroupSafety.fromMeta(meta['safety']);
     if (!safety.approveJoin) return false;
-    if (safety.stateFor(deviceId) == 'approved' || isAdmin(meta, deviceId)) {
+    final prior = await db.memberSeen(roomId, deviceId);
+    final firstSeen = (prior?['first_seen'] as int?) ?? 0;
+    if (safety.stateFor(deviceId, memberSinceMs: firstSeen) == 'approved' ||
+        isAdmin(meta, deviceId)) {
       return false;
     }
     final declinedAt = safety.decisionFor(deviceId).declinedAt;
@@ -986,7 +1140,9 @@ class GroupService {
       code: request.code,
       country: request.country,
       pubkey: from,
-      atMs: ts,
+      // Arrival time, not the claimed request ts: first_seen
+      // drives epoch grandfathering and must not be backdatable.
+      atMs: now,
     );
     onChanged?.call();
     return true;
@@ -1061,6 +1217,18 @@ class GroupService {
   Future<void> ingestPresence(String roomId, Map<String, dynamic> data) async {
     final id = GroupMetaProtocol.cleanCtl(data['id'], 128);
     if (id.isEmpty || id == myId) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    // Sampled ingest: in a 100k group heartbeats arrive far
+    // faster than any phone should write SQLite rows. Dropped
+    // heartbeats are harmless (next one lands within the
+    // publish interval; message senders are always recorded).
+    if (!_presenceSampler.allow(now)) return;
+    // Same member again within 10 min: last_seen freshness is
+    // not worth a SELECT+INSERT per heartbeat.
+    final key = '$roomId|$id';
+    if (now - (_presenceWrittenAt[key] ?? 0) < 10 * 60 * 1000) return;
+    if (_presenceWrittenAt.length > 5000) _presenceWrittenAt.clear();
+    _presenceWrittenAt[key] = now;
     final pub = data['pub'];
     await db.noteMemberSeen(
       roomId,
@@ -1079,7 +1247,15 @@ class GroupService {
 
   Future<void> publishPresence(String roomId) async {
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - (_presencePublishedAt[roomId] ?? 0) < 60000) return;
+    // Interval grows with group size (60s small -> 30min at
+    // 100k) plus a deterministic per-device jitter, so a
+    // mega-group's heartbeats spread instead of thundering.
+    final known = await knownMemberCount(roomId);
+    final interval = GroupScale.presenceIntervalMs(known);
+    final jitter = GroupScale.presenceJitterMs(roomId, myId, interval ~/ 2);
+    if (now - (_presencePublishedAt[roomId] ?? 0) < interval + jitter) {
+      return;
+    }
     _presencePublishedAt[roomId] = now;
     final p = profile();
     await _publish(roomId, {
@@ -1218,10 +1394,10 @@ class GroupService {
           decoded['byId'] != byId) {
         return false;
       }
-      final bound = await _boundDeviceIds(roomId);
+      final bound = await _boundDeviceId(roomId, proof.pubkey);
       final authorPub = message.senderPubkey;
       final boundOk =
-          bound[proof.pubkey] == byId ||
+          bound == byId ||
           (isAuthor && authorPub != null && proof.pubkey == authorPub) ||
           (byId == myId && proof.pubkey == myPubkey);
       if (!boundOk) return false;

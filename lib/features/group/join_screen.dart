@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../app/app_state.dart';
 import '../../data/group_meta.dart';
+import '../../data/scale_policy.dart';
 import '../home/home_screen.dart';
 import 'group_avatar.dart';
 
@@ -27,6 +28,7 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
   bool _loading = true;
   bool _notFound = false;
   bool _approveJoin = false;
+  bool _reportedFull = false;
   bool _alreadyMember = false;
   bool _joining = false;
 
@@ -50,6 +52,11 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
       final logo = GroupMetaProtocol.validLogo(meta['logo']);
       if (logo != null && logo.isNotEmpty) _logo = logo;
       _approveJoin = GroupSafety.fromMeta(meta['safety']).approveJoin;
+      _reportedFull = GroupScale.isFull(
+        GroupScale.clampMemberCount(
+          meta['memberCount'] is num ? meta['memberCount'] as num : null,
+        ),
+      );
     }
     try {
       final preview = await widget.state.api.groupPreview(widget.roomId);
@@ -113,6 +120,10 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                       ? 'This invite link may be wrong, or the group '
                             'has not published its preview yet. You can '
                             'still try joining with the link.'
+                      : _reportedFull
+                      ? 'This group is reported full (100,000 members). '
+                            'That count can be out of date, so you can '
+                            'still try to join.'
                       : _approveJoin
                       ? 'New members need admin approval to join. '
                             'You can see the group name and picture now; '

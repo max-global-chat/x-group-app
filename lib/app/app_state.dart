@@ -335,6 +335,8 @@ class AppState extends ChangeNotifier {
     Message? replyTo,
     int durationMs = 0,
     List<int> peaks = const [],
+    String? forwardFromName,
+    int forwardCount = 0,
   }) async {
     await _requireCanSend(chat);
     final id = Ids.newId('msg');
@@ -367,6 +369,8 @@ class AppState extends ChangeNotifier {
       replyToId: replyTo?.id,
       replyToSender: replyTo?.sender,
       replyToSnippet: replyTo == null ? null : snippetOf(replyTo),
+      forwardFromName: forwardFromName,
+      forwardCount: forwardCount,
     );
     if (chat.kind == ChatKind.saved) {
       await db.insertIncoming(message, countUnread: false);
@@ -593,7 +597,113 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<Message> sendText(Chat chat, String text, {Message? replyTo}) async {
+  /// Send a built-in sticker instantly (web sendSticker parity:
+  /// only the pack id travels). Works in DMs and groups alike.
+  Future<Message> sendSticker(
+    Chat chat,
+    String stickerId, {
+    Message? replyTo,
+    String? forwardFromName,
+    int forwardCount = 0,
+  }) async {
+    await _requireCanSend(chat);
+    final message = Message(
+      id: Ids.newId('msg'),
+      chatId: chat.id,
+      sender: profile.displayName,
+      senderId: identity.deviceId,
+      senderPubkey: identity.publicKeyHex,
+      body: 'Sticker',
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+      expiresAt: chat.disappearMs > 0
+          ? DateTime.now().millisecondsSinceEpoch + chat.disappearMs
+          : null,
+      status: chat.kind == ChatKind.saved
+          ? MessageStatus.sent
+          : MessageStatus.pending,
+      stickerId: stickerId,
+      forwardFromName: forwardFromName,
+      forwardCount: forwardCount,
+      replyToId: replyTo?.id,
+      replyToSender: replyTo?.sender,
+      replyToSnippet: replyTo == null ? null : snippetOf(replyTo),
+    );
+    if (chat.kind == ChatKind.saved) {
+      await db.insertIncoming(message, countUnread: false);
+    } else {
+      await db.insertOutgoing(message);
+    }
+    await reloadChats();
+    unawaited(sync?.flushOutbox() ?? Future.value());
+    return message;
+  }
+
+  /// Forward [message] to [target] as a NEW message from me
+  /// (web forwardMessage parity): attribution keeps the original
+  /// sender, chain count increments. Text, stickers, polls
+  /// (fresh, no votes) and on-device media (incl. GIFs, bytes
+  /// unchanged) forward; deleted/locked/not-downloaded media
+  /// cannot.
+  Future<Message> forwardMessage(Chat target, Message message) async {
+    if (message.deleted || message.locked) {
+      throw StateError('This message cannot be forwarded.');
+    }
+    final fromName = message.isForwarded
+        ? (message.forwardFromName ?? message.sender)
+        : message.sender;
+    final count = message.isForwarded ? message.forwardCount + 1 : 1;
+    if (message.isSticker) {
+      return sendSticker(
+        target,
+        message.stickerId!,
+        forwardFromName: fromName,
+        forwardCount: count,
+      );
+    }
+    if (message.isPoll) {
+      final poll = message.poll!;
+      return sendPoll(
+        target,
+        question: poll.question,
+        options: poll.options,
+        allowMultiple: poll.allowMultiple,
+        voterVis: poll.voterVis,
+        forwardFromName: fromName,
+        forwardCount: count,
+      );
+    }
+    if (message.hasMedia) {
+      if (!message.mediaOnDevice) {
+        throw StateError('Download this file first, then forward it.');
+      }
+      return sendAttachment(
+        target,
+        sourcePath: message.mediaPath!,
+        fileName: message.mediaName ?? 'file',
+        mimeType: message.mediaType,
+        size: message.mediaSize,
+        caption: message.isVoice ? '' : message.body,
+        durationMs: message.durationMs,
+        peaks: message.peaks,
+        forwardFromName: fromName,
+        forwardCount: count,
+      );
+    }
+    return sendText(
+      target,
+      message.body,
+      forwardFromName: fromName,
+      forwardCount: count,
+    );
+  }
+
+  Future<Message> sendText(
+    Chat chat,
+    String text, {
+    Message? replyTo,
+    String? forwardFromName,
+    int forwardCount = 0,
+  }) async {
     await _requireCanSend(chat);
     final message = Message(
       id: Ids.newId('msg'),
@@ -612,6 +722,8 @@ class AppState extends ChangeNotifier {
       replyToId: replyTo?.id,
       replyToSender: replyTo?.sender,
       replyToSnippet: replyTo == null ? null : snippetOf(replyTo),
+      forwardFromName: forwardFromName,
+      forwardCount: forwardCount,
     );
     if (chat.kind == ChatKind.saved) {
       await db.insertIncoming(message, countUnread: false);
@@ -665,6 +777,10 @@ class AppState extends ChangeNotifier {
         ? 'This message was deleted'
         : m.body.isNotEmpty
         ? m.body
+        : m.isSticker
+        ? 'Sticker'
+        : m.isGif
+        ? 'GIF'
         : m.isVoice
         ? '🎤 Voice note'
         : m.hasMedia
@@ -743,17 +859,20 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> toggleStar(Message message) async {
-    await db.setStarred(message.id, !message.starred);
+    final current = await db.messageById(message.id) ?? message;
+    await db.setStarred(message.id, !current.starred);
     notifyListeners();
   }
 
   /// Shared pin, max 3 per chat on send (WhatsApp/PWA PIN_MAX).
   Future<void> togglePin(Chat chat, Message message) async {
-    if (!message.pinned && (await db.pinnedMessages(chat.id)).length >= 3) {
+    // Read current state: callers may hold a stale copy.
+    final current = await db.messageById(message.id) ?? message;
+    if (!current.pinned && (await db.pinnedMessages(chat.id)).length >= 3) {
       throw StateError('Only 3 messages can be pinned. Unpin one first.');
     }
     final event = {
-      'kind': message.pinned ? 'unpin' : 'pin',
+      'kind': current.pinned ? 'unpin' : 'pin',
       'v': 1,
       'id': 'p_${Ids.newId('x').substring(2)}',
       'targetId': message.id,
@@ -764,7 +883,7 @@ class AppState extends ChangeNotifier {
     if (sync != null) {
       await sync!.sendSideEvent(chat.id, 'pins', event);
     } else {
-      await db.applyPin(message.id, !message.pinned, event['ts'] as int);
+      await db.applyPin(message.id, !current.pinned, event['ts'] as int);
     }
     notifyListeners();
   }
@@ -918,6 +1037,8 @@ class AppState extends ChangeNotifier {
     bool allowMultiple = true,
     String voterVis = 'everyone',
     int endAt = 0,
+    String? forwardFromName,
+    int forwardCount = 0,
   }) async {
     await _requireCanSend(chat);
     final poll = PollData.fromWire({
@@ -950,6 +1071,8 @@ class AppState extends ChangeNotifier {
           ? MessageStatus.sent
           : MessageStatus.pending,
       poll: poll,
+      forwardFromName: forwardFromName,
+      forwardCount: forwardCount,
     );
     if (chat.kind == ChatKind.saved) {
       await db.insertIncoming(message, countUnread: false);

@@ -16,6 +16,7 @@ import '../../data/group_service.dart';
 import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
+import '../../data/scale_policy.dart';
 import '../home/home_screen.dart';
 import '../search/search_screen.dart';
 import 'group_avatar.dart';
@@ -38,7 +39,14 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   late final TabController _tabs;
   GroupInfoData? _data;
   String _memberQuery = '';
-  bool _showAllMembers = false;
+  // Lazy roster: one SQL page at a time, virtualised by
+  // ListView.builder. Never the whole 100k list in memory/UI.
+  List<GroupMember> _roster = const [];
+  int _rosterTotal = 0;
+  int _rosterPinned = 0;
+  bool _rosterHasMore = false;
+  bool _rosterLoading = false;
+  Timer? _searchDebounce;
   final _memberSearchFocus = FocusNode();
 
   AppState get state => widget.state;
@@ -56,6 +64,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   void dispose() {
     state.removeListener(_load);
     _tabs.dispose();
+    _searchDebounce?.cancel();
     _memberSearchFocus.dispose();
     super.dispose();
   }
@@ -63,7 +72,19 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   Future<void> _load() async {
     try {
       final data = await state.groups.load(roomId);
-      if (mounted) setState(() => _data = data);
+      if (mounted) {
+        setState(() {
+          _data = data;
+          if (_memberQuery.isEmpty) {
+            _roster = data.members;
+            _rosterTotal = data.seenCount;
+            _rosterHasMore = data.hasMoreMembers;
+            _rosterPinned = data.members
+                .where((m) => m.isMe || m.isAdmin)
+                .length;
+          }
+        });
+      }
     } catch (_) {
       // Group deleted locally while open: leave the screen.
       if (mounted && Navigator.of(context).canPop()) {
@@ -223,83 +244,161 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
 
   // ---- Members tab ----
 
+  Future<void> _searchMembers(String value) async {
+    setState(() => _memberQuery = value);
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 300), () async {
+      final page = await state.groups.membersPage(roomId, query: value);
+      if (!mounted || _memberQuery != value) return;
+      setState(() {
+        _roster = page.members;
+        _rosterTotal = page.total;
+        _rosterHasMore = page.hasMore;
+        _rosterPinned = page.members.where((m) => m.isMe || m.isAdmin).length;
+      });
+    });
+  }
+
+  Future<void> _loadMoreMembers() async {
+    if (_rosterLoading || !_rosterHasMore) return;
+    _rosterLoading = true;
+    try {
+      final offset = _roster.length - _rosterPinned;
+      final page = await state.groups.membersPage(
+        roomId,
+        query: _memberQuery,
+        offset: offset < 0 ? 0 : offset,
+      );
+      if (!mounted) return;
+      setState(() {
+        _roster = [..._roster, ...page.members];
+        _rosterTotal = page.total;
+        _rosterHasMore = page.hasMore;
+      });
+    } finally {
+      _rosterLoading = false;
+    }
+  }
+
   Widget _membersTab(GroupInfoData data) {
-    final query = _memberQuery.trim().toLowerCase();
-    final filtered = data.members.where((m) {
-      if (query.isEmpty) return true;
-      return m.name.toLowerCase().contains(query) ||
-          (m.username ?? '').toLowerCase().contains(query) ||
-          (m.code ?? '').toLowerCase().contains(query);
-    }).toList();
-    final visible = _showAllMembers || query.isNotEmpty
-        ? filtered
-        : filtered.take(8).toList();
-    return ListView(
+    // Header rows + roster rows + footer, built lazily: only
+    // visible rows exist as widgets, however large the group.
+    const headerCount = 5;
+    return ListView.builder(
       padding: EdgeInsets.zero,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-          child: Text(
-            '${data.memberCount} members',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: TextField(
-            focusNode: _memberSearchFocus,
-            decoration: const InputDecoration(
-              hintText: 'Search members',
-              prefixIcon: Icon(Icons.search),
-              isDense: true,
+      itemCount: headerCount + _roster.length + 3,
+      itemBuilder: (context, index) {
+        if (index == 0) {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Text(
+              _memberQuery.isEmpty
+                  ? '${data.memberCount} members'
+                  : '$_rosterTotal matching members',
+              style: Theme.of(context).textTheme.titleSmall,
             ),
-            onChanged: (value) => setState(() => _memberQuery = value),
-          ),
-        ),
-        ListTile(
-          leading: const CircleAvatar(child: Icon(Icons.person_add)),
-          title: const Text('Add members'),
-          subtitle: Text(
-            data.safety.approveJoin
-                ? 'Share the invite link — new members need admin approval'
-                : 'Share the invite link — anyone with it can join',
-          ),
-          onTap: () => _addMembersSheet(data),
-        ),
-        if (data.pending.isNotEmpty && (data.iAmAdmin || data.admins.isEmpty))
-          ListTile(
+          );
+        }
+        if (index == 1) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: TextField(
+              focusNode: _memberSearchFocus,
+              decoration: const InputDecoration(
+                hintText: 'Search members',
+                prefixIcon: Icon(Icons.search),
+                isDense: true,
+              ),
+              onChanged: _searchMembers,
+            ),
+          );
+        }
+        if (index == 2) {
+          if (data.isFull) {
+            return const ListTile(
+              leading: CircleAvatar(child: Icon(Icons.group_off)),
+              title: Text('This group is full'),
+              subtitle: Text(
+                '100,000 members — no one new can be added until '
+                'someone leaves. Existing members keep full access.',
+              ),
+            );
+          }
+          return ListTile(
+            leading: const CircleAvatar(child: Icon(Icons.person_add)),
+            title: const Text('Add members'),
+            subtitle: Text(
+              data.isAlmostFull
+                  ? 'Almost full — ${data.memberCount} of 100,000 members'
+                  : data.safety.approveJoin
+                  ? 'Share the invite link — new members need admin approval'
+                  : 'Share the invite link — anyone with it can join',
+            ),
+            onTap: () => _addMembersSheet(data),
+          );
+        }
+        if (index == 3) {
+          if (data.pending.isEmpty || !(data.iAmAdmin || data.admins.isEmpty)) {
+            return const SizedBox.shrink();
+          }
+          return ListTile(
             leading: Badge(
               label: Text('${data.pending.length}'),
               child: const CircleAvatar(child: Icon(Icons.how_to_reg)),
             ),
             title: const Text('Pending requests'),
-            subtitle: Text('${data.pending.length} waiting for approval'),
+            subtitle: Text(
+              data.pending.length >= GroupScale.pendingPageSize
+                  ? '${GroupScale.pendingPageSize}+ waiting for approval'
+                  : '${data.pending.length} waiting for approval',
+            ),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _pendingSheet(data),
-          ),
-        const Divider(),
-        for (final member in visible) _memberRow(data, member),
-        if (!_showAllMembers && filtered.length > visible.length)
-          ListTile(
-            title: Text('See all ${filtered.length} members'),
+          );
+        }
+        if (index == 4) return const Divider();
+        final memberIndex = index - headerCount;
+        if (memberIndex < _roster.length) {
+          if (_rosterHasMore && memberIndex >= _roster.length - 5) {
+            WidgetsBinding.instance.addPostFrameCallback(
+              (_) => _loadMoreMembers(),
+            );
+          }
+          return _memberRow(data, _roster[memberIndex]);
+        }
+        final footer = memberIndex - _roster.length;
+        if (footer == 0) {
+          if (!_rosterHasMore) return const SizedBox.shrink();
+          return ListTile(
+            title: Text(
+              'Showing ${_roster.length} of $_rosterTotal — load more',
+            ),
             trailing: const Icon(Icons.expand_more),
-            onTap: () => setState(() => _showAllMembers = true),
-          ),
-        const Divider(),
-        ListTile(
-          leading: const Icon(Icons.history),
-          title: const Text('View member changes'),
-          onTap: () => _memberChangesSheet(data),
-        ),
-        const Padding(
+            onTap: _loadMoreMembers,
+          );
+        }
+        if (footer == 1) {
+          return Column(
+            children: [
+              const Divider(),
+              ListTile(
+                leading: const Icon(Icons.history),
+                title: const Text('View member changes'),
+                onTap: () => _memberChangesSheet(data),
+              ),
+            ],
+          );
+        }
+        return const Padding(
           padding: EdgeInsets.all(16),
           child: Text(
             'Members shown are people this phone has seen in the '
-            'group. There is no server roster.',
+            'group, loaded a page at a time. There is no server '
+            'roster.',
             style: TextStyle(fontSize: 12),
           ),
-        ),
-      ],
+        );
+      },
     );
   }
 
