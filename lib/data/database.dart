@@ -12,7 +12,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 7;
+  static const _version = 9;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -132,6 +132,19 @@ class AppDatabase {
           }
           await _createSlice6Tables(db);
         }
+        if (oldVersion < 9) {
+          await addColumn(
+            'chats',
+            "auto_download TEXT NOT NULL DEFAULT 'default'",
+          );
+        }
+        if (oldVersion < 8) {
+          // Worker 8: thumbnails, chunk manifest, receipts,
+          // resumable transfers, pagination index.
+          await addColumn('messages', 'thumb_path TEXT');
+          await addColumn('messages', 'media_chunks TEXT');
+          await _createMediaSyncTables(db);
+        }
       },
       onCreate: (db, _) async {
         final batch = db.batch();
@@ -146,6 +159,7 @@ class AppDatabase {
             disappear_ms INTEGER NOT NULL DEFAULT 0,
             favorite INTEGER NOT NULL DEFAULT 0,
             media_visibility TEXT NOT NULL DEFAULT 'default',
+            auto_download TEXT NOT NULL DEFAULT 'default',
             left_group INTEGER NOT NULL DEFAULT 0,
             join_state TEXT NOT NULL DEFAULT 'joined')''');
         batch.execute('''
@@ -164,7 +178,7 @@ class AppDatabase {
             pinned_ts INTEGER NOT NULL DEFAULT 0,
             duration_ms INTEGER NOT NULL DEFAULT 0, peaks TEXT,
             media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT,
-            poll_json TEXT)''');
+            poll_json TEXT, thumb_path TEXT, media_chunks TEXT)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -185,6 +199,7 @@ class AppDatabase {
         await _createGroupTables(db);
         await _createSlice6Tables(db);
         await _createPollTables(db);
+        await _createMediaSyncTables(db);
       },
     );
     return AppDatabase(db);
@@ -206,16 +221,44 @@ class AppDatabase {
     conflictAlgorithm: ConflictAlgorithm.replace,
   );
 
+  /// Latest [limit] messages, oldest-first for display. (Was
+  /// ASC LIMIT: chats over the cap showed the oldest page and
+  /// new messages never appeared.) Use [messagesPage] to page
+  /// further back 30-50 at a time.
   Future<List<Message>> messages(String chatId, {int limit = 200}) async {
+    final page = await messagesPage(chatId, limit: limit);
+    return page.messages;
+  }
+
+  /// One page ending before ([beforeCreatedAt],[beforeId])
+  /// (exclusive cursor; null = newest page). Returns messages
+  /// oldest-first plus whether older history exists.
+  Future<({List<Message> messages, bool hasMore})> messagesPage(
+    String chatId, {
+    int limit = 40,
+    int? beforeCreatedAt,
+    String? beforeId,
+  }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final capped = limit.clamp(1, 500);
+    final where = StringBuffer(
+      'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)',
+    );
+    final args = <Object?>[chatId, now];
+    if (beforeCreatedAt != null && beforeId != null) {
+      where.write(' AND (created_at < ? OR (created_at = ? AND id < ?))');
+      args.addAll([beforeCreatedAt, beforeCreatedAt, beforeId]);
+    }
     final rows = await _db.query(
       'messages',
-      where: 'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)',
-      whereArgs: [chatId, now],
-      orderBy: 'created_at ASC',
-      limit: limit,
+      where: where.toString(),
+      whereArgs: args,
+      orderBy: 'created_at DESC, id DESC',
+      limit: capped + 1,
     );
-    return rows.map(Message.fromMap).toList();
+    final hasMore = rows.length > capped;
+    final page = rows.take(capped).toList().reversed;
+    return (messages: page.map(Message.fromMap).toList(), hasMore: hasMore);
   }
 
   /// Disappearing-messages sweep: delete rows whose sender-set
@@ -330,11 +373,13 @@ class AppDatabase {
         where: 'message_id = ?',
         whereArgs: [messageId],
       );
-      await txn.update(
-        'messages',
-        {'status': MessageStatus.sent.name},
-        where: 'id = ?',
-        whereArgs: [messageId],
+      // Monotonic: a receipt may have beaten the outbox flush
+      // (peer filed it via MQTT before server ack) — never
+      // regress delivered/read back to sent.
+      await txn.rawUpdate(
+        "UPDATE messages SET status = 'sent' WHERE id = ? "
+        "AND status IN ('pending','sending','failed')",
+        [messageId],
       );
     });
   }
@@ -596,6 +641,8 @@ class AppDatabase {
           'media_iv': null,
           'media_tag': null,
           'media_hash': null,
+          'media_chunks': null,
+          'thumb_path': null,
           'pinned': 0,
           'starred': 0,
         },
@@ -642,6 +689,8 @@ class AppDatabase {
         'reactions',
         'side_outbox',
         'poll_votes',
+        'receipts',
+        'media_transfers',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -1026,5 +1075,227 @@ extension AppDatabaseE2ee on AppDatabase {
         [message.body, message.chatId, message.createdAt],
       );
     });
+  }
+}
+
+/// Worker 8 tables: receipts (delivered/read/played per peer),
+/// resumable chunked transfers. Created on fresh install and on
+/// upgrade to v8; IF NOT EXISTS so a partial upgrade heals.
+Future<void> _createMediaSyncTables(Database db) async {
+  await db.execute('''CREATE TABLE IF NOT EXISTS receipts(
+    chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
+    by_id TEXT NOT NULL, kind TEXT NOT NULL,
+    ts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(chat_id, message_id, by_id, kind))''');
+  await db.execute(
+    'CREATE INDEX IF NOT EXISTS idx_receipts_msg '
+    'ON receipts(message_id, kind)',
+  );
+  await db.execute('''CREATE TABLE IF NOT EXISTS media_transfers(
+    message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+    kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active',
+    total_chunks INTEGER NOT NULL DEFAULT 0,
+    done_chunks INTEGER NOT NULL DEFAULT 0,
+    manifest TEXT, updated_at INTEGER NOT NULL DEFAULT 0)''');
+  await db.execute(
+    'CREATE INDEX IF NOT EXISTS idx_messages_page '
+    'ON messages(chat_id, created_at DESC, id DESC)',
+  );
+}
+
+/// One peer receipt. kind: delivered|read|played.
+class Receipt {
+  const Receipt({
+    required this.chatId,
+    required this.messageId,
+    required this.byId,
+    required this.kind,
+    required this.ts,
+  });
+  final String chatId;
+  final String messageId;
+  final String byId;
+  final String kind;
+  final int ts;
+}
+
+/// Resumable chunked transfer row (upload or download).
+class MediaTransfer {
+  const MediaTransfer({
+    required this.messageId,
+    required this.chatId,
+    required this.kind,
+    required this.state,
+    required this.totalChunks,
+    required this.doneChunks,
+    this.manifest,
+    this.updatedAt = 0,
+  });
+  final String messageId;
+  final String chatId;
+  final String kind; // upload|download
+  final String state; // active|paused|failed|done
+  final int totalChunks;
+  final int doneChunks;
+  final String? manifest;
+  final int updatedAt;
+  double get progress =>
+      totalChunks == 0 ? 0 : (doneChunks / totalChunks).clamp(0, 1);
+}
+
+extension AppDatabaseMediaSync on AppDatabase {
+  /// Apply a peer receipt idempotently; advance my message tick
+  /// monotonically (read/played > delivered > sent). Returns the
+  /// new status when it advanced, else null.
+  Future<MessageStatus?> applyReceipt(Receipt r) async {
+    if (!const {'delivered', 'read', 'played'}.contains(r.kind)) return null;
+    await _db.insert('receipts', {
+      'chat_id': r.chatId,
+      'message_id': r.messageId,
+      'by_id': r.byId,
+      'kind': r.kind,
+      'ts': r.ts,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    final target = r.kind == 'delivered'
+        ? MessageStatus.delivered
+        : MessageStatus.read;
+    final msg = await messageById(r.messageId);
+    if (msg == null || !msg.mine) return null;
+    if (target.rank <= msg.status.rank) return null;
+    await _db.update(
+      'messages',
+      {'status': target.name},
+      where: 'id = ?',
+      whereArgs: [r.messageId],
+    );
+    return target;
+  }
+
+  Future<List<Receipt>> receiptsFor(String messageId) async {
+    final rows = await _db.query(
+      'receipts',
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+      orderBy: 'ts ASC',
+    );
+    return rows
+        .map(
+          (r) => Receipt(
+            chatId: r['chat_id']! as String,
+            messageId: r['message_id']! as String,
+            byId: r['by_id']! as String,
+            kind: r['kind']! as String,
+            ts: (r['ts'] as int?) ?? 0,
+          ),
+        )
+        .toList();
+  }
+
+  /// Inbound message ids in a chat not yet read-receipted by me
+  /// (tracked in settings cursor per chat by caller via ts).
+  Future<List<Message>> inboundSince(String chatId, int afterTs) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'chat_id = ? AND mine = 0 AND locked = 0 AND created_at > ?',
+      whereArgs: [chatId, afterTs],
+      orderBy: 'created_at ASC',
+      limit: 200,
+    );
+    return rows.map(Message.fromMap).toList();
+  }
+
+  Future<void> setMessageStatus(String id, MessageStatus status) async {
+    final msg = await messageById(id);
+    if (msg == null) return;
+    // failed is a queue state, not a tick: allow pending->failed
+    // and failed->pending (retry), never regress a real tick.
+    final queueTransition = msg.status.isQueued && status.isQueued;
+    if (status.rank < msg.status.rank && !queueTransition) {
+      return;
+    }
+    await _db.update(
+      'messages',
+      {'status': status.name},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  /// Manual retry of a queued/failed message: due now, attempts
+  /// reset, tick back to pending clock.
+  Future<void> retryOutbox(String messageId) async {
+    await _db.update(
+      'outbox',
+      {'attempts': 0, 'next_retry': 0},
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+    );
+    await setMessageStatus(messageId, MessageStatus.pending);
+  }
+
+  Future<void> saveTransfer(MediaTransfer t) => _db.insert('media_transfers', {
+    'message_id': t.messageId,
+    'chat_id': t.chatId,
+    'kind': t.kind,
+    'state': t.state,
+    'total_chunks': t.totalChunks,
+    'done_chunks': t.doneChunks,
+    'manifest': t.manifest,
+    'updated_at': DateTime.now().millisecondsSinceEpoch,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<MediaTransfer?> transfer(String messageId) async {
+    final rows = await _db.query(
+      'media_transfers',
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    return MediaTransfer(
+      messageId: r['message_id']! as String,
+      chatId: r['chat_id']! as String,
+      kind: r['kind']! as String,
+      state: r['state']! as String,
+      totalChunks: (r['total_chunks'] as int?) ?? 0,
+      doneChunks: (r['done_chunks'] as int?) ?? 0,
+      manifest: r['manifest'] as String?,
+      updatedAt: (r['updated_at'] as int?) ?? 0,
+    );
+  }
+
+  Future<List<MediaTransfer>> transfers() async {
+    final rows = await _db.query('media_transfers', orderBy: 'updated_at DESC');
+    final out = <MediaTransfer>[];
+    for (final r in rows) {
+      out.add((await transfer(r['message_id']! as String))!);
+    }
+    return out;
+  }
+
+  Future<void> deleteTransfer(String messageId) => _db.delete(
+    'media_transfers',
+    where: 'message_id = ?',
+    whereArgs: [messageId],
+  );
+
+  Future<void> setThumbPath(String messageId, String thumbPath) => _db.update(
+    'messages',
+    {'thumb_path': thumbPath},
+    where: 'id = ?',
+    whereArgs: [messageId],
+  );
+
+  /// Newest messages across chats for the E2EE backup-sync
+  /// section (budgeted by caller). Locked placeholders and
+  /// inline media bytes are excluded by the caller.
+  Future<List<Message>> recentMessages({int limit = 400}) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'locked = 0 AND deleted = 0',
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit,
+    );
+    return rows.map(Message.fromMap).toList();
   }
 }

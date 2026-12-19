@@ -16,8 +16,10 @@ import '../../data/group_meta.dart';
 import '../../data/image_compressor.dart';
 import '../../data/permission_service.dart';
 import '../../data/voice_service.dart';
+import '../../data/database.dart' show MediaTransfer;
 import '../group/group_avatar.dart';
 import '../group/group_info_screen.dart';
+import 'chat_gallery_screen.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.state, required this.chat});
@@ -42,6 +44,9 @@ class _ChatScreenState extends State<ChatScreen> {
   final _player = VoicePlayer();
   Timer? _recordTimer;
   bool _composerEmpty = true;
+  bool _hasMore = false;
+  bool _loadingOlder = false;
+  bool _initialLoaded = false;
 
   /// Live chat row (name/logo/muted/left change under us).
   Chat get _chat =>
@@ -55,6 +60,18 @@ class _ChatScreenState extends State<ChatScreen> {
     _player.onChanged = () {
       if (mounted) setState(() {});
     };
+    _player.onPlayed = (messageId) {
+      final m = _messages.where((e) => e.id == messageId).firstOrNull;
+      if (m != null) widget.state.noteVoicePlayed(m);
+    };
+    _scroll.addListener(() {
+      if (_scroll.hasClients &&
+          _scroll.position.pixels < 240 &&
+          _hasMore &&
+          !_loadingOlder) {
+        unawaited(_loadOlder());
+      }
+    });
     _composer.addListener(() {
       final empty = _composer.text.trim().isEmpty;
       if (empty != _composerEmpty && mounted) {
@@ -78,7 +95,18 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _load() async {
-    final messages = await widget.state.messages(widget.chat.id);
+    final nearBottom =
+        !_scroll.hasClients ||
+        _scroll.position.maxScrollExtent - _scroll.position.pixels < 320;
+    final page = await widget.state.messagesPage(widget.chat.id, limit: 40);
+    // Merge: keep older pages already loaded, refresh newest.
+    final freshIds = page.messages.map((m) => m.id).toSet();
+    final older = _messages.where((m) => !freshIds.contains(m.id)).toList();
+    final messages = [...older, ...page.messages]
+      ..sort((a, b) {
+        final byTs = a.createdAt.compareTo(b.createdAt);
+        return byTs != 0 ? byTs : a.id.compareTo(b.id);
+      });
     final reactions = await widget.state.reactions(widget.chat.id);
     final pinned = await widget.state.pinned(widget.chat.id);
     final pollVotes = <String, List<PollVote>>{};
@@ -97,17 +125,52 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!mounted) return;
     setState(() {
       _messages = messages;
+      if (!_initialLoaded) _hasMore = page.hasMore;
       _reactions = reactions;
       _pinned = pinned;
       _pollVotes = pollVotes;
       _memberCount = memberCount;
       _iAmAdmin = iAmAdmin;
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scroll.hasClients) {
-        _scroll.jumpTo(_scroll.position.maxScrollExtent);
-      }
-    });
+    if (!_initialLoaded || nearBottom) {
+      _initialLoaded = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scroll.hasClients) {
+          _scroll.jumpTo(_scroll.position.maxScrollExtent);
+        }
+      });
+    }
+  }
+
+  Future<void> _loadOlder() async {
+    if (_loadingOlder || !_hasMore || _messages.isEmpty) return;
+    _loadingOlder = true;
+    try {
+      final beforeExtent = _scroll.hasClients
+          ? _scroll.position.maxScrollExtent
+          : 0.0;
+      final beforePixels = _scroll.hasClients ? _scroll.position.pixels : 0.0;
+      final page = await widget.state.messagesPage(
+        widget.chat.id,
+        limit: 40,
+        before: _messages.first,
+      );
+      if (!mounted) return;
+      final known = _messages.map((m) => m.id).toSet();
+      final older = page.messages.where((m) => !known.contains(m.id)).toList();
+      setState(() {
+        _messages = [...older, ..._messages];
+        _hasMore = page.hasMore;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scroll.hasClients) {
+          final delta = _scroll.position.maxScrollExtent - beforeExtent;
+          _scroll.jumpTo(beforePixels + delta);
+        }
+      });
+    } finally {
+      _loadingOlder = false;
+    }
   }
 
   Future<void> _send() async {
@@ -551,15 +614,34 @@ class _ChatScreenState extends State<ChatScreen> {
     if (m.isVoice) return _voiceBubble(m);
     final children = <Widget>[];
     if (m.isImage && m.mediaOnDevice) {
+      if (m.thumbPath == null) {
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => unawaited(widget.state.ensureThumbnail(m)),
+        );
+      }
       children.add(
         ClipRRect(
           borderRadius: BorderRadius.circular(12),
           child: Image.file(
-            File(m.mediaPath!),
+            // Lazy thumbnail (320px) while scrolling; full file
+            // only on tap/open.
+            File(m.thumbPath ?? m.mediaPath!),
             width: 240,
+            height: 180,
             fit: BoxFit.cover,
-            // Decode at display size, not full camera resolution.
-            cacheWidth: 720,
+            cacheWidth: 480,
+            frameBuilder: (context, child, frame, wasSync) => frame == null
+                ? const SizedBox(
+                    width: 240,
+                    height: 180,
+                    child: Center(child: CircularProgressIndicator()),
+                  )
+                : child,
+            errorBuilder: (_, _, _) => const SizedBox(
+              width: 240,
+              height: 180,
+              child: Center(child: Icon(Icons.broken_image)),
+            ),
           ),
         ),
       );
@@ -580,6 +662,12 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
       );
     }
+    final transfer = widget.state.transfers[m.id];
+    if (transfer != null &&
+        transfer.state != 'done' &&
+        transfer.totalChunks > 0) {
+      children.add(_transferBar(m, transfer));
+    }
     return InkWell(
       onTap: () async {
         if (m.mediaOnDevice) {
@@ -597,14 +685,79 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Future<void> _startRecording() async {
+  Widget _transferBar(Message m, MediaTransfer t) {
+    final pct = (t.progress * 100).round();
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 130,
+            child: LinearProgressIndicator(value: t.progress),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            '${t.kind == 'upload' ? 'Sending' : 'Downloading'} $pct% '
+            '(${t.doneChunks}/${t.totalChunks})'
+            '${t.state == 'paused' ? ' · paused' : ''}'
+            '${t.state == 'failed' ? ' · will retry' : ''}',
+            style: const TextStyle(fontSize: 12),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              t.state == 'paused' ? Icons.play_arrow : Icons.pause,
+              size: 18,
+            ),
+            tooltip: t.state == 'paused' ? 'Resume transfer' : 'Pause transfer',
+            onPressed: () async {
+              if (t.state == 'paused') {
+                await widget.state.resumeTransfer(m);
+              } else {
+                await widget.state.pauseTransfer(m);
+              }
+              await _load();
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Tick ladder: clock pending/sending, ! failed (tap retry),
+  /// one tick sent, double delivered, double blue read/played.
+  Widget _ticks(Message m) {
+    final (icon, color, label) = switch (m.status) {
+      MessageStatus.pending => (
+        Icons.schedule,
+        Colors.grey,
+        'Queued — will send when online. Tap to retry now.',
+      ),
+      MessageStatus.sending => (Icons.schedule, Colors.grey, 'Sending…'),
+      MessageStatus.failed => (
+        Icons.error_outline,
+        Colors.red,
+        'Not sent. Tap to retry.',
+      ),
+      MessageStatus.sent => (Icons.done, Colors.grey, 'Sent'),
+      MessageStatus.delivered => (Icons.done_all, Colors.grey, 'Delivered'),
+      MessageStatus.read => (Icons.done_all, Colors.lightBlue, 'Read'),
+    };
+    return InkWell(
+      onTap: m.status.isQueued ? () => widget.state.retryMessage(m) : null,
+      child: Icon(icon, size: 15, color: color, semanticLabel: label),
+    );
+  }
+
+  Future<void> _startRecording({bool lock = false}) async {
     // Mic permission at first use only.
     final st = await widget.state.permissions.request(AppPermission.microphone);
     if (!st.usable) {
       _snack('Microphone permission is off.');
       return;
     }
-    if (!await _recorder.start()) {
+    if (!await _recorder.start(lock: lock)) {
       _snack('Could not start recording.');
       return;
     }
@@ -676,40 +829,108 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _voiceBubble(Message m) {
     final playing = _player.playingId == m.id && _player.isPlaying;
-    final progress =
-        _player.playingId == m.id && _player.duration.inMilliseconds > 0
-        ? _player.position.inMilliseconds / _player.duration.inMilliseconds
-        : 0.0;
-    return Row(
+    final progress = _player.playingId == m.id ? _player.progress : 0.0;
+    final transfer = widget.state.transfers[m.id];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        IconButton(
-          icon: Icon(playing ? Icons.pause_circle : Icons.play_circle),
-          tooltip: playing ? 'Pause voice note' : 'Play voice note',
-          onPressed: () async {
-            if (m.mediaOnDevice) {
-              await _player.toggle(m.id, m.mediaPath!);
-            } else {
-              final ok = await widget.state.downloadMedia(m);
-              _snack(ok ? 'Saved to this phone.' : 'Download failed.');
-              await _load();
-            }
-          },
-        ),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            _waveform(m.peaks, progress: progress),
-            Text(
-              m.mediaOnDevice
-                  ? _fmtDuration(m.durationMs)
-                  : '${_fmtDuration(m.durationMs)} · tap play to download',
-              style: const TextStyle(fontSize: 12),
+            IconButton(
+              icon: Icon(playing ? Icons.pause_circle : Icons.play_circle),
+              tooltip: playing ? 'Pause voice note' : 'Play voice note',
+              onPressed: () async {
+                if (m.mediaOnDevice) {
+                  await _player.toggle(m.id, m.mediaPath!);
+                } else {
+                  final ok = await widget.state.downloadMedia(m);
+                  _snack(ok ? 'Saved to this phone.' : 'Download failed.');
+                  await _load();
+                }
+              },
+            ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Waveform scrub: tap or drag to seek.
+                GestureDetector(
+                  onTapDown: (d) => _scrubVoice(m, d.localPosition.dx),
+                  onHorizontalDragUpdate: (d) =>
+                      _scrubVoice(m, d.localPosition.dx),
+                  child: _waveform(m.peaks, progress: progress),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      m.mediaOnDevice
+                          ? _fmtDuration(m.durationMs)
+                          : '${_fmtDuration(m.durationMs)} · tap play to download',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    const SizedBox(width: 8),
+                    // Speed chip 0.5x-2x.
+                    InkWell(
+                      onTap: () async {
+                        await _player.cycleSpeed();
+                        if (mounted) setState(() {});
+                      },
+                      child: Chip(
+                        label: Text(
+                          VoiceQuality.speedLabel(_player.speed),
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ],
         ),
+        // Audio reactions: react while listening, no long-press.
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final emoji in ['❤️', '😂', '👍', '😮'])
+              InkWell(
+                onTap: () async {
+                  await widget.state.toggleReaction(_chat, m, emoji);
+                  await _load();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 2,
+                  ),
+                  child: Text(emoji, style: const TextStyle(fontSize: 16)),
+                ),
+              ),
+            if (m.mine && m.status == MessageStatus.read)
+              const Text('Played', style: TextStyle(fontSize: 11)),
+          ],
+        ),
+        if (transfer != null &&
+            transfer.state != 'done' &&
+            transfer.totalChunks > 0)
+          _transferBar(m, transfer),
       ],
     );
+  }
+
+  Future<void> _scrubVoice(Message m, double dx) async {
+    if (!m.mediaOnDevice) return;
+    await _player.scrub(
+      m.id,
+      m.mediaPath!,
+      VoiceQuality.scrubFraction(dx, 150),
+      knownDurationMs: m.durationMs,
+    );
+    if (mounted) setState(() {});
   }
 
   Widget _reactionChips(Message m) {
@@ -879,6 +1100,18 @@ class _ChatScreenState extends State<ChatScreen> {
     final dark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       appBar: AppBar(
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.photo_library),
+            tooltip: 'Media in this chat',
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) =>
+                    ChatGalleryScreen(state: widget.state, chat: _chat),
+              ),
+            ),
+          ),
+        ],
         title: InkWell(
           onTap: _chat.kind == ChatKind.group
               ? () => Navigator.of(context).push(
@@ -893,7 +1126,12 @@ class _ChatScreenState extends State<ChatScreen> {
           child: Row(
             children: [
               if (_chat.kind == ChatKind.group) ...[
-                GroupAvatar(name: _chat.title, logo: _chat.logo, radius: 20),
+                GroupAvatar(
+                  name: _chat.title,
+                  logo: _chat.logo,
+                  radius: 20,
+                  pending: widget.state.pendingAvatars.contains(_chat.id),
+                ),
                 const SizedBox(width: 10),
               ],
               Expanded(
@@ -902,26 +1140,22 @@ class _ChatScreenState extends State<ChatScreen> {
                   children: [
                     Text(_chat.title, overflow: TextOverflow.ellipsis),
                     Text(
-                      widget.state.typingNames(_chat.id).isNotEmpty
-                          ? '${widget.state.typingNames(_chat.id).join(', ')} typing…'
-                          : widget.state.onlineCount(_chat.id) > 0 &&
-                                _chat.kind == ChatKind.group
-                          ? '${widget.state.onlineCount(_chat.id)} online'
-                          : switch (_chat.kind) {
-                              ChatKind.group =>
-                                _chat.left
-                                    ? 'You left this group'
-                                    : _chat.joinState == 'waiting'
-                                    ? 'Waiting for approval'
-                                    : _memberCount > 0
-                                    ? '$_memberCount members'
-                                    : 'Group',
-                              ChatKind.dm =>
-                                _chat.username != null
-                                    ? '@${_chat.username}'
-                                    : 'Direct message',
-                              ChatKind.saved => 'Only you can see these',
-                            },
+                      widget.state.presenceLabel(_chat) ??
+                          switch (_chat.kind) {
+                            ChatKind.group =>
+                              _chat.left
+                                  ? 'You left this group'
+                                  : _chat.joinState == 'waiting'
+                                  ? 'Waiting for approval'
+                                  : _memberCount > 0
+                                  ? '$_memberCount members'
+                                  : 'Group',
+                            ChatKind.dm =>
+                              _chat.username != null
+                                  ? '@${_chat.username}'
+                                  : 'Direct message',
+                            ChatKind.saved => 'Only you can see these',
+                          },
                       style: const TextStyle(
                         fontSize: 12,
                         color: Colors.white70,
@@ -986,6 +1220,33 @@ class _ChatScreenState extends State<ChatScreen> {
                 overflow: TextOverflow.ellipsis,
               ),
               actions: const [SizedBox.shrink()],
+            ),
+          if ((widget.state.downloadFailures[_chat.id] ?? const []).isNotEmpty)
+            MaterialBanner(
+              leading: const Icon(Icons.cloud_off),
+              content: Text(
+                '${widget.state.downloadFailures[_chat.id]!.length} '
+                'media download(s) failed in this chat.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () =>
+                      widget.state.dismissDownloadFailures(_chat.id),
+                  child: const Text('Dismiss'),
+                ),
+                TextButton(
+                  onPressed: () async {
+                    await widget.state.retryDownloadFailures(_chat.id);
+                    await _load();
+                  },
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          if (_hasMore)
+            TextButton(
+              onPressed: _loadingOlder ? null : _loadOlder,
+              child: Text(_loadingOlder ? 'Loading…' : 'Load older messages'),
             ),
           Expanded(
             child: _messages.isEmpty
@@ -1108,13 +1369,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                   ),
                                   if (m.mine && !m.deleted) ...[
                                     const SizedBox(height: 2),
-                                    Icon(
-                                      m.status == MessageStatus.sent
-                                          ? Icons.done_all
-                                          : Icons.schedule,
-                                      size: 14,
-                                      semanticLabel: m.status.name,
-                                    ),
+                                    _ticks(m),
                                   ],
                                 ],
                               ),
@@ -1146,11 +1401,40 @@ class _ChatScreenState extends State<ChatScreen> {
                 padding: const EdgeInsets.all(10),
                 child: Row(
                   children: [
-                    const Icon(Icons.fiber_manual_record, color: Colors.red),
+                    Icon(
+                      _recorder.paused
+                          ? Icons.pause_circle
+                          : Icons.fiber_manual_record,
+                      color: Colors.red,
+                    ),
                     const SizedBox(width: 8),
                     Text(_fmtDuration(_recorder.elapsed.inMilliseconds)),
                     const SizedBox(width: 8),
                     Expanded(child: _waveform(_recorder.livePeaks)),
+                    if (!_recorder.locked)
+                      IconButton(
+                        icon: const Icon(Icons.lock_outline),
+                        tooltip: 'Lock recording (hands-free)',
+                        onPressed: () => setState(() => _recorder.lock()),
+                      )
+                    else
+                      const Icon(Icons.lock, size: 18),
+                    IconButton(
+                      icon: Icon(
+                        _recorder.paused ? Icons.play_arrow : Icons.pause,
+                      ),
+                      tooltip: _recorder.paused
+                          ? 'Resume recording'
+                          : 'Pause recording',
+                      onPressed: () async {
+                        if (_recorder.paused) {
+                          await _recorder.resume();
+                        } else {
+                          await _recorder.pause();
+                        }
+                        if (mounted) setState(() {});
+                      },
+                    ),
                     IconButton(
                       icon: const Icon(Icons.delete_outline),
                       tooltip: 'Cancel recording',
@@ -1193,10 +1477,13 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                     const SizedBox(width: 8),
                     if (_composerEmpty)
-                      IconButton.filled(
-                        onPressed: _startRecording,
-                        icon: const Icon(Icons.mic),
-                        tooltip: 'Record voice note',
+                      GestureDetector(
+                        onLongPress: () => _startRecording(lock: true),
+                        child: IconButton.filled(
+                          onPressed: _startRecording,
+                          icon: const Icon(Icons.mic),
+                          tooltip: 'Record voice note (long-press to lock)',
+                        ),
                       )
                     else
                       IconButton.filled(

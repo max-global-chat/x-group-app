@@ -1,0 +1,14 @@
+# X Group API media/sync headers — STAGED, NOT DEPLOYED.
+# Merge into the API directory .htaccess only in a reviewed
+# deploy. API JSON is never cacheable (envelopes/cursors);
+# compression cuts envelope poll payloads on slow networks.
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE application/json
+</IfModule>
+<IfModule mod_headers.c>
+  Header set Cache-Control "no-store" "expr=%{REQUEST_URI} =~ m#^/api/#"
+  Header set X-Content-Type-Options "nosniff"
+</IfModule>
+# Uploads never land here (media = Blossom ciphertext), so cap
+# request bodies at the API's own envelope/bundle limits.
+LimitRequestBody 2097152

@@ -122,6 +122,51 @@ class NotificationService {
     if (badgeCount > 0) await setBadge(badgeCount);
   }
 
+  /// Digest summary: one notification for a burst in a chat,
+  /// inbox-style lines (preview toggle honoured by caller
+  /// passing generic lines when preview is off).
+  Future<void> showDigest({
+    required String chatId,
+    required String title,
+    required List<String> lines,
+    int badgeCount = 0,
+  }) async {
+    await init();
+    final count = lines.length;
+    await _plugin.show(
+      chatId.hashCode & 0x7fffffff,
+      title,
+      '$count new messages',
+      NotificationDetails(
+        android: AndroidNotificationDetails(
+          _channel.id,
+          _channel.name,
+          channelDescription: _channel.description,
+          importance: Importance.high,
+          priority: Priority.high,
+          playSound: sound,
+          enableVibration: vibrate,
+          number: badgeCount > 0 ? badgeCount : null,
+          category: AndroidNotificationCategory.message,
+          visibility: NotificationVisibility.private,
+          styleInformation: InboxStyleInformation(
+            lines.take(6).toList(),
+            contentTitle: title,
+            summaryText: '$count new messages',
+          ),
+        ),
+        iOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: sound,
+          badgeNumber: badgeCount,
+          threadIdentifier: chatId,
+        ),
+      ),
+      payload: chatId,
+    );
+  }
+
   Future<void> cancelForChat(String chatId) async {
     await init();
     await _plugin.cancel(chatId.hashCode & 0x7fffffff);

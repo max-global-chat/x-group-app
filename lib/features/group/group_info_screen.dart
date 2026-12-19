@@ -18,6 +18,7 @@ import '../../data/media_store.dart';
 import '../../data/models.dart';
 import '../home/home_screen.dart';
 import '../search/search_screen.dart';
+import 'avatar_crop.dart';
 import 'group_avatar.dart';
 
 /// WhatsApp-style group info: collapsing header (photo, name,
@@ -122,7 +123,12 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     const SizedBox(height: 40),
-                    GroupAvatar(name: chat.title, logo: chat.logo, radius: 52),
+                    GroupAvatar(
+                      name: chat.title,
+                      logo: chat.logo,
+                      radius: 52,
+                      pending: state.pendingAvatars.contains(chat.id),
+                    ),
                     const SizedBox(height: 12),
                     Text(
                       chat.title,
@@ -304,14 +310,37 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   Widget _memberRow(GroupInfoData data, GroupMember member) {
+    final online = !member.isMe && state.isMemberOnline(roomId, member.id);
     final subtitle = [
+      if (online) 'online',
       if (member.username != null && member.username!.isNotEmpty)
         '@${member.username}',
       if (member.code != null && member.code!.isNotEmpty) member.code!,
       if (member.country.isNotEmpty) GroupMetaProtocol.flagFor(member.country),
     ].join(' · ');
     return ListTile(
-      leading: GroupAvatar(name: member.name, radius: 24),
+      leading: Stack(
+        children: [
+          GroupAvatar(name: member.name, radius: 24),
+          if (online)
+            Positioned(
+              right: 0,
+              bottom: 0,
+              child: Container(
+                width: 12,
+                height: 12,
+                decoration: BoxDecoration(
+                  color: Colors.green,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: Theme.of(context).scaffoldBackgroundColor,
+                    width: 2,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
       title: Text(member.isMe ? 'You' : member.name),
       subtitle: subtitle.isEmpty ? null : Text(subtitle),
       trailing: member.isAdmin
@@ -859,25 +888,37 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     );
     if (choice == 'remove') {
       await _guard(
-        () => state.groups.setLogo(roomId, ''),
+        () => state.setGroupLogo(data.chat, ''),
         'Group photo removed for everyone.',
       );
       return;
     }
     if (choice != 'pick') return;
-    // Any photo: auto-resized/compressed under the PWA 200k cap.
+    // Square crop + WebP 512-1024 under the PWA 200k cap.
+    // Silent update: meta only, no chat notice/push.
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     final bytes = await File(picked.path).readAsBytes();
-    final compressed = ImageCompressor.compress(bytes, ImageTargets.group);
+    if (!mounted) return;
+    final crop = await showAvatarCrop(
+      context,
+      bytes,
+      title: 'Crop group photo',
+    );
+    if (crop == null) return;
+    final compressed = AvatarCompressor.squareAvatar(
+      bytes,
+      maxBytes: ImageTargets.group.maxBytes,
+      crop: crop,
+    );
     if (compressed == null) {
       _snack('That file is not a photo we can read. Try JPG or PNG.');
       return;
     }
     await _guard(
-      () => state.groups.setLogo(roomId, compressed.dataUrl),
+      () => state.setGroupLogo(data.chat, compressed.dataUrl),
       'Group photo updated for everyone '
-      '(${compressed.width}×${compressed.height}, '
+      '(${compressed.width}×${compressed.height} WebP, '
       '${compressed.sizeLabel}).',
     );
   }

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../models.dart';
+import 'chunked_media.dart';
 import 'nostr_event.dart';
 
 /// Wire envelope codec — byte-compatible with the PWA.
@@ -101,6 +102,7 @@ abstract final class Envelope {
     String? mediaIv,
     String? mediaTag,
     String? mediaHash,
+    Map<String, dynamic>? chunks,
   }) => {
     'v': 1,
     'id': message.id,
@@ -129,6 +131,9 @@ abstract final class Envelope {
     'mediaIv': ?mediaIv,
     'mediaTag': ?mediaTag,
     'mediaHash': ?mediaHash,
+    // Chunked large file: manifest inside this Signal-encrypted
+    // object only; hosts hold per-chunk ciphertext.
+    'chunks': ?chunks,
     if (message.durationMs > 0) 'duration': message.durationMs / 1000,
     if (message.peaks.isNotEmpty) 'peaks': message.peaks,
     if (message.replyToId != null)
@@ -313,6 +318,9 @@ abstract final class Envelope {
                 raw['mediaHash'] is String &&
                 RegExp(r'^[0-9a-f]{64}$').hasMatch(raw['mediaHash'] as String)
             ? raw['mediaHash'] as String
+            : null,
+        mediaChunks: isMedia && raw['chunks'] != null
+            ? ChunkManifest.fromJson(raw['chunks'])?.encode()
             : null,
         durationMs: raw['duration'] is num
             ? ((raw['duration'] as num) * 1000).round().clamp(0, 3600000)

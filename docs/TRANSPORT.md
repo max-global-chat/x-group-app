@@ -99,3 +99,43 @@ the exact signed event the server leg stores (incl. push flag
 presence/profile and side-events ride MQTT + relays, either
 confirming counts. Events >100KB never go to relays (PWA
 NOSTR_MAX). Key exchange is no longer MQTT-only.
+
+## Worker 8 media/sync (feat/media-sync)
+
+- Voice: HD AAC 128 kbps/48 kHz, lock + pause/resume recording,
+  playback speed 0.5x-2x, waveform scrub, in-bubble audio
+  reactions, played receipt.
+- Receipts: `receipts` channel (MQTT) / `receipt` (Nostr),
+  Signal-encrypted side events like reactions. Delivered on
+  file, read on chat open (cursor per chat), played on voice
+  playback. Tick ladder pending/sending/sent/delivered/read/
+  failed is monotonic in SQLite (`receipts` table, DB v8);
+  group tick advances on first peer receipt, per-peer rows kept.
+- Pagination: `messagesPage` cursor (created_at,id), 40/page,
+  newest first; `messages()` returns latest N (was oldest N).
+  Lazy 320px thumbnails on disk (`thumb_path`).
+- Chunked large files (>8 MB): 4 MB chunks, per-chunk AES-GCM
+  ciphertext to Blossom, manifest inside the Signal envelope +
+  persisted transfer row; pause/resume/restart skip finished
+  chunks; download verifies each chunk into `.part`, renames
+  when complete. Ceiling 512 chunks = 2 GB.
+- Multi-device: sync section inside the password-wrapped E2EE
+  account bundle (budgeted, union merge, debounced auto-backup
+  + 5-minute pull while signed in). No plaintext server history.
+- Presence: badges home/header/members; `hideOnline` now gates
+  publishing and hides others' presence (reciprocity).
+- Hostinger: staged only in `docs/hostinger-media-sync/`
+  (indexes, prune cron parse-checked, headers) — NOT deployed.
+
+## Phase 5 (DP/logo, gallery, digest)
+- DP/group logo: square-crop UI, WebP 512-1024 within existing
+  PWA data-URL caps, optimistic initials + pending spinner,
+  rate limit 5/hour per scope (persisted), silent group update
+  (retained meta + share preview only — no notice, no push).
+- Per-chat gallery (all/photos/videos/files/voice, lazy thumbs)
+  from chat header; per-chat auto-download override
+  (default/always/never, DB v9) beats global; download failures
+  surface as banners with Retry/Dismiss in chat + gallery.
+- Notification digest (Settings toggle): bursts batch per chat,
+  flush at 5 messages or 60s, inbox-style summary; preview-off
+  lines stay generic; opening the chat cancels the digest.

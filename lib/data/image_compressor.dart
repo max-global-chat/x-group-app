@@ -8,17 +8,19 @@ import 'package:image/image.dart' as img;
 /// tells them the resulting size. Nothing is rejected for being
 /// "too large" — quality/dimensions step down until it fits.
 abstract final class ImageTargets {
-  /// Profile photo: small square, data URL must stay <=30k chars.
-  static const profile = ImageTarget(maxDimension: 256, maxBytes: 21000);
+  /// Profile photo (DP): square crop, WebP 512-1024px, data
+  /// URL must stay <=30k chars (PWA cap) so bytes <=21k.
+  static const profile = ImageTarget(maxDimension: 1024, maxBytes: 21000);
   static const profileGuidance =
-      'Any photo works — we shrink it to 256×256, under ~21 KB, '
-      'automatically.';
+      'Any photo works — square-cropped and saved as WebP '
+      '(512-1024px, under ~21 KB) automatically.';
 
-  /// Group photo: data URL <=200k chars (PWA cap).
-  static const group = ImageTarget(maxDimension: 384, maxBytes: 145000);
+  /// Group logo: square crop, WebP 512-1024px, data URL
+  /// <=200k chars (PWA cap).
+  static const group = ImageTarget(maxDimension: 1024, maxBytes: 145000);
   static const groupGuidance =
-      'Any photo works — we shrink it to 384×384, under ~145 KB, '
-      'automatically.';
+      'Any photo works — square-cropped and saved as WebP '
+      '(512-1024px, under ~145 KB) automatically.';
 
   /// Chat photo: readable but light on data/storage.
   static const media = ImageTarget(maxDimension: 1600, maxBytes: 900000);
@@ -39,12 +41,14 @@ class CompressedImage {
     required this.width,
     required this.height,
     required this.originalBytes,
+    this.mime = 'image/jpeg',
   });
   final Uint8List bytes;
   final int width;
   final int height;
   final int originalBytes;
-  String get dataUrl => 'data:image/jpeg;base64,${base64Encode(bytes)}';
+  final String mime;
+  String get dataUrl => 'data:$mime;base64,${base64Encode(bytes)}';
   String get sizeLabel => formatSize(bytes.length);
   static String formatSize(int bytes) => bytes < 1024
       ? '$bytes B'
@@ -94,5 +98,100 @@ abstract final class ImageCompressor {
       height: image.height,
       originalBytes: input.length,
     );
+  }
+}
+
+/// Square crop rectangle as fractions of the source image
+/// (0..1), chosen in the crop UI; null = centre square.
+class SquareCrop {
+  const SquareCrop({this.left = 0.5, this.top = 0.5, this.zoom = 1});
+  final double left; // centre x fraction
+  final double top; // centre y fraction
+  final double zoom; // 1 = largest square, >1 tighter
+}
+
+/// Avatar change rate limit: 5 per hour per scope (profile /
+/// each group). Stops logo-flapping meta/preview spam; the
+/// change itself stays silent (meta only, never a push).
+abstract final class AvatarRateLimit {
+  static const maxPerHour = 5;
+  static const windowMs = 3600000;
+
+  static List<int> prune(List<int> stamps, int nowMs) =>
+      stamps.where((t) => nowMs - t < windowMs && t <= nowMs).toList()..sort();
+
+  static bool canChange(List<int> stamps, int nowMs) =>
+      prune(stamps, nowMs).length < maxPerHour;
+
+  /// Minutes until the next change is allowed (0 = allowed).
+  static int retryAfterMinutes(List<int> stamps, int nowMs) {
+    final recent = prune(stamps, nowMs);
+    if (recent.length < maxPerHour) return 0;
+    final freesAt = recent[recent.length - maxPerHour] + windowMs;
+    return ((freesAt - nowMs) / 60000).ceil().clamp(1, 60);
+  }
+}
+
+extension AvatarCompressor on ImageCompressor {
+  /// DP/group logo pipeline: bake orientation, square crop,
+  /// resize into 512..1024, WebP lossy stepping quality (then
+  /// dimension toward 512) until [maxBytes] fits. Never rejects
+  /// a decodable photo; returns null only when undecodable.
+  static CompressedImage? squareAvatar(
+    List<int> input, {
+    required int maxBytes,
+    SquareCrop crop = const SquareCrop(),
+  }) {
+    final decoded = img.decodeImage(Uint8List.fromList(input));
+    if (decoded == null) return null;
+    final image = img.bakeOrientation(decoded);
+    final shortSide = image.width < image.height ? image.width : image.height;
+    final side = (shortSide / crop.zoom.clamp(1, 4)).round().clamp(
+      1,
+      shortSide,
+    );
+    final cx = (image.width * crop.left.clamp(0, 1)).round();
+    final cy = (image.height * crop.top.clamp(0, 1)).round();
+    final x = (cx - side ~/ 2).clamp(0, image.width - side);
+    final y = (cy - side ~/ 2).clamp(0, image.height - side);
+    final cropped = img.copyCrop(image, x: x, y: y, width: side, height: side);
+    var dimension = side.clamp(512, 1024);
+    while (true) {
+      final resized = dimension == side
+          ? cropped
+          : img.copyResize(
+              cropped,
+              width: dimension,
+              height: dimension,
+              interpolation: img.Interpolation.average,
+            );
+      for (final quality in const [82, 72, 62, 52, 42, 32, 24]) {
+        final bytes = img.encodeWebP(
+          resized,
+          lossless: false,
+          quality: quality,
+        );
+        if (bytes.length <= maxBytes) {
+          return CompressedImage(
+            bytes: bytes,
+            width: dimension,
+            height: dimension,
+            originalBytes: input.length,
+            mime: 'image/webp',
+          );
+        }
+      }
+      if (dimension <= 512) {
+        final bytes = img.encodeWebP(resized, lossless: false, quality: 18);
+        return CompressedImage(
+          bytes: bytes,
+          width: dimension,
+          height: dimension,
+          originalBytes: input.length,
+          mime: 'image/webp',
+        );
+      }
+      dimension = (dimension * 0.8).round().clamp(512, 1024);
+    }
   }
 }

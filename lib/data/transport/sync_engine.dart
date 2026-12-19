@@ -11,6 +11,7 @@ import '../notification_service.dart';
 import '../crypto/signal_crypto.dart';
 import '../group_service.dart';
 import 'blossom_client.dart';
+import 'chunked_media.dart';
 import 'envelope.dart';
 import 'media_crypto.dart';
 import 'mqtt_transport.dart';
@@ -52,6 +53,7 @@ class SyncEngine {
     MediaStore? mediaStore,
     BlossomClient? blossom,
     this.autoDownloadMedia = true,
+    this.hideOnline,
     CryptoService? crypto,
     GroupService? groupService,
   }) : mediaStore = mediaStore ?? MediaStore(),
@@ -92,6 +94,123 @@ class SyncEngine {
   bool showPreview;
   bool autoDownloadMedia;
 
+  /// Privacy: when true, presence is never published (the
+  /// setting existed but was not honoured — audit root cause).
+  final bool Function()? hideOnline;
+
+  /// Transfer progress for UI (chunked upload/download).
+  void Function(MediaTransfer transfer)? onTransfer;
+
+  /// Download failure for UI banners (was swallowed silently).
+  void Function(Message message, String reason)? onDownloadFailed;
+
+  /// Notification digest: batch bursts per chat into one
+  /// summary (flush at 5 messages or 60s quiet). Off = one
+  /// notification per message (previous behaviour).
+  bool digestNotifications = false;
+  final Map<String, List<String>> _digestLines = {};
+  final Map<String, String> _digestTitles = {};
+  final Map<String, Timer> _digestTimers = {};
+
+  Future<void> _notifyMessage(String room, Chat chat, Message message) async {
+    final title = chat.kind == ChatKind.dm
+        ? message.sender
+        : '${chat.title} · ${message.sender}';
+    final body = message.locked ? 'New message' : message.body;
+    if (!digestNotifications) {
+      await notifications.showMessage(
+        chatId: room,
+        title: title,
+        body: body,
+        showPreview: showPreview && !message.locked,
+        badgeCount: await db.totalUnread(),
+      );
+      return;
+    }
+    final line = (showPreview && !message.locked)
+        ? '${message.sender}: $body'
+        : '${message.sender}: New message';
+    (_digestLines[room] ??= []).add(
+      line.length > 120 ? line.substring(0, 120) : line,
+    );
+    _digestTitles[room] = chat.kind == ChatKind.dm
+        ? message.sender
+        : chat.title;
+    _digestTimers[room]?.cancel();
+    if (_digestLines[room]!.length >= 5) {
+      await flushDigest(room);
+    } else {
+      _digestTimers[room] = Timer(
+        const Duration(seconds: 60),
+        () => unawaited(flushDigest(room)),
+      );
+    }
+  }
+
+  Future<void> flushDigest(String room) async {
+    _digestTimers.remove(room)?.cancel();
+    final lines = _digestLines.remove(room);
+    if (lines == null || lines.isEmpty) return;
+    if (lines.length == 1) {
+      await notifications.showMessage(
+        chatId: room,
+        title: _digestTitles[room] ?? 'X Group',
+        body: lines.single,
+        showPreview: true,
+        badgeCount: await db.totalUnread(),
+      );
+      return;
+    }
+    await notifications.showDigest(
+      chatId: room,
+      title: _digestTitles[room] ?? 'X Group',
+      lines: lines,
+      badgeCount: await db.totalUnread(),
+    );
+  }
+
+  void cancelDigest(String room) {
+    _digestTimers.remove(room)?.cancel();
+    _digestLines.remove(room);
+  }
+
+  final Set<String> _pausedTransfers = {};
+
+  bool isTransferPaused(String messageId) =>
+      _pausedTransfers.contains(messageId);
+
+  Future<void> pauseTransfer(String messageId) async {
+    _pausedTransfers.add(messageId);
+    final t = await db.transfer(messageId);
+    if (t != null) {
+      final paused = MediaTransfer(
+        messageId: t.messageId,
+        chatId: t.chatId,
+        kind: t.kind,
+        state: 'paused',
+        totalChunks: t.totalChunks,
+        doneChunks: t.doneChunks,
+        manifest: t.manifest,
+      );
+      await db.saveTransfer(paused);
+      onTransfer?.call(paused);
+    }
+  }
+
+  /// Resume: upload re-enters the outbox (finished chunks are
+  /// skipped from the persisted manifest); download re-enters
+  /// the chunk loop appending to the .part file.
+  Future<void> resumeTransfer(Message message) async {
+    _pausedTransfers.remove(message.id);
+    final t = await db.transfer(message.id);
+    if (t?.kind == 'download') {
+      await downloadMedia(message);
+    } else {
+      await db.retryOutbox(message.id);
+      await flushOutbox();
+    }
+  }
+
   /// Ephemeral awareness (slice 6): typing/presence/profile are
   /// public metadata like the PWA — never message content.
   void Function(String room, String id, String name)? onTyping;
@@ -129,16 +248,19 @@ class SyncEngine {
     var remaining = legs.length;
     for (final leg in legs) {
       unawaited(
-        leg.then((ok) {
-          if (ok && !completer.isCompleted) completer.complete(true);
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }, onError: (_) {
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }),
+        leg.then(
+          (ok) {
+            if (ok && !completer.isCompleted) completer.complete(true);
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+          onError: (_) {
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+        ),
       );
     }
     return completer.future;
@@ -210,6 +332,9 @@ class SyncEngine {
   Future<void> dispose() async {
     _timer?.cancel();
     _bundleTimer?.cancel();
+    for (final t in _digestTimers.values) {
+      t.cancel();
+    }
     final c = crypto;
     if (c is SignalCrypto) c.dispose();
     await _mqttSub?.cancel();
@@ -244,7 +369,9 @@ class SyncEngine {
       await nostr?.subscribeRooms(rooms);
       await flushSideEvents();
       for (final room in rooms) {
-        await groups.publishPresence(room);
+        if (!(hideOnline?.call() ?? false)) {
+          await groups.publishPresence(room);
+        }
         await publishProfile(room);
       }
       for (final room in rooms.where(Rooms.isGroup)) {
@@ -297,17 +424,31 @@ class SyncEngine {
         continue;
       }
       if (!Rooms.isValid(message.chatId)) continue;
+      // Paused chunked upload stays queued without burning
+      // backoff attempts or flipping to the failed tick.
+      if (_pausedTransfers.contains(messageId)) continue;
       if (!crypto.isReady) continue; // held, never plaintext
       final chat = await db.chat(message.chatId);
       if (chat == null || chat.left || chat.joinState != 'joined') {
         continue; // left / awaiting approval: never send
       }
+      await db.setMessageStatus(messageId, MessageStatus.sending);
       final ok = await _publish(message);
       if (ok) {
         await db.completeOutbox(messageId);
         changed = true;
       } else {
         await db.failOutbox(messageId, now);
+        // Backoff ladder exhausted (attempts>=7 in failOutbox):
+        // surface failed tick with tap-to-retry; row stays queued.
+        final rows = await db.pendingOutbox();
+        final row = rows.where((r) => r['message_id'] == messageId).firstOrNull;
+        final attempts = (row?['attempts'] as int?) ?? 0;
+        await db.setMessageStatus(
+          messageId,
+          attempts >= 7 ? MessageStatus.failed : MessageStatus.pending,
+        );
+        changed = true;
       }
     }
     if (changed) onChanged?.call();
@@ -322,7 +463,14 @@ class SyncEngine {
       String? dataUrl;
       String? url;
       EncryptedMedia? enc;
-      if (message.mediaSize <= 512 * 1024) {
+      Map<String, dynamic>? chunksJson;
+      if (ChunkedMedia.shouldChunk(message.mediaSize)) {
+        // Large file: per-chunk AES-GCM ciphertext uploads with
+        // persisted manifest (pause/kill/restart resumes).
+        final manifest = await _uploadChunked(message, file);
+        if (manifest == null) return false;
+        chunksJson = manifest.toJson();
+      } else if (message.mediaSize <= 512 * 1024) {
         // Inline: bytes ride inside the Signal envelope itself.
         final bytes = await file.readAsBytes();
         dataUrl =
@@ -354,6 +502,7 @@ class SyncEngine {
         mediaIv: enc?.ivB64,
         mediaTag: enc?.tagB64,
         mediaHash: enc?.hashHex,
+        chunks: chunksJson,
       );
     } else if (message.isPoll) {
       object = Envelope.plainPoll(
@@ -399,7 +548,11 @@ class SyncEngine {
             'kind': message.isPoll
                 ? 'poll'
                 : message.hasMedia
-                ? (message.isImage ? 'photo' : 'file')
+                ? (message.isVoice
+                      ? 'voice'
+                      : message.isImage
+                      ? 'photo'
+                      : 'file')
                 : 'text',
             'text': message.hasMedia
                 ? (message.mediaName ?? 'File')
@@ -544,6 +697,7 @@ class SyncEngine {
       case 'edits':
       case 'pins':
       case 'votes':
+      case 'receipts':
         await _ingestSideEvent(room, channel, object);
       case 'messages':
         final chat = await db.chat(room);
@@ -569,11 +723,7 @@ class SyncEngine {
           final from = object['from'];
           if (from is String) {
             unawaited(
-              crypto.requestKeys(
-                room,
-                from,
-                dist: object['dist'] as String?,
-              ),
+              crypto.requestKeys(room, from, dist: object['dist'] as String?),
             );
           }
         }
@@ -809,7 +959,9 @@ class SyncEngine {
 
   String get cryptoDiagnostics {
     final c = crypto;
-    final extra = c is SignalCrypto ? c.diagnostics : 'crypto: ready=${c.isReady}';
+    final extra = c is SignalCrypto
+        ? c.diagnostics
+        : 'crypto: ready=${c.isReady}';
     return 'Locked messages: $lastLockedCount'
         '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
         '$extra';
@@ -881,6 +1033,10 @@ class SyncEngine {
         ),
       );
       changed = true;
+      unawaited(sendReceipt(message.chatId, message.id, 'delivered'));
+      if (openChatId?.call() == message.chatId) {
+        unawaited(sendReceipt(message.chatId, message.id, 'read'));
+      }
     }
     if (changed) onChanged?.call();
   }
@@ -918,6 +1074,11 @@ class SyncEngine {
     final isOpen = openChatId?.call() == room;
     final inserted = await db.insertIncoming(message, countUnread: !isOpen);
     if (!inserted) return false;
+    if (!message.mine && !message.locked) {
+      // Delivered tick for the sender; read too when open.
+      unawaited(sendReceipt(room, message.id, 'delivered'));
+      if (isOpen) unawaited(sendReceipt(room, message.id, 'read'));
+    }
     if (Rooms.isGroup(room) && message.senderId != null) {
       await db.noteMemberSeen(
         room,
@@ -931,20 +1092,18 @@ class SyncEngine {
       );
     }
     await groups.applyPendingDelete(room, message.id);
-    if (message.hasMedia && autoDownloadMedia) {
+    final chat = await db.chat(room);
+    // Per-chat auto-download override beats the global toggle.
+    final autoDownload = switch (chat?.autoDownload) {
+      'always' => true,
+      'never' => false,
+      _ => autoDownloadMedia,
+    };
+    if (message.hasMedia && autoDownload) {
       unawaited(_saveInboundMedia(message));
     }
-    final chat = await db.chat(room);
     if (!isOpen && chat != null && !chat.muted) {
-      await notifications.showMessage(
-        chatId: room,
-        title: chat.kind == ChatKind.dm
-            ? message.sender
-            : '${chat.title} · ${message.sender}',
-        body: message.locked ? 'New message' : message.body,
-        showPreview: showPreview && !message.locked,
-        badgeCount: await db.totalUnread(),
-      );
+      await _notifyMessage(room, chat, message);
     }
     return true;
   }
@@ -1096,6 +1255,10 @@ class SyncEngine {
       await _applyVote(room, e, mine: mine);
       return;
     }
+    if (channel == 'receipts') {
+      await _applyReceipt(room, e, mine: mine);
+      return;
+    }
     final targetId = e['targetId'];
     final byId = e['byId'];
     if (targetId is! String || targetId.isEmpty || targetId.length > 128) {
@@ -1152,6 +1315,78 @@ class SyncEngine {
         if (kind != 'pin' && kind != 'unpin') return;
         await db.applyPin(targetId, kind == 'pin', ts);
     }
+  }
+
+  // ---- receipts: delivered / read / played ticks ----
+
+  /// Send one receipt (encrypted side event, durable queue).
+  /// Never for my own messages or the saved chat.
+  Future<void> sendReceipt(String room, String messageId, String kind) async {
+    if (!Rooms.isValid(room)) return;
+    if (!const {'delivered', 'read', 'played'}.contains(kind)) return;
+    final event = {
+      'kind': 'receipt',
+      'v': 1,
+      'id': 'rc_${messageId}_$kind',
+      'targetId': messageId,
+      'receipt': kind,
+      'byId': _deviceId,
+      'byName': profile().displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    await db.queueSideEvent(event['id'] as String, room, 'receipts', event);
+    await flushSideEvents();
+  }
+
+  /// Read receipts for everything inbound in [room] since the
+  /// per-chat cursor; cursor advances only after queueing.
+  Future<void> markChatReadReceipts(String room) async {
+    if (!Rooms.isValid(room)) return;
+    final cursor =
+        int.tryParse(await db.setting('read_cursor:$room') ?? '') ?? 0;
+    final inbound = await db.inboundSince(room, cursor);
+    if (inbound.isEmpty) return;
+    var maxTs = cursor;
+    for (final m in inbound) {
+      if (m.createdAt > maxTs) maxTs = m.createdAt;
+      await sendReceipt(room, m.id, 'read');
+    }
+    await db.setSetting('read_cursor:$room', '$maxTs');
+  }
+
+  Future<void> _applyReceipt(
+    String room,
+    Map<String, dynamic> e, {
+    required bool mine,
+  }) async {
+    if (mine) return; // my receipt about their message
+    final targetId = e['targetId'];
+    final byId = e['byId'];
+    final kind = e['receipt'];
+    if (targetId is! String || targetId.isEmpty || targetId.length > 128) {
+      return;
+    }
+    if (byId is! String || byId.isEmpty || byId.length > 128) return;
+    if (byId == _deviceId) return;
+    if (kind is! String ||
+        !const {'delivered', 'read', 'played'}.contains(kind)) {
+      return;
+    }
+    final ts = e['ts'] is num
+        ? (e['ts'] as num).toInt()
+        : DateTime.now().millisecondsSinceEpoch;
+    // Hostile clock guard: receipts from the far future/past
+    // still count for ticks but store a clamped ts.
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await db.applyReceipt(
+      Receipt(
+        chatId: room,
+        messageId: targetId,
+        byId: byId,
+        kind: kind,
+        ts: ts.clamp(now - 30 * 24 * 3600 * 1000, now + 3600 * 1000),
+      ),
+    );
   }
 
   /// Poll vote / poll-end (PWA applyVote/applyPollEnd). Votes for
@@ -1246,10 +1481,225 @@ class SyncEngine {
 }
 
 extension SyncMedia on SyncEngine {
+  void _emitTransfer(MediaTransfer t) => onTransfer?.call(t);
+
+  /// Chunked encrypted upload. Reads one 4MB chunk at a time
+  /// (never whole file in RAM), AES-GCM encrypts it, uploads
+  /// ciphertext, persists the manifest after EVERY chunk.
+  /// Pause/kill/restart: finished chunks are skipped. Returns
+  /// the complete manifest, or null to stay in the outbox.
+  Future<ChunkManifest?> _uploadChunked(Message message, File file) async {
+    final size = await file.length();
+    if (size > ChunkedMedia.maxFileBytes) return null;
+    var manifest = ChunkManifest.plan(size);
+    final prior = await db.transfer(message.id);
+    final priorManifest = ChunkManifest.decode(prior?.manifest);
+    if (priorManifest != null && priorManifest.fileSize == size) {
+      manifest = priorManifest;
+    }
+    Future<void> persist(String state) async {
+      final t = MediaTransfer(
+        messageId: message.id,
+        chatId: message.chatId,
+        kind: 'upload',
+        state: state,
+        totalChunks: manifest.chunks.length,
+        doneChunks: manifest.uploadedCount,
+        manifest: manifest.encode(),
+      );
+      await db.saveTransfer(t);
+      _emitTransfer(t);
+    }
+
+    await persist(_pausedTransfers.contains(message.id) ? 'paused' : 'active');
+    final raf = await file.open();
+    try {
+      for (final chunk in manifest.chunks) {
+        if (chunk.uploaded) continue;
+        if (_pausedTransfers.contains(message.id)) {
+          await persist('paused');
+          return null;
+        }
+        await raf.setPosition(chunk.index * ChunkedMedia.chunkSize);
+        final plain = await raf.read(chunk.size);
+        if (plain.length != chunk.size) {
+          await persist('failed');
+          return null;
+        }
+        final EncryptedMedia enc;
+        try {
+          enc = await MediaCrypto.encrypt(plain);
+        } catch (_) {
+          await persist('failed');
+          return null; // never plaintext
+        }
+        final url = await blossom.uploadBytes(
+          bytes: enc.bytes,
+          secret: identity.secret,
+          contentType: 'application/octet-stream',
+        );
+        if (url == null) {
+          await persist('failed');
+          return null;
+        }
+        manifest = manifest.withChunk(
+          chunk.copyWith(
+            url: url,
+            keyB64: enc.keyB64,
+            ivB64: enc.ivB64,
+            tagB64: enc.tagB64,
+            hashHex: enc.hashHex,
+          ),
+        );
+        await persist('active');
+      }
+    } finally {
+      await raf.close();
+    }
+    if (!manifest.complete) return null;
+    await persist('done');
+    return manifest;
+  }
+
+  /// Chunked download: verify+decrypt each chunk, append
+  /// plaintext to .part, rename when complete. Pause/resume
+  /// and restart continue from the persisted done count; a
+  /// corrupt chunk stops the transfer and keeps .part intact
+  /// (retry re-fetches only from the bad chunk onward — done
+  /// count is only advanced after a verified append).
+  Future<bool> _downloadChunked(Message message) async {
+    final manifest = ChunkManifest.decode(message.mediaChunks);
+    if (manifest == null || !manifest.complete) return false;
+    final part = await mediaStore.partFile(
+      chatId: message.chatId,
+      messageId: message.id,
+      fileName: message.mediaName ?? 'file',
+    );
+    final prior = await db.transfer(message.id);
+    var done = (prior?.kind == 'download') ? prior!.doneChunks : 0;
+    // Trust the .part length over the row if they disagree
+    // (kill between append and row write): recompute done as
+    // whole verified chunks present.
+    if (await part.exists()) {
+      final len = await part.length();
+      var acc = 0;
+      var whole = 0;
+      for (final c in manifest.chunks) {
+        if (acc + c.size <= len) {
+          acc += c.size;
+          whole++;
+        } else {
+          break;
+        }
+      }
+      if (acc != len) {
+        // Trailing partial chunk: truncate it away.
+        final raf = await part.open(mode: FileMode.append);
+        await raf.truncate(acc);
+        await raf.close();
+      }
+      done = whole;
+    } else {
+      done = 0;
+    }
+    Future<void> persist(String state, int doneChunks) async {
+      final t = MediaTransfer(
+        messageId: message.id,
+        chatId: message.chatId,
+        kind: 'download',
+        state: state,
+        totalChunks: manifest.chunks.length,
+        doneChunks: doneChunks,
+        manifest: manifest.encode(),
+      );
+      await db.saveTransfer(t);
+      _emitTransfer(t);
+    }
+
+    await persist(
+      _pausedTransfers.contains(message.id) ? 'paused' : 'active',
+      done,
+    );
+    final sink = part.openWrite(mode: FileMode.append);
+    try {
+      for (var i = done; i < manifest.chunks.length; i++) {
+        if (_pausedTransfers.contains(message.id)) {
+          await sink.flush();
+          await persist('paused', i);
+          return false;
+        }
+        final chunk = manifest.chunks[i];
+        final cipher = await blossom.download(chunk.url!);
+        if (cipher == null) {
+          await persist('failed', i);
+          return false;
+        }
+        final List<int> plain;
+        try {
+          plain = await MediaCrypto.decrypt(
+            cipher,
+            keyB64: chunk.keyB64!,
+            ivB64: chunk.ivB64!,
+            hashHex: chunk.hashHex,
+          );
+        } catch (_) {
+          await persist('failed', i);
+          return false; // tamper/wrong key: keep .part, retry later
+        }
+        if (plain.length != chunk.size) {
+          await persist('failed', i);
+          return false;
+        }
+        sink.add(plain);
+        await sink.flush();
+        await persist('active', i + 1);
+      }
+    } finally {
+      await sink.close();
+    }
+    final dest = await mediaStore.finalFile(
+      chatId: message.chatId,
+      messageId: message.id,
+      fileName: message.mediaName ?? 'file',
+    );
+    if (await part.length() != manifest.fileSize) {
+      await persist('failed', done);
+      return false;
+    }
+    await part.rename(dest.path);
+    await persist('done', manifest.chunks.length);
+    await db.updateMessageMedia(
+      message.copyWith(mediaPath: dest.path, clearDelivery: true),
+    );
+    await _makeThumbnail(message.copyWith(mediaPath: dest.path));
+    onChanged?.call();
+    return true;
+  }
+
+  Future<void> _makeThumbnail(Message message) async {
+    if (!message.isImage || message.mediaPath == null) return;
+    final thumb = await mediaStore.thumbnailFor(
+      chatId: message.chatId,
+      messageId: message.id,
+      sourcePath: message.mediaPath!,
+    );
+    if (thumb != null) await db.setThumbPath(message.id, thumb.path);
+  }
+
   /// Received media lands on THIS phone's storage; the delivery
   /// copy (inline data / hosted URL) is then cleared from SQLite.
   Future<void> _saveInboundMedia(Message message) async {
     try {
+      if (message.mediaChunks != null) {
+        final ok = await _downloadChunked(message);
+        if (!ok && !_pausedTransfers.contains(message.id)) {
+          onDownloadFailed?.call(
+            message,
+            'Download paused or failed — tap Retry to resume.',
+          );
+        }
+        return;
+      }
       File? saved;
       if (message.mediaData != null) {
         saved = await mediaStore.saveDataUrl(
@@ -1284,9 +1734,22 @@ extension SyncMedia on SyncEngine {
         await db.updateMessageMedia(
           message.copyWith(mediaPath: saved.path, clearDelivery: true),
         );
+        await _makeThumbnail(message.copyWith(mediaPath: saved.path));
         onChanged?.call();
+      } else if (message.hasMedia) {
+        onDownloadFailed?.call(
+          message,
+          'Could not download ${message.mediaName ?? 'media'}. '
+          'Check connection and retry.',
+        );
       }
-    } catch (_) {}
+    } catch (_) {
+      onDownloadFailed?.call(
+        message,
+        'Could not download ${message.mediaName ?? 'media'}. '
+        'Check connection and retry.',
+      );
+    }
   }
 
   /// Manual download (auto-download off): same on-device save.

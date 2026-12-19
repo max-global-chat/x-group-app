@@ -44,15 +44,41 @@ class HomeScreen extends StatelessWidget {
               '${chat.unread > 0 ? ', ${strings.unreadLabel(chat.unread)}' : ''}',
           child: ListTile(
             minTileHeight: 72,
-            leading: chat.kind == ChatKind.saved
-                ? CircleAvatar(
-                    radius: 26,
-                    backgroundColor: Theme.of(
-                      context,
-                    ).colorScheme.primaryContainer,
-                    child: const Icon(Icons.bookmark),
-                  )
-                : GroupAvatar(name: chat.title, logo: chat.logo, radius: 26),
+            leading: Stack(
+              children: [
+                chat.kind == ChatKind.saved
+                    ? CircleAvatar(
+                        radius: 26,
+                        backgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.primaryContainer,
+                        child: const Icon(Icons.bookmark),
+                      )
+                    : GroupAvatar(
+                        name: chat.title,
+                        logo: chat.logo,
+                        radius: 26,
+                      ),
+                // Presence badge: green dot when peer/anyone online.
+                if (state.chatOnline(chat))
+                  Positioned(
+                    right: 0,
+                    bottom: 0,
+                    child: Container(
+                      width: 14,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: Colors.green,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: Theme.of(context).scaffoldBackgroundColor,
+                          width: 2,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
             title: Text(
               chat.title,
               maxLines: 1,
@@ -72,6 +98,8 @@ class HomeScreen extends StatelessWidget {
                             : strings.directMessage,
                       ChatKind.saved => strings.savedNotes,
                     }
+                  : state.chatOnline(chat) && chat.kind == ChatKind.dm
+                  ? 'online · ${chat.lastMessage}'
                   : chat.lastMessage,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,

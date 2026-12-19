@@ -61,6 +61,7 @@ const nostrChannelFor = {
   'edits': 'edit',
   'votes': 'vote',
   'pins': 'pin',
+  'receipts': 'receipt',
   'keybundle': 'keybundle',
   'keydist': 'keydist',
   'keyreq': 'keyreq',
@@ -117,6 +118,7 @@ List<Map<String, dynamic>> nostrFilters(
     'delete': 100,
     'vote': 100,
     'pin': 100,
+    'receipt': 100,
   };
   limits.forEach((chan, limit) {
     filters.add({
