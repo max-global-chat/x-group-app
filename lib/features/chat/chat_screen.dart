@@ -10,6 +10,7 @@ import 'package:open_filex/open_filex.dart';
 
 import '../../app/app_state.dart';
 import '../../core/theme.dart';
+import '../../data/feature_gaps.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
 import '../../data/group_meta.dart';
@@ -36,6 +37,8 @@ class _ChatScreenState extends State<ChatScreen> {
   List<Message> _pinned = const [];
   Map<String, List<PollVote>> _pollVotes = const {};
   Message? _replyTo;
+  final Set<String> _selected = {};
+  List<ScheduledMessage> _scheduled = const [];
   int _memberCount = 0;
   bool _iAmAdmin = false;
   final _recorder = VoiceRecorder();
@@ -81,6 +84,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final messages = await widget.state.messages(widget.chat.id);
     final reactions = await widget.state.reactions(widget.chat.id);
     final pinned = await widget.state.pinned(widget.chat.id);
+    final scheduled = await widget.state.scheduledFor(widget.chat.id);
     final pollVotes = <String, List<PollVote>>{};
     for (final m in messages.where((m) => m.isPoll)) {
       pollVotes[m.id] = await widget.state.pollVotes(m);
@@ -99,6 +103,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _messages = messages;
       _reactions = reactions;
       _pinned = pinned;
+      _scheduled = scheduled;
       _pollVotes = pollVotes;
       _memberCount = memberCount;
       _iAmAdmin = iAmAdmin;
@@ -157,6 +162,12 @@ class _ChatScreenState extends State<ChatScreen> {
               onTap: () => Navigator.pop(context, 'poll'),
             ),
             ListTile(
+              leading: const Icon(Icons.schedule_send),
+              title: const Text('Schedule message'),
+              subtitle: const Text('Write it now, send it later'),
+              onTap: () => Navigator.pop(context, 'schedule'),
+            ),
+            ListTile(
               leading: const Icon(Icons.location_on),
               title: const Text('Location'),
               onTap: () => Navigator.pop(context, 'location'),
@@ -186,6 +197,8 @@ class _ChatScreenState extends State<ChatScreen> {
         }
         final shot = await ImagePicker().pickImage(source: ImageSource.camera);
         if (shot != null) await _sendPicked(shot.path, shot.name);
+      case 'schedule':
+        await _scheduleComposer();
       case 'poll':
         await _createPoll();
       case 'mic':
@@ -215,6 +228,9 @@ class _ChatScreenState extends State<ChatScreen> {
     var allowMultiple = true;
     var voterVis = 'everyone';
     var endChoice = 0;
+    var quiz = false;
+    var quizCorrect = 0;
+    final quizExplanation = TextEditingController();
     final create = await showDialog<bool>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -260,6 +276,40 @@ class _ChatScreenState extends State<ChatScreen> {
                   value: allowMultiple,
                   onChanged: (v) => setLocal(() => allowMultiple = v),
                 ),
+                SwitchListTile(
+                  title: const Text('Quiz mode'),
+                  subtitle: const Text(
+                    'One correct answer, revealed after voting',
+                  ),
+                  value: quiz,
+                  onChanged: (v) => setLocal(() {
+                    quiz = v;
+                    if (v) allowMultiple = false;
+                  }),
+                ),
+                if (quiz)
+                  DropdownButtonFormField<int>(
+                    initialValue: quizCorrect,
+                    decoration: const InputDecoration(
+                      labelText: 'Correct answer',
+                    ),
+                    items: [
+                      for (var i = 0; i < options.length; i++)
+                        DropdownMenuItem(
+                          value: i,
+                          child: Text('Option ${i + 1}'),
+                        ),
+                    ],
+                    onChanged: (v) => setLocal(() => quizCorrect = v ?? 0),
+                  ),
+                if (quiz)
+                  TextField(
+                    controller: quizExplanation,
+                    maxLength: 500,
+                    decoration: const InputDecoration(
+                      labelText: 'Explanation (optional)',
+                    ),
+                  ),
                 DropdownButtonFormField<String>(
                   initialValue: voterVis,
                   decoration: const InputDecoration(
@@ -319,6 +369,8 @@ class _ChatScreenState extends State<ChatScreen> {
         endAt: endChoice == 0
             ? 0
             : DateTime.now().millisecondsSinceEpoch + endChoice,
+        quizCorrect: quiz ? quizCorrect : -1,
+        quizExplanation: quiz ? quizExplanation.text : null,
       );
       await _load();
     } catch (e) {
@@ -344,7 +396,7 @@ class _ChatScreenState extends State<ChatScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          '📊 ${poll.question}',
+          '${poll.isQuiz ? '🎯 Quiz' : '📊'} ${poll.question}',
           style: const TextStyle(fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 8),
@@ -382,6 +434,18 @@ class _ChatScreenState extends State<ChatScreen> {
                   ],
                 ),
               ),
+            ),
+          ),
+        if (poll.isQuiz &&
+            (ended ||
+                votes.any((v) => v.byId == widget.state.identity.deviceId) ||
+                m.mine))
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(
+              '✅ Correct answer: ${poll.options[poll.quizCorrect]}'
+              '${poll.quizExplanation == null ? '' : '\n${poll.quizExplanation}'}',
+              style: const TextStyle(fontWeight: FontWeight.w600),
             ),
           ),
         Text(
@@ -740,6 +804,214 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  String _whenLabel(int ms) {
+    final t = DateTime.fromMillisecondsSinceEpoch(ms);
+    final hh = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    final mm = t.minute.toString().padLeft(2, '0');
+    final ampm = t.hour < 12 ? 'am' : 'pm';
+    return '${t.day}/${t.month} $hh:$mm $ampm';
+  }
+
+  /// Schedule the composer text: stays on this phone until due,
+  /// then sends through the normal encrypted path. Long-press
+  /// Send or use Attach > Schedule message.
+  Future<void> _scheduleComposer() async {
+    final text = _composer.text.trim();
+    if (text.isEmpty) {
+      _snack('Write the message first, then schedule it.');
+      return;
+    }
+    final now = DateTime.now();
+    final date = await showDatePicker(
+      context: context,
+      initialDate: now,
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 365)),
+    );
+    if (date == null || !mounted) return;
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(now.add(const Duration(hours: 1))),
+    );
+    if (time == null || !mounted) return;
+    final sendAt = DateTime(
+      date.year,
+      date.month,
+      date.day,
+      time.hour,
+      time.minute,
+    ).millisecondsSinceEpoch;
+    try {
+      await widget.state.scheduleMessage(_chat, text, sendAt);
+      _composer.clear();
+      _snack(
+        'Scheduled for ${_whenLabel(sendAt)}. It stays on this '
+        'phone until then — if the phone is off, it sends when '
+        'you next open X Group.',
+      );
+    } on StateError catch (e) {
+      _snack(e.message);
+    }
+    await _load();
+  }
+
+  Future<void> _showScheduled() async {
+    final items = await widget.state.scheduledFor(widget.chat.id);
+    if (!mounted) return;
+    if (items.isEmpty) {
+      _snack('No scheduled messages in this chat.');
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(
+                leading: Icon(Icons.schedule_send),
+                title: Text('Scheduled messages'),
+                subtitle: Text('Stored only on this phone until sent.'),
+              ),
+              for (final item in items)
+                ListTile(
+                  title: Text(
+                    item.body,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text('Sends ${_whenLabel(item.sendAt)}'),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.delete_outline),
+                    tooltip: 'Cancel scheduled message',
+                    onPressed: () async {
+                      await widget.state.cancelScheduled(item.id);
+                      if (context.mounted) Navigator.pop(context);
+                      await _load();
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Forward picker: choose one or more chats; messages re-send
+  /// through each chat's own encrypted path.
+  Future<void> _forwardPicker(List<Message> messages) async {
+    final forwardable = messages.where(isForwardable).toList();
+    if (forwardable.isEmpty) {
+      _snack('These messages cannot be forwarded.');
+      return;
+    }
+    final targets = widget.state.chats
+        .where((c) => !c.left && c.joinState == 'joined')
+        .toList();
+    final picked = <String>{};
+    final go = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.forward),
+                title: Text(
+                  'Forward ${forwardable.length} '
+                  'message${forwardable.length == 1 ? '' : 's'} to…',
+                ),
+              ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final chat in targets)
+                      CheckboxListTile(
+                        value: picked.contains(chat.id),
+                        title: Text(chat.title),
+                        subtitle: Text(switch (chat.kind) {
+                          ChatKind.group => 'Group',
+                          ChatKind.dm => 'Direct message',
+                          ChatKind.saved => 'Saved messages',
+                        }),
+                        onChanged: (v) => setSheetState(() {
+                          if (v == true) {
+                            picked.add(chat.id);
+                          } else {
+                            picked.remove(chat.id);
+                          }
+                        }),
+                      ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: FilledButton(
+                  onPressed: picked.isEmpty
+                      ? null
+                      : () => Navigator.pop(context, true),
+                  child: Text('Forward to ${picked.length} chat(s)'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (go != true || !mounted) return;
+    try {
+      final sent = await widget.state.forwardMessages(
+        forwardable,
+        targets.where((c) => picked.contains(c.id)).toList(),
+      );
+      _snack('Forwarded $sent message(s).');
+      setState(() => _selected.clear());
+    } on StateError catch (e) {
+      _snack(e.message);
+    }
+    await _load();
+  }
+
+  Future<void> _remindPicker(Message message) async {
+    final choice = await showModalBottomSheet<Duration>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              leading: Icon(Icons.notifications_active_outlined),
+              title: Text('Remind me about this'),
+              subtitle: Text(
+                'Lands in Saved messages at that time. '
+                'Stored only on this phone.',
+              ),
+            ),
+            for (final (label, offset) in reminderPresets)
+              ListTile(
+                title: Text(label),
+                onTap: () => Navigator.pop(context, offset),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    final at = DateTime.now().add(choice).millisecondsSinceEpoch;
+    try {
+      await widget.state.remindAbout(message, at);
+      _snack('Reminder set for ${_whenLabel(at)}.');
+    } on StateError catch (e) {
+      _snack(e.message);
+    }
+  }
+
   Future<void> _messageActions(Message message) async {
     final canDeleteEveryone = GroupMetaProtocol.canDeleteForEveryone(
       mine: message.mine,
@@ -804,6 +1076,30 @@ class _ChatScreenState extends State<ChatScreen> {
                   title: Text(message.pinned ? 'Unpin' : 'Pin'),
                   onTap: () => Navigator.pop(context, 'pin'),
                 ),
+              if (!message.deleted && isForwardable(message))
+                ListTile(
+                  leading: const Icon(Icons.forward),
+                  title: const Text('Forward'),
+                  onTap: () => Navigator.pop(context, 'forward'),
+                ),
+              if (!message.deleted && message.body.trim().isNotEmpty)
+                ListTile(
+                  leading: const Icon(Icons.translate),
+                  title: const Text('Translate (on-device)'),
+                  onTap: () => Navigator.pop(context, 'translate'),
+                ),
+              if (!message.deleted)
+                ListTile(
+                  leading: const Icon(Icons.notifications_active_outlined),
+                  title: const Text('Remind me'),
+                  onTap: () => Navigator.pop(context, 'remind'),
+                ),
+              if (!message.deleted)
+                ListTile(
+                  leading: const Icon(Icons.check_circle_outline),
+                  title: const Text('Select'),
+                  onTap: () => Navigator.pop(context, 'select'),
+                ),
               if (canDeleteEveryone)
                 ListTile(
                   leading: const Icon(Icons.delete_forever),
@@ -834,6 +1130,48 @@ class _ChatScreenState extends State<ChatScreen> {
         await widget.state.toggleStar(message);
       } else if (choice == 'pin') {
         await widget.state.togglePin(_chat, message);
+      } else if (choice == 'forward') {
+        await _forwardPicker([message]);
+        return;
+      } else if (choice == 'translate') {
+        final result = widget.state.translateMessage(message.body);
+        await showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(
+              result.fromHindi ? 'Hindi → English' : 'English → Hindi',
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectableText(result.text),
+                const SizedBox(height: 12),
+                Text(
+                  result.coverage >= 0.99
+                      ? 'Translated on this phone — nothing was sent anywhere.'
+                      : 'Translated on this phone with the built-in '
+                            'dictionary; some words are unchanged. '
+                            'Nothing was sent anywhere.',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Close'),
+              ),
+            ],
+          ),
+        );
+        return;
+      } else if (choice == 'remind') {
+        await _remindPicker(message);
+        return;
+      } else if (choice == 'select') {
+        setState(() => _selected.add(message.id));
+        return;
       } else if (choice == 'everyone') {
         await widget.state.groups.deleteForEveryone(_chat.id, message);
         _snack('Message deleted for everyone.');
@@ -947,6 +1285,14 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               actions: [SizedBox.shrink()],
             )
+          else if (_chat.joinState == 'full')
+            const MaterialBanner(
+              content: Text(
+                'This group is full (5,000 members). '
+                'New members cannot join until someone leaves.',
+              ),
+              actions: [SizedBox.shrink()],
+            )
           else if (_chat.joinState == 'waiting' ||
               _chat.joinState == 'declined')
             MaterialBanner(
@@ -987,6 +1333,23 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               actions: const [SizedBox.shrink()],
             ),
+          if (_scheduled.isNotEmpty)
+            MaterialBanner(
+              leading: const Icon(Icons.schedule_send),
+              content: Text(
+                '${_scheduled.length} scheduled — next '
+                '${_whenLabel(_scheduled.first.sendAt)}: '
+                '${_scheduled.first.body}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              actions: [
+                TextButton(
+                  onPressed: _showScheduled,
+                  child: const Text('View'),
+                ),
+              ],
+            ),
           Expanded(
             child: _messages.isEmpty
                 ? const Center(child: Text('No messages yet. Say hello!'))
@@ -1010,6 +1373,13 @@ class _ChatScreenState extends State<ChatScreen> {
                               '${m.deleted ? 'message deleted' : m.body}',
                           hint: 'Long press for message options',
                           child: GestureDetector(
+                            onTap: _selected.isEmpty
+                                ? null
+                                : () => setState(() {
+                                    if (!_selected.remove(m.id)) {
+                                      _selected.add(m.id);
+                                    }
+                                  }),
                             onLongPress: () => _messageActions(m),
                             child: Container(
                               margin: const EdgeInsets.symmetric(vertical: 3),
@@ -1030,6 +1400,12 @@ class _ChatScreenState extends State<ChatScreen> {
                                           ? const Color(0xFF311A47)
                                           : XColors.bubbleTheirs),
                                 borderRadius: BorderRadius.circular(18),
+                                border: _selected.contains(m.id)
+                                    ? Border.all(
+                                        color: XColors.burntOrange,
+                                        width: 2,
+                                      )
+                                    : null,
                               ),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1125,6 +1501,29 @@ class _ChatScreenState extends State<ChatScreen> {
                     },
                   ),
           ),
+          if (_selected.isNotEmpty)
+            ListTile(
+              dense: true,
+              leading: const Icon(Icons.check_circle),
+              title: Text('${_selected.length} selected'),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.forward),
+                    tooltip: 'Forward selected',
+                    onPressed: () => _forwardPicker(
+                      _messages.where((m) => _selected.contains(m.id)).toList(),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    tooltip: 'Clear selection',
+                    onPressed: () => setState(() => _selected.clear()),
+                  ),
+                ],
+              ),
+            ),
           if (_replyTo != null)
             ListTile(
               dense: true,
@@ -1167,7 +1566,8 @@ class _ChatScreenState extends State<ChatScreen> {
             )
           else if (!_chat.left &&
               _chat.joinState != 'waiting' &&
-              _chat.joinState != 'declined')
+              _chat.joinState != 'declined' &&
+              _chat.joinState != 'full')
             SafeArea(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
@@ -1199,10 +1599,13 @@ class _ChatScreenState extends State<ChatScreen> {
                         tooltip: 'Record voice note',
                       )
                     else
-                      IconButton.filled(
-                        onPressed: _send,
-                        icon: const Icon(Icons.send),
-                        tooltip: 'Send',
+                      GestureDetector(
+                        onLongPress: _scheduleComposer,
+                        child: IconButton.filled(
+                          onPressed: _send,
+                          icon: const Icon(Icons.send),
+                          tooltip: 'Send (long-press to schedule)',
+                        ),
                       ),
                   ],
                 ),

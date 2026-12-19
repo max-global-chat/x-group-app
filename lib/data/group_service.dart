@@ -6,6 +6,7 @@ import 'package:cryptography/cryptography.dart';
 import '../core/ids.dart';
 import 'api_client.dart';
 import 'database.dart';
+import 'feature_gaps.dart';
 import 'group_meta.dart';
 import 'identity_service.dart';
 import 'models.dart';
@@ -582,7 +583,14 @@ class GroupService {
     final chat = await db.chat(roomId);
     if (chat == null || chat.left) return;
     final safety = GroupSafety.fromMeta(meta['safety']);
-    final state = !safety.approveJoin || isAdmin(meta, myId)
+    final declared = (meta['memberCount'] as num?)?.toInt() ?? 0;
+    final alreadyIn = chat.joinState == 'joined' || isAdmin(meta, myId);
+    // Strict 5,000 cap: a non-member resolving into a full
+    // group lands in 'full' (invite stops working); existing
+    // members are never locked out.
+    final state = GroupCap.isFull(declared) && !alreadyIn
+        ? 'full'
+        : !safety.approveJoin || isAdmin(meta, myId)
         ? 'joined'
         : safety.stateFor(myId);
     if (state != chat.joinState) {
@@ -663,7 +671,9 @@ class GroupService {
     final derived = (await members(roomId)).length;
     final declared = (meta['memberCount'] as num?)?.toInt() ?? 0;
     if (derived > declared) {
-      meta['memberCount'] = derived;
+      meta['memberCount'] = derived > GroupCap.maxMembers
+          ? GroupCap.maxMembers
+          : derived;
       meta['memberCountTs'] = now;
       meta['memberCountBy'] = myId;
     }
@@ -1030,6 +1040,12 @@ class GroupService {
   }) async {
     final meta = await metaFor(roomId);
     _requireAdmin(meta);
+    if (approve) {
+      final data = await load(roomId);
+      if (!GroupCap.canJoin(data.memberCount, alreadyMember: false)) {
+        throw StateError(GroupCap.fullMessage);
+      }
+    }
     await _mutate(roomId, (m, now) {
       final safety = GroupSafety.fromMeta(m['safety'])
         ..decide(

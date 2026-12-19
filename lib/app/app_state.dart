@@ -9,6 +9,8 @@ import '../data/account_service.dart';
 import '../data/api_client.dart';
 import '../data/crypto/signal_crypto.dart';
 import '../data/database.dart';
+import '../data/feature_gaps.dart';
+import '../data/translator.dart';
 import '../data/identity_service.dart';
 import '../data/group_meta.dart';
 import '../data/group_service.dart';
@@ -91,6 +93,10 @@ class AppState extends ChangeNotifier {
   bool notifVibrate = true;
   bool directoryFindable = false;
   bool hideOnline = false;
+
+  /// Ghost mode: no presence, no typing, no profile pings;
+  /// reciprocal — others' online/typing are hidden too.
+  bool ghostMode = false;
   bool enterSend = true;
   bool? hasRecoveryCode;
   String? lastBackupAt;
@@ -118,6 +124,7 @@ class AppState extends ChangeNotifier {
   FcmPushService? push;
 
   List<String> typingNames(String room) {
+    if (ghostMode) return const [];
     final now = DateTime.now().millisecondsSinceEpoch;
     final map = _typers[room] ?? const {};
     return map.values
@@ -128,6 +135,7 @@ class AppState extends ChangeNotifier {
   }
 
   int onlineCount(String room) {
+    if (ghostMode) return 0;
     final now = DateTime.now().millisecondsSinceEpoch;
     return (_online[room] ?? const {}).values
         .where((t) => now - t < 90000)
@@ -162,6 +170,8 @@ class AppState extends ChangeNotifier {
     notifVibrate = (await db.setting('notif_vibrate')) != '0';
     directoryFindable = (await db.setting('directory_findable')) == '1';
     hideOnline = (await db.setting('hide_online')) == '1';
+    ghostMode = (await db.setting('ghost_mode')) == '1';
+    if (ghostMode) hideOnline = true;
     enterSend = (await db.setting('enter_send')) != '0';
     lastBackupAt = await db.setting('last_backup_at');
     accountUsername = await db.setting('account_username');
@@ -176,6 +186,10 @@ class AppState extends ChangeNotifier {
     await reloadChats();
     ready = true;
     notifyListeners();
+    // Ticker only in the real app: tests (enableSync: false)
+    // drive processDueFeatureGaps manually, and a periodic
+    // timer would hang widget-test pumpAndSettle.
+    if (enableSync) startFeatureGapTicker();
     // Claim a saved-but-pending username in the background.
     if (usernamePending != null && usernameStatus == 'pending') {
       unawaited(claimUsername(usernamePending!).then((_) {}, onError: (_) {}));
@@ -193,6 +207,7 @@ class AppState extends ChangeNotifier {
         nostr: NostrRelayTransport(secret: () => identity.secret),
         onChanged: () => unawaited(reloadChats()),
         openChatId: () => openChatId,
+        ghostMode: () => ghostMode,
         showPreview: showPreview,
         mediaStore: mediaStore,
         autoDownloadMedia: autoDownloadMedia,
@@ -253,6 +268,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _gapTimer?.cancel();
     unawaited(sync?.dispose() ?? Future.value());
     super.dispose();
   }
@@ -453,6 +469,15 @@ class AppState extends ChangeNotifier {
     }
     final existing = await db.chat(roomId);
     if (existing != null && !existing.left) return existing;
+    // Strict 5,000 cap: if we already know this group's size
+    // (meta seen via preview/earlier join) and it is full, the
+    // invite does not work. Unknown size resolves when meta
+    // arrives (_refreshJoinState moves non-members to 'full').
+    final knownMeta = await db.groupMetaJson(roomId);
+    final knownCount = (knownMeta?['memberCount'] as num?)?.toInt() ?? 0;
+    if (!GroupCap.canJoin(knownCount, alreadyMember: false)) {
+      throw StateError(GroupCap.fullMessage);
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final chat =
         (existing ??
@@ -489,6 +514,13 @@ class AppState extends ChangeNotifier {
   Future<void> resolveJoinCheck(String roomId) async {
     final chat = await db.chat(roomId);
     if (chat == null || chat.joinState != 'checking') return;
+    final meta = await db.groupMetaJson(roomId);
+    final count = (meta?['memberCount'] as num?)?.toInt() ?? 0;
+    if (GroupCap.isFull(count)) {
+      await db.upsertChat(chat.copyWith(joinState: 'full'));
+      await reloadChats();
+      return;
+    }
     await db.upsertChat(chat.copyWith(joinState: 'joined'));
     await reloadChats();
     unawaited(sync?.syncNow() ?? Future.value());
@@ -677,8 +709,207 @@ class AppState extends ChangeNotifier {
   Future<List<Message>> pinned(String chatId) => db.pinnedMessages(chatId);
   Future<List<Message>> starred() => db.starredMessages();
 
-  void notifyTyping(String chatId) =>
-      unawaited(sync?.publishTyping(chatId) ?? Future.value());
+  // ---- feature gaps: organization, scheduled, reminders,
+  // forward, local search (docs/FEATURE-GAPS.md) ----
+
+  Timer? _gapTimer;
+
+  /// Start the 30s on-device ticker that sends due scheduled
+  /// messages and fires due reminders. Also runs once immediately
+  /// so anything that came due while the app was closed goes out
+  /// on open — the honest local-first limit: nothing is held on a
+  /// server, so a phone that is off cannot send (by design).
+  void startFeatureGapTicker() {
+    _gapTimer?.cancel();
+    unawaited(processDueFeatureGaps());
+    _gapTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => unawaited(processDueFeatureGaps()),
+    );
+  }
+
+  Future<void> setChatPinned(Chat chat, bool pinned) async {
+    await db.updateChatOrganization(
+      chat.id,
+      pinnedAt: pinned ? DateTime.now().millisecondsSinceEpoch : 0,
+    );
+    await reloadChats();
+  }
+
+  Future<void> setChatArchived(Chat chat, bool archived) async {
+    await db.updateChatOrganization(chat.id, archived: archived);
+    await reloadChats();
+  }
+
+  Future<void> setChatFolder(Chat chat, String? folder) async {
+    final name = folder?.trim();
+    await db.updateChatOrganization(
+      chat.id,
+      folder: (name == null || name.isEmpty) ? null : name,
+      clearFolder: name == null || name.isEmpty,
+    );
+    await reloadChats();
+  }
+
+  Future<ScheduledMessage> scheduleMessage(
+    Chat chat,
+    String text,
+    int sendAtMs,
+  ) async {
+    final body = text.trim();
+    if (body.isEmpty) throw StateError('Write a message first.');
+    final error = validateSchedule(
+      sendAtMs,
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    if (error != null) throw StateError(error);
+    final item = ScheduledMessage(
+      id: Ids.newId('sched'),
+      chatId: chat.id,
+      body: body,
+      sendAt: sendAtMs,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await db.insertScheduled(item);
+    notifyListeners();
+    return item;
+  }
+
+  Future<List<ScheduledMessage>> scheduledFor(String chatId) =>
+      db.scheduledFor(chatId);
+
+  Future<void> cancelScheduled(String id) async {
+    await db.deleteScheduled(id);
+    notifyListeners();
+  }
+
+  Future<MessageReminder> remindAbout(Message message, int remindAtMs) async {
+    if (remindAtMs <= DateTime.now().millisecondsSinceEpoch) {
+      throw StateError('Pick a future time for the reminder.');
+    }
+    final item = MessageReminder(
+      id: Ids.newId('rem'),
+      chatId: message.chatId,
+      messageId: message.id,
+      snippet: snippetOf(message),
+      remindAt: remindAtMs,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await db.insertReminder(item);
+    notifyListeners();
+    return item;
+  }
+
+  Future<List<MessageReminder>> pendingReminders() => db.pendingReminders();
+
+  Future<void> cancelReminder(String id) async {
+    await db.deleteReminder(id);
+    notifyListeners();
+  }
+
+  bool _processingGaps = false;
+
+  /// Send due scheduled messages through the normal E2EE path and
+  /// fire due reminders into Saved messages + a local notification.
+  /// Claim-then-send (delete first) so a crash cannot double-send;
+  /// on a send refusal the item is re-queued 15 minutes later.
+  Future<void> processDueFeatureGaps({int? nowMs}) async {
+    // A call during a run (bootstrap tick vs a just-due item)
+    // must not be dropped or double-claim: wait, then run.
+    while (_processingGaps) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    _processingGaps = true;
+    try {
+      final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+      for (final item in await db.dueScheduled(now)) {
+        await db.deleteScheduled(item.id);
+        final chat = await db.chat(item.chatId);
+        if (chat == null || chat.left) continue;
+        try {
+          await sendText(chat, item.body);
+        } catch (_) {
+          await db.insertScheduled(
+            ScheduledMessage(
+              id: item.id,
+              chatId: item.chatId,
+              body: item.body,
+              sendAt: now + 15 * 60 * 1000,
+              createdAt: item.createdAt,
+            ),
+          );
+        }
+      }
+      for (final item in await db.dueReminders(now)) {
+        await db.completeReminder(item.id);
+        final saved = await db.chat('saved');
+        if (saved != null) {
+          await sendText(saved, '⏰ Reminder: ${item.snippet}');
+        }
+        try {
+          await notifications.showMessage(
+            chatId: 'saved',
+            title: 'Reminder',
+            body: item.snippet,
+            showPreview: showPreview,
+          );
+        } catch (_) {
+          // Notification permission off: the Saved note still lands.
+        }
+      }
+    } finally {
+      _processingGaps = false;
+    }
+  }
+
+  /// Forward [messages] to each chat in [targets] through the
+  /// normal encrypted send path. Media already on this phone is
+  /// re-sent as a fresh encrypted attachment; media not downloaded
+  /// forwards as caption/filename text (keys never leave the
+  /// original chat). Returns how many messages were forwarded.
+  Future<int> forwardMessages(
+    List<Message> messages,
+    List<Chat> targets,
+  ) async {
+    final forwardable = messages.where(isForwardable).toList()
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    var sent = 0;
+    for (final target in targets) {
+      for (final m in forwardable) {
+        if (m.mediaPath != null && m.mediaName != null) {
+          await sendAttachment(
+            target,
+            sourcePath: m.mediaPath!,
+            fileName: m.mediaName!,
+            mimeType: m.mediaType,
+            size: m.mediaSize,
+            caption: m.body,
+            durationMs: m.durationMs,
+            peaks: m.peaks,
+          );
+          sent++;
+        } else {
+          final text = forwardFallbackText(m);
+          if (text.isEmpty) continue;
+          await sendText(target, text);
+          sent++;
+        }
+      }
+    }
+    await reloadChats();
+    return sent;
+  }
+
+  /// Local-only message search (query never leaves the phone).
+  Future<List<(Message, String)>> searchMessages(
+    String query, {
+    MessageSearchKind kind = MessageSearchKind.all,
+  }) => db.searchMessages(query, kind: kind);
+
+  void notifyTyping(String chatId) {
+    if (ghostMode) return;
+    unawaited(sync?.publishTyping(chatId) ?? Future.value());
+  }
 
   /// Toggle my reaction (PWA toggleReaction semantics).
   Future<void> toggleReaction(Chat chat, Message message, String emoji) async {
@@ -814,6 +1045,71 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setGhostMode(bool v) async {
+    ghostMode = v;
+    if (v) hideOnline = true;
+    await db.setSetting('ghost_mode', v ? '1' : '0');
+    if (v) await db.setSetting('hide_online', '1');
+    notifyListeners();
+  }
+
+  /// On-device translation (never a server — see translator.dart).
+  TranslationResult translateMessage(String text) =>
+      OnDeviceTranslator.translate(text);
+
+  // ---- Status / Stories (24h, audience-scoped, E2EE) ----
+
+  Future<List<StatusPost>> statuses() => db.liveStatuses();
+
+  /// Post a 24h status to [audience] only. Published as an
+  /// encrypted side event into those existing rooms; only-me
+  /// publishes nowhere. Returns the stored post.
+  Future<StatusPost> postStatus(
+    String text, {
+    StatusAudience audience = StatusAudience.contacts,
+    int color = 0,
+  }) async {
+    final clean = text.trim();
+    if (clean.isEmpty) throw StateError('Write something first.');
+    if (clean.length > 700) {
+      throw StateError('Status is limited to 700 characters.');
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final post = StatusPost(
+      id: Ids.newId('status'),
+      authorId: identity.deviceId ?? '',
+      authorName: profile.displayName,
+      text: clean,
+      createdAt: now,
+      expiresAt: now + statusLifetimeMs,
+      color: color.clamp(0, 7),
+      audience: audience,
+      mine: true,
+      seen: true,
+    );
+    await db.upsertStatus(post);
+    final rooms = statusAudienceRooms(chats, audience);
+    for (final room in rooms) {
+      // Durable side-event queue: offline posts flush on
+      // reconnect, still inside their 24h window.
+      unawaited(
+        sync?.sendSideEvent(room.id, 'status', post.toWire()) ?? Future.value(),
+      );
+    }
+    notifyListeners();
+    return post;
+  }
+
+  Future<void> markStatusSeen(StatusPost post) async {
+    await db.markStatusSeen(post.id);
+    notifyListeners();
+  }
+
+  Future<void> deleteStatus(StatusPost post) async {
+    await db.deleteStatus(post.id);
+    notifyListeners();
+  }
+
   Future<void> setEnterSend(bool v) async {
     enterSend = v;
     await db.setSetting('enter_send', v ? '1' : '0');
@@ -918,6 +1214,8 @@ class AppState extends ChangeNotifier {
     bool allowMultiple = true,
     String voterVis = 'everyone',
     int endAt = 0,
+    int quizCorrect = -1,
+    String? quizExplanation,
   }) async {
     await _requireCanSend(chat);
     final poll = PollData.fromWire({
@@ -926,6 +1224,9 @@ class AppState extends ChangeNotifier {
       'allowMultiple': allowMultiple,
       'voterVis': voterVis,
       'endAt': endAt,
+      if (quizCorrect >= 0) 'quizCorrect': quizCorrect,
+      if (quizExplanation != null && quizExplanation.trim().isNotEmpty)
+        'quizExplanation': quizExplanation.trim(),
     });
     if (poll == null) {
       throw ArgumentError('A poll needs a question and 2–12 options.');

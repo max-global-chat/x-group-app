@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+import 'feature_gaps.dart';
 import 'group_meta.dart';
 import 'models.dart';
 
@@ -12,7 +13,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 7;
+  static const _version = 8;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -132,6 +133,16 @@ class AppDatabase {
           }
           await _createSlice6Tables(db);
         }
+        if (oldVersion < 8) {
+          for (final col in [
+            'pinned_at INTEGER NOT NULL DEFAULT 0',
+            'archived INTEGER NOT NULL DEFAULT 0',
+            'folder TEXT',
+          ]) {
+            await addColumn('chats', col);
+          }
+          await _createFeatureGapTables(db);
+        }
       },
       onCreate: (db, _) async {
         final batch = db.batch();
@@ -147,7 +158,9 @@ class AppDatabase {
             favorite INTEGER NOT NULL DEFAULT 0,
             media_visibility TEXT NOT NULL DEFAULT 'default',
             left_group INTEGER NOT NULL DEFAULT 0,
-            join_state TEXT NOT NULL DEFAULT 'joined')''');
+            join_state TEXT NOT NULL DEFAULT 'joined',
+            pinned_at INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0, folder TEXT)''');
         batch.execute('''
           CREATE TABLE messages(
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -185,13 +198,17 @@ class AppDatabase {
         await _createGroupTables(db);
         await _createSlice6Tables(db);
         await _createPollTables(db);
+        await _createFeatureGapTables(db);
       },
     );
     return AppDatabase(db);
   }
 
   Future<List<Chat>> chats() async {
-    final rows = await _db.query('chats', orderBy: 'last_at DESC, title ASC');
+    final rows = await _db.query(
+      'chats',
+      orderBy: '(pinned_at > 0) DESC, pinned_at DESC, last_at DESC, title ASC',
+    );
     return rows.map(Chat.fromMap).toList();
   }
 
@@ -200,11 +217,43 @@ class AppDatabase {
     return rows.isEmpty ? null : Chat.fromMap(rows.first);
   }
 
-  Future<void> upsertChat(Chat chat) => _db.insert(
-    'chats',
-    chat.toMap(),
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+  /// Upsert a chat, PRESERVING local organization (pin/archive/
+  /// folder) from the existing row: sync/group code rebuilds Chat
+  /// objects from meta and must never silently unpin/unarchive a
+  /// chat the user arranged. Organization changes go through
+  /// [updateChatOrganization] only.
+  Future<void> upsertChat(Chat chat) async {
+    final existing = await this.chat(chat.id);
+    final merged = existing == null
+        ? chat
+        : chat.copyWith(
+            pinnedAt: existing.pinnedAt,
+            archived: existing.archived,
+            folder: existing.folder,
+            clearFolder: existing.folder == null,
+          );
+    await _db.insert(
+      'chats',
+      merged.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> updateChatOrganization(
+    String chatId, {
+    int? pinnedAt,
+    bool? archived,
+    String? folder,
+    bool clearFolder = false,
+  }) async {
+    final values = <String, Object?>{
+      'pinned_at': ?pinnedAt,
+      if (archived != null) 'archived': archived ? 1 : 0,
+      if (clearFolder) 'folder': null else 'folder': ?folder,
+    };
+    if (values.isEmpty) return;
+    await _db.update('chats', values, where: 'id = ?', whereArgs: [chatId]);
+  }
 
   Future<List<Message>> messages(String chatId, {int limit = 200}) async {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -642,6 +691,8 @@ class AppDatabase {
         'reactions',
         'side_outbox',
         'poll_votes',
+        'scheduled_messages',
+        'reminders',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -903,6 +954,183 @@ class AppDatabase {
   );
 
   Future<void> close() => _db.close();
+
+  // ---- feature gaps (DB v8): scheduled, reminders, search ----
+
+  static Future<void> _createFeatureGapTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS scheduled_messages(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+        body TEXT NOT NULL, send_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_scheduled_due '
+      'ON scheduled_messages(send_at)',
+    );
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS reminders(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL, snippet TEXT NOT NULL DEFAULT '',
+        remind_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
+        done INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_reminders_due '
+      'ON reminders(done, remind_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_messages_starred '
+      'ON messages(starred, created_at DESC)',
+    );
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS status_posts(
+        id TEXT PRIMARY KEY, author_id TEXT NOT NULL,
+        author_name TEXT NOT NULL DEFAULT 'Someone',
+        text TEXT NOT NULL, created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL, color INTEGER NOT NULL DEFAULT 0,
+        audience TEXT NOT NULL DEFAULT 'contacts',
+        mine INTEGER NOT NULL DEFAULT 0,
+        seen INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_status_expiry '
+      'ON status_posts(expires_at)',
+    );
+  }
+
+  Future<void> insertScheduled(ScheduledMessage item) => _db.insert(
+    'scheduled_messages',
+    item.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.replace,
+  );
+
+  Future<List<ScheduledMessage>> scheduledFor(String chatId) async {
+    final rows = await _db.query(
+      'scheduled_messages',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+      orderBy: 'send_at ASC',
+    );
+    return rows.map(ScheduledMessage.fromMap).toList();
+  }
+
+  Future<List<ScheduledMessage>> dueScheduled(int nowMs) async {
+    final rows = await _db.query(
+      'scheduled_messages',
+      where: 'send_at <= ?',
+      whereArgs: [nowMs],
+      orderBy: 'send_at ASC',
+    );
+    return rows.map(ScheduledMessage.fromMap).toList();
+  }
+
+  Future<void> deleteScheduled(String id) =>
+      _db.delete('scheduled_messages', where: 'id = ?', whereArgs: [id]);
+
+  Future<void> insertReminder(MessageReminder item) => _db.insert(
+    'reminders',
+    item.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.replace,
+  );
+
+  Future<List<MessageReminder>> pendingReminders() async {
+    final rows = await _db.query(
+      'reminders',
+      where: 'done = 0',
+      orderBy: 'remind_at ASC',
+    );
+    return rows.map(MessageReminder.fromMap).toList();
+  }
+
+  Future<List<MessageReminder>> dueReminders(int nowMs) async {
+    final rows = await _db.query(
+      'reminders',
+      where: 'done = 0 AND remind_at <= ?',
+      whereArgs: [nowMs],
+      orderBy: 'remind_at ASC',
+    );
+    return rows.map(MessageReminder.fromMap).toList();
+  }
+
+  Future<void> completeReminder(String id) =>
+      _db.update('reminders', {'done': 1}, where: 'id = ?', whereArgs: [id]);
+
+  Future<void> deleteReminder(String id) =>
+      _db.delete('reminders', where: 'id = ?', whereArgs: [id]);
+
+  Future<void> upsertStatus(StatusPost post) => _db.insert(
+    'status_posts',
+    post.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.ignore,
+  );
+
+  /// Live (unexpired) statuses, newest first; expired rows are
+  /// swept on read so a status never outlives its 24 hours here.
+  Future<List<StatusPost>> liveStatuses({int? nowMs}) async {
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    await _db.delete(
+      'status_posts',
+      where: 'expires_at <= ?',
+      whereArgs: [now],
+    );
+    final rows = await _db.query(
+      'status_posts',
+      where: 'expires_at > ?',
+      whereArgs: [now],
+      orderBy: 'created_at DESC',
+    );
+    return rows.map(StatusPost.fromMap).toList();
+  }
+
+  Future<void> markStatusSeen(String id) =>
+      _db.update('status_posts', {'seen': 1}, where: 'id = ?', whereArgs: [id]);
+
+  Future<void> deleteStatus(String id) =>
+      _db.delete('status_posts', where: 'id = ?', whereArgs: [id]);
+
+  /// Search THIS phone's decrypted history only — the query never
+  /// leaves the device (no server search over E2EE content, ever).
+  /// Returns (message, chatTitle) newest first.
+  Future<List<(Message, String)>> searchMessages(
+    String query, {
+    MessageSearchKind kind = MessageSearchKind.all,
+    int limit = 100,
+  }) async {
+    final q = query.trim();
+    final where = <String>['m.deleted = 0', 'm.locked = 0'];
+    final args = <Object?>[];
+    if (q.isNotEmpty) {
+      final escaped = q
+          .replaceAll(r'\', r'\\')
+          .replaceAll('%', r'\%')
+          .replaceAll('_', r'\_');
+      final like = '%$escaped%';
+      where.add(
+        "(m.body LIKE ? ESCAPE '\\' OR m.media_name LIKE ? ESCAPE '\\' "
+        "OR m.sender LIKE ? ESCAPE '\\')",
+      );
+      args.addAll([like, like, like]);
+    }
+    switch (kind) {
+      case MessageSearchKind.all:
+        break;
+      case MessageSearchKind.media:
+        where.add('m.media_name IS NOT NULL');
+      case MessageSearchKind.links:
+        where.add("(m.body LIKE '%http://%' OR m.body LIKE '%https://%')");
+      case MessageSearchKind.starred:
+        where.add('m.starred = 1');
+    }
+    final rows = await _db.rawQuery(
+      'SELECT m.*, c.title AS chat_title FROM messages m '
+      'JOIN chats c ON c.id = m.chat_id '
+      'WHERE ${where.join(' AND ')} '
+      'ORDER BY m.created_at DESC LIMIT ?',
+      [...args, limit],
+    );
+    return [
+      for (final r in rows)
+        (Message.fromMap(r), (r['chat_title'] as String?) ?? ''),
+    ];
+  }
 }
 
 extension AppDatabaseStorage on AppDatabase {

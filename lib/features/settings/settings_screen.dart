@@ -705,6 +705,16 @@ class _PrivacySection extends StatelessWidget {
         value: state.hideOnline,
         onChanged: (v) => state.setPrivacy(hideOnlineValue: v),
       ),
+      SwitchListTile(
+        title: const Text('Ghost mode'),
+        subtitle: const Text(
+          'No online, no typing, no profile pings — nobody can '
+          'tell when you are here. In return, you also do not '
+          'see others online or typing.',
+        ),
+        value: state.ghostMode,
+        onChanged: (v) => state.setGhostMode(v),
+      ),
       const ListTile(
         leading: Icon(Icons.lock),
         title: Text('End-to-end encrypted'),

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../api_client.dart';
 import '../database.dart';
+import '../feature_gaps.dart';
 import '../identity_service.dart';
 import '../models.dart';
 import '../media_store.dart';
@@ -48,6 +49,7 @@ class SyncEngine {
     this.nostr,
     this.onChanged,
     this.openChatId,
+    this.ghostMode,
     this.showPreview = true,
     MediaStore? mediaStore,
     BlossomClient? blossom,
@@ -88,6 +90,10 @@ class SyncEngine {
   final MqttTransport? mqtt;
   final NostrTransport? nostr;
   final void Function()? onChanged;
+
+  /// Ghost mode: publish no presence/profile/typing at all.
+  final bool Function()? ghostMode;
+  bool get _ghost => ghostMode?.call() ?? false;
   final String? Function()? openChatId;
   bool showPreview;
   bool autoDownloadMedia;
@@ -129,16 +135,19 @@ class SyncEngine {
     var remaining = legs.length;
     for (final leg in legs) {
       unawaited(
-        leg.then((ok) {
-          if (ok && !completer.isCompleted) completer.complete(true);
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }, onError: (_) {
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }),
+        leg.then(
+          (ok) {
+            if (ok && !completer.isCompleted) completer.complete(true);
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+          onError: (_) {
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+        ),
       );
     }
     return completer.future;
@@ -243,9 +252,11 @@ class SyncEngine {
       await mqtt?.subscribeRooms(rooms);
       await nostr?.subscribeRooms(rooms);
       await flushSideEvents();
-      for (final room in rooms) {
-        await groups.publishPresence(room);
-        await publishProfile(room);
+      if (!_ghost) {
+        for (final room in rooms) {
+          await groups.publishPresence(room);
+          await publishProfile(room);
+        }
       }
       for (final room in rooms.where(Rooms.isGroup)) {
         final chat = await db.chat(room);
@@ -544,13 +555,15 @@ class SyncEngine {
       case 'edits':
       case 'pins':
       case 'votes':
+      case 'status':
         await _ingestSideEvent(room, channel, object);
       case 'messages':
         final chat = await db.chat(room);
         if (chat != null &&
             (chat.left ||
                 chat.joinState == 'waiting' ||
-                chat.joinState == 'declined')) {
+                chat.joinState == 'declined' ||
+                chat.joinState == 'full')) {
           return;
         }
         await _ingestMessageObject(room, object, authorPubkey: authorPubkey);
@@ -569,11 +582,7 @@ class SyncEngine {
           final from = object['from'];
           if (from is String) {
             unawaited(
-              crypto.requestKeys(
-                room,
-                from,
-                dist: object['dist'] as String?,
-              ),
+              crypto.requestKeys(room, from, dist: object['dist'] as String?),
             );
           }
         }
@@ -809,7 +818,9 @@ class SyncEngine {
 
   String get cryptoDiagnostics {
     final c = crypto;
-    final extra = c is SignalCrypto ? c.diagnostics : 'crypto: ready=${c.isReady}';
+    final extra = c is SignalCrypto
+        ? c.diagnostics
+        : 'crypto: ready=${c.isReady}';
     return 'Locked messages: $lastLockedCount'
         '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
         '$extra';
@@ -956,6 +967,7 @@ class SyncEngine {
 
   /// Typing indicator (PWA {id,name,ts}, throttled 2s, QoS0).
   Future<void> publishTyping(String room) async {
+    if (_ghost) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastTypingAt < 2000) return;
     _lastTypingAt = now;
@@ -1010,7 +1022,15 @@ class SyncEngine {
     Map<String, dynamic> event,
   ) async {
     await _applySideEvent(room, channel, event, mine: true);
-    await db.queueSideEvent(event['id'] as String, room, channel, event);
+    // Queue key includes the room: one event fanned out to
+    // several rooms (status audiences) must queue per room,
+    // while the payload id stays identical for receiver dedupe.
+    await db.queueSideEvent(
+      '${event['id']}|$room|$channel',
+      room,
+      channel,
+      event,
+    );
     await flushSideEvents();
     onChanged?.call();
   }
@@ -1094,6 +1114,33 @@ class SyncEngine {
   }) async {
     if (channel == 'votes') {
       await _applyVote(room, e, mine: mine);
+      return;
+    }
+    if (channel == 'status') {
+      // 24h status, filed outside chats. Validation (expiry,
+      // lifetime cap, size) lives in StatusPost.fromWire; the
+      // same post arriving via several audience rooms dedupes
+      // by id in SQLite.
+      final post = StatusPost.fromWire(
+        e,
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      if (post == null) return;
+      if (!mine && post.authorId == _deviceId) return;
+      await db.upsertStatus(
+        StatusPost(
+          id: post.id,
+          authorId: post.authorId,
+          authorName: post.authorName,
+          text: post.text,
+          createdAt: post.createdAt,
+          expiresAt: post.expiresAt,
+          color: post.color,
+          audience: post.audience,
+          mine: mine,
+          seen: mine,
+        ),
+      );
       return;
     }
     final targetId = e['targetId'];

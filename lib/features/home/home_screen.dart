@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../../app/app_state.dart';
+import '../../data/feature_gaps.dart';
 import '../../data/models.dart';
 import '../chat/chat_screen.dart';
 import '../group/group_avatar.dart';
+import '../status/status_screen.dart';
 
 String _timeLabel(int ms) {
   if (ms == 0) return '';
@@ -17,87 +19,297 @@ String _timeLabel(int ms) {
   return sameDay ? '$hh:$mm $ampm' : '${t.day}/${t.month}';
 }
 
-class HomeScreen extends StatelessWidget {
+/// Home chat list with local organization: filter chips
+/// (All/Unread/Groups/DMs/Favorites/Archived + custom folders),
+/// pinned chats first, long-press to pin/archive/file a chat.
+/// Organization is on-device only — never synced or shared.
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.state, required this.onOpenChat});
   final AppState state;
   final void Function(Chat) onOpenChat;
 
   @override
-  Widget build(BuildContext context) {
-    final chats = state.chats;
-    final strings = state.strings;
-    if (chats.isEmpty) {
-      return Center(child: Text(strings.noChats));
-    }
-    return ListView.builder(
-      // Fixed row height + modest cache: smooth scroll on
-      // low-end phones with hundreds of chats.
-      itemExtent: 72,
-      cacheExtent: 720,
-      itemCount: chats.length,
-      itemBuilder: (context, i) {
-        final chat = chats[i];
-        return Semantics(
-          button: true,
-          label:
-              '${chat.title}'
-              '${chat.unread > 0 ? ', ${strings.unreadLabel(chat.unread)}' : ''}',
-          child: ListTile(
-            minTileHeight: 72,
-            leading: chat.kind == ChatKind.saved
-                ? CircleAvatar(
-                    radius: 26,
-                    backgroundColor: Theme.of(
-                      context,
-                    ).colorScheme.primaryContainer,
-                    child: const Icon(Icons.bookmark),
-                  )
-                : GroupAvatar(name: chat.title, logo: chat.logo, radius: 26),
-            title: Text(
-              chat.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            subtitle: Text(
-              chat.left
-                  ? 'You left this group'
-                  : chat.joinState == 'waiting'
-                  ? strings.waitingApproval
-                  : chat.lastMessage.isEmpty
-                  ? switch (chat.kind) {
-                      ChatKind.group => strings.group,
-                      ChatKind.dm =>
-                        chat.username != null
-                            ? '@${chat.username}'
-                            : strings.directMessage,
-                      ChatKind.saved => strings.savedNotes,
-                    }
-                  : chat.lastMessage,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            trailing: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(
-                  _timeLabel(chat.lastAt),
-                  style: Theme.of(context).textTheme.bodySmall,
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  ChatFilter _filter = ChatFilter.all;
+  String? _folder;
+
+  Future<void> _chatMenu(Chat chat) async {
+    final state = widget.state;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: Icon(
+                  chat.pinnedChat ? Icons.push_pin : Icons.push_pin_outlined,
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (chat.favorite) const Icon(Icons.star, size: 14),
-                    if (chat.muted) const Icon(Icons.volume_off, size: 14),
-                    if (chat.unread > 0) Badge(label: Text('${chat.unread}')),
-                  ],
+                title: Text(chat.pinnedChat ? 'Unpin chat' : 'Pin chat'),
+                onTap: () => Navigator.pop(context, 'pin'),
+              ),
+              ListTile(
+                leading: Icon(
+                  chat.archived ? Icons.unarchive : Icons.archive_outlined,
                 ),
-              ],
-            ),
-            onTap: () => onOpenChat(chat),
+                title: Text(chat.archived ? 'Unarchive' : 'Archive'),
+                onTap: () => Navigator.pop(context, 'archive'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.folder_outlined),
+                title: Text(
+                  chat.folder == null
+                      ? 'Add to folder'
+                      : 'Folder: ${chat.folder}',
+                ),
+                onTap: () => Navigator.pop(context, 'folder'),
+              ),
+              ListTile(
+                leading: Icon(chat.favorite ? Icons.star : Icons.star_border),
+                title: Text(
+                  chat.favorite ? 'Remove from favorites' : 'Favorite',
+                ),
+                onTap: () => Navigator.pop(context, 'favorite'),
+              ),
+              ListTile(
+                leading: Icon(chat.muted ? Icons.volume_up : Icons.volume_off),
+                title: Text(chat.muted ? 'Unmute' : 'Mute'),
+                onTap: () => Navigator.pop(context, 'mute'),
+              ),
+            ],
           ),
-        );
-      },
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    switch (choice) {
+      case 'pin':
+        await state.setChatPinned(chat, !chat.pinnedChat);
+      case 'archive':
+        await state.setChatArchived(chat, !chat.archived);
+      case 'favorite':
+        await state.setChatFavorite(chat, !chat.favorite);
+      case 'mute':
+        await state.setChatMuted(chat, !chat.muted);
+      case 'folder':
+        await _folderPicker(chat);
+    }
+  }
+
+  Future<void> _folderPicker(Chat chat) async {
+    final folders = chatFolders(widget.state.chats);
+    final controller = TextEditingController();
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Folder'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final f in folders)
+                ListTile(
+                  leading: const Icon(Icons.folder),
+                  title: Text(f),
+                  trailing: chat.folder == f ? const Icon(Icons.check) : null,
+                  onTap: () => Navigator.pop(context, f),
+                ),
+              if (chat.folder != null)
+                ListTile(
+                  leading: const Icon(Icons.folder_off_outlined),
+                  title: const Text('Remove from folder'),
+                  onTap: () => Navigator.pop(context, ''),
+                ),
+              TextField(
+                controller: controller,
+                decoration: const InputDecoration(
+                  hintText: 'New folder name (e.g. Family, Work)',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (choice == null) return;
+    await widget.state.setChatFolder(chat, choice.isEmpty ? null : choice);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = widget.state;
+    final strings = state.strings;
+    final folders = chatFolders(state.chats);
+    // A folder that no longer exists (last chat removed) falls
+    // back to All instead of showing a dead empty view.
+    final folder = (_folder != null && folders.contains(_folder))
+        ? _folder
+        : null;
+    final chats = filterChats(state.chats, filter: _filter, folder: folder)
+      ..sort(compareChatsForHome);
+    const labels = <ChatFilter, String>{
+      ChatFilter.all: 'All',
+      ChatFilter.unread: 'Unread',
+      ChatFilter.groups: 'Groups',
+      ChatFilter.dms: 'DMs',
+      ChatFilter.favorites: 'Favorites',
+      ChatFilter.archived: 'Archived',
+    };
+    return Column(
+      children: [
+        ListTile(
+          dense: true,
+          leading: const CircleAvatar(
+            radius: 20,
+            child: Icon(Icons.add_circle_outline, size: 20),
+          ),
+          title: const Text('Status'),
+          subtitle: const Text('24-hour updates, your audience only'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => StatusScreen(state: state)),
+          ),
+        ),
+        SizedBox(
+          height: 48,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            children: [
+              for (final f in ChatFilter.values)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text(labels[f]!),
+                    selected: folder == null && _filter == f,
+                    onSelected: (_) => setState(() {
+                      _filter = f;
+                      _folder = null;
+                    }),
+                  ),
+                ),
+              for (final name in folders)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    avatar: const Icon(Icons.folder, size: 16),
+                    label: Text(name),
+                    selected: folder == name,
+                    onSelected: (_) => setState(() => _folder = name),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: chats.isEmpty
+              ? Center(
+                  child: Text(
+                    state.chats.isEmpty
+                        ? strings.noChats
+                        : folder != null
+                        ? 'No chats in $folder yet. Long-press a chat to file it.'
+                        : _filter == ChatFilter.archived
+                        ? 'No archived chats.'
+                        : 'Nothing here yet.',
+                  ),
+                )
+              : ListView.builder(
+                  itemExtent: 72,
+                  cacheExtent: 720,
+                  itemCount: chats.length,
+                  itemBuilder: (context, i) {
+                    final chat = chats[i];
+                    return Semantics(
+                      button: true,
+                      label:
+                          '${chat.title}'
+                          '${chat.unread > 0 ? ', ${strings.unreadLabel(chat.unread)}' : ''}',
+                      child: ListTile(
+                        minTileHeight: 72,
+                        leading: chat.kind == ChatKind.saved
+                            ? CircleAvatar(
+                                radius: 26,
+                                backgroundColor: Theme.of(
+                                  context,
+                                ).colorScheme.primaryContainer,
+                                child: const Icon(Icons.bookmark),
+                              )
+                            : GroupAvatar(
+                                name: chat.title,
+                                logo: chat.logo,
+                                radius: 26,
+                              ),
+                        title: Text(
+                          chat.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: Text(
+                          chat.left
+                              ? 'You left this group'
+                              : chat.joinState == 'waiting'
+                              ? strings.waitingApproval
+                              : chat.joinState == 'full'
+                              ? 'This group is full (5,000 members)'
+                              : chat.lastMessage.isEmpty
+                              ? switch (chat.kind) {
+                                  ChatKind.group => strings.group,
+                                  ChatKind.dm =>
+                                    chat.username != null
+                                        ? '@${chat.username}'
+                                        : strings.directMessage,
+                                  ChatKind.saved => strings.savedNotes,
+                                }
+                              : chat.lastMessage,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Text(
+                              _timeLabel(chat.lastAt),
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (chat.pinnedChat)
+                                  const Icon(Icons.push_pin, size: 14),
+                                if (chat.favorite)
+                                  const Icon(Icons.star, size: 14),
+                                if (chat.muted)
+                                  const Icon(Icons.volume_off, size: 14),
+                                if (chat.unread > 0)
+                                  Badge(label: Text('${chat.unread}')),
+                              ],
+                            ),
+                          ],
+                        ),
+                        onTap: () => widget.onOpenChat(chat),
+                        onLongPress: () => _chatMenu(chat),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 }
