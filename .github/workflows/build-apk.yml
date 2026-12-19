@@ -20,7 +20,13 @@ jobs:
           restore-keys: ${{ runner.os }}-pub-gradle-
       - run: flutter pub get
       - run: flutter analyze
-      - run: flutter test
+      # Surface the failing test name as an annotation (logs are
+      # not always reachable from the build machine).
+      - run: flutter test --reporter expanded 2>&1 | tee test.log; test ${PIPESTATUS[0]} -eq 0
+      - name: Surface test failure
+        if: failure()
+        run: |
+          grep -E '\[E\]|Some tests failed|TimeoutException|Expected:|Actual:' test.log | head -20 | while IFS= read -r line; do echo "::error::$line"; done
       # Debug APK: arm64 only (the artifact users install) —
       # building armeabi/x86_64 debug splits nobody downloads
       # wasted minutes per run (slice 8).
