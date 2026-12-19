@@ -351,6 +351,9 @@ class Message {
 
   bool get hasMedia => mediaName != null;
   bool get mediaOnDevice => mediaPath != null;
+  bool get isGif =>
+      mediaType == 'image/gif' ||
+      (mediaName?.toLowerCase().endsWith('.gif') ?? false);
   bool get isImage =>
       (mediaType?.startsWith('image/') ?? false) ||
       RegExp(

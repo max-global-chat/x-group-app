@@ -20,6 +20,7 @@ enum AttachAction {
   voice,
   checklist,
   schedule,
+  gif,
 }
 
 extension AttachActionLabel on AttachAction {
@@ -35,6 +36,7 @@ extension AttachActionLabel on AttachAction {
     AttachAction.voice => 'Voice note',
     AttachAction.checklist => 'Checklist',
     AttachAction.schedule => 'Schedule',
+    AttachAction.gif => 'GIF',
   };
 
   IconData get icon => switch (this) {
@@ -49,6 +51,7 @@ extension AttachActionLabel on AttachAction {
     AttachAction.voice => Icons.mic,
     AttachAction.checklist => Icons.checklist,
     AttachAction.schedule => Icons.schedule_send,
+    AttachAction.gif => Icons.gif_box,
   };
 
   Color get color => switch (this) {
@@ -63,6 +66,7 @@ extension AttachActionLabel on AttachAction {
     AttachAction.voice => const Color(0xFF00A884),
     AttachAction.checklist => const Color(0xFF009DE2),
     AttachAction.schedule => const Color(0xFF7F66FF),
+    AttachAction.gif => const Color(0xFF00A884),
   };
 }
 

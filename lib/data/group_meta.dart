@@ -19,7 +19,7 @@ import 'transport/nostr_event.dart';
 /// (see [GroupMetaProtocol.verifyActor]).
 
 /// Strict group-size policy: 5,000 members maximum, exactly.
-/// No >5,000 / 100k mode exists. Existing members are never
+/// No larger-group mode exists. Existing members are never
 /// locked out; the cap blocks NEW joins/approvals/invites only.
 /// Counting is the monotonic meta memberCount (leavers are not
 /// tracked, so it over-counts — fail-safe for the cap, same as

@@ -14,7 +14,9 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 9;
+  /// Schema v10: Phase 1-5 integrated schema (single bump).
+  static const _version = 10;
+  static int get schemaVersion => _version;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -29,165 +31,114 @@ class AppDatabase {
       version: _version,
       singleInstance: singleInstance,
       onUpgrade: (db, oldVersion, _) async {
-        // Idempotent column adds: a partially-applied earlier
-        // upgrade (process death mid-migration) must not wedge
-        // every later open with "duplicate column".
+        // v10 (Phase 1-5 integration): ONE idempotent ensure-all
+        // migration. Every column add checks PRAGMA first and every
+        // table/index uses IF NOT EXISTS, so upgrading from v7 (or
+        // any older/partially-migrated build, process death
+        // mid-migration included) converges to the same schema as
+        // a fresh install, and re-running it is a no-op.
         Future<void> addColumn(String table, String column) async {
           final rows = await db.rawQuery('PRAGMA table_info($table)');
+          if (rows.isEmpty) return; // table created below, full shape
           final name = column.split(' ').first;
           if (rows.any((r) => r['name'] == name)) return;
           await db.execute('ALTER TABLE $table ADD COLUMN $column');
         }
 
-        if (oldVersion < 2) {
-          await addColumn('messages', 'locked INTEGER NOT NULL DEFAULT 0');
-          await addColumn('messages', 'sender_pubkey TEXT');
+        const chatColumns = [
+          'description TEXT',
+          'logo TEXT',
+          'created_by TEXT',
+          'created_at INTEGER NOT NULL DEFAULT 0',
+          'disappear_ms INTEGER NOT NULL DEFAULT 0',
+          'favorite INTEGER NOT NULL DEFAULT 0',
+          "media_visibility TEXT NOT NULL DEFAULT 'default'",
+          "auto_download TEXT NOT NULL DEFAULT 'default'",
+          'left_group INTEGER NOT NULL DEFAULT 0',
+          "join_state TEXT NOT NULL DEFAULT 'joined'",
+          'locked_chat INTEGER NOT NULL DEFAULT 0',
+          'blocked INTEGER NOT NULL DEFAULT 0',
+          'pinned_at INTEGER NOT NULL DEFAULT 0',
+          'archived INTEGER NOT NULL DEFAULT 0',
+          'folder TEXT',
+        ];
+        const messageColumns = [
+          'locked INTEGER NOT NULL DEFAULT 0',
+          'sender_pubkey TEXT',
+          'sender_id TEXT',
+          'deleted INTEGER NOT NULL DEFAULT 0',
+          'deleted_by TEXT',
+          'media_path TEXT',
+          'media_name TEXT',
+          'media_type TEXT',
+          'media_size INTEGER NOT NULL DEFAULT 0',
+          'media_url TEXT',
+          'media_data TEXT',
+          'envelope_skm TEXT',
+          'envelope_dist TEXT',
+          'expires_at INTEGER',
+          'reply_to_id TEXT',
+          'reply_to_sender TEXT',
+          'reply_to_snippet TEXT',
+          'edited INTEGER NOT NULL DEFAULT 0',
+          'edited_ts INTEGER',
+          'starred INTEGER NOT NULL DEFAULT 0',
+          'pinned INTEGER NOT NULL DEFAULT 0',
+          'pinned_ts INTEGER NOT NULL DEFAULT 0',
+          'duration_ms INTEGER NOT NULL DEFAULT 0',
+          'peaks TEXT',
+          'media_key TEXT',
+          'media_iv TEXT',
+          'media_tag TEXT',
+          'media_hash TEXT',
+          'poll_json TEXT',
+          'thumb_path TEXT',
+          'media_chunks TEXT',
+          'sticker INTEGER NOT NULL DEFAULT 0',
+          'contact_json TEXT',
+          'event_json TEXT',
+          'view_once INTEGER NOT NULL DEFAULT 0',
+          'view_once_opened INTEGER NOT NULL DEFAULT 0',
+          'delivered_at INTEGER',
+          'read_at INTEGER',
+        ];
+        for (final col in chatColumns) {
+          await addColumn('chats', col);
         }
-        if (oldVersion < 3) {
-          for (final col in [
-            'media_path TEXT',
-            'media_name TEXT',
-            'media_type TEXT',
-            'media_size INTEGER NOT NULL DEFAULT 0',
-            'media_url TEXT',
-            'media_data TEXT',
-          ]) {
-            await addColumn('messages', col);
-          }
+        for (final col in messageColumns) {
+          await addColumn('messages', col);
         }
-        if (oldVersion < 4) {
-          for (final col in [
-            'description TEXT',
-            'logo TEXT',
-            'created_by TEXT',
-            'created_at INTEGER NOT NULL DEFAULT 0',
-            'disappear_ms INTEGER NOT NULL DEFAULT 0',
-            'favorite INTEGER NOT NULL DEFAULT 0',
-            "media_visibility TEXT NOT NULL DEFAULT 'default'",
-            'left_group INTEGER NOT NULL DEFAULT 0',
-            "join_state TEXT NOT NULL DEFAULT 'joined'",
-          ]) {
-            await addColumn('chats', col);
-          }
-          for (final col in [
-            'sender_id TEXT',
-            'deleted INTEGER NOT NULL DEFAULT 0',
-            'deleted_by TEXT',
-          ]) {
-            await addColumn('messages', col);
-          }
-          await _createGroupTables(db);
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_messages_chat '
+          'ON messages(chat_id, created_at)',
+        );
+        await db.execute(
+          'CREATE TABLE IF NOT EXISTS outbox('
+          'message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, '
+          'attempts INTEGER NOT NULL DEFAULT 0, '
+          'next_retry INTEGER NOT NULL DEFAULT 0)',
+        );
+        await db.execute(
+          'CREATE TABLE IF NOT EXISTS settings'
+          '(key TEXT PRIMARY KEY, value TEXT)',
+        );
+        for (final sql in signalTables) {
+          await db.execute(sql);
         }
-        if (oldVersion < 5) {
-          // v4 existed in two shapes (E2EE-only and group-info-only
-          // test builds); add whichever half is missing, idempotently.
-          for (final col in [
-            'description TEXT',
-            'logo TEXT',
-            'created_by TEXT',
-            'created_at INTEGER NOT NULL DEFAULT 0',
-            'disappear_ms INTEGER NOT NULL DEFAULT 0',
-            'favorite INTEGER NOT NULL DEFAULT 0',
-            "media_visibility TEXT NOT NULL DEFAULT 'default'",
-            'left_group INTEGER NOT NULL DEFAULT 0',
-            "join_state TEXT NOT NULL DEFAULT 'joined'",
-          ]) {
-            await addColumn('chats', col);
-          }
-          for (final col in [
-            'sender_id TEXT',
-            'deleted INTEGER NOT NULL DEFAULT 0',
-            'deleted_by TEXT',
-            'envelope_skm TEXT',
-            'envelope_dist TEXT',
-            'expires_at INTEGER',
-          ]) {
-            await addColumn('messages', col);
-          }
-          await _createGroupTables(db);
-          for (final sql in signalTables) {
-            await db.execute(sql);
-          }
-        }
-        if (oldVersion < 8) {
-          await addColumn(
-            'members_seen',
-            'joined_at INTEGER NOT NULL DEFAULT 0',
-          );
-          await _createHeldTable(db);
-        }
-        if (oldVersion < 7) {
-          await addColumn('messages', 'poll_json TEXT');
-          await _createPollTables(db);
-        }
-        if (oldVersion < 8) {
-          await addColumn('messages', 'sticker INTEGER NOT NULL DEFAULT 0');
-          await addColumn('messages', 'contact_json TEXT');
-          await addColumn('messages', 'event_json TEXT');
-          await _createCardTables(db);
-          // Privacy/Status (worker6): locked/blocked chats,
-          // view-once + receipts on messages, own tables.
-          await addColumn('chats', 'locked_chat INTEGER NOT NULL DEFAULT 0');
-          await addColumn('chats', 'blocked INTEGER NOT NULL DEFAULT 0');
-          await addColumn(
-            'chats',
-            "auto_download TEXT NOT NULL DEFAULT 'default'",
-          );
-          for (final col in [
-            'view_once INTEGER NOT NULL DEFAULT 0',
-            'view_once_opened INTEGER NOT NULL DEFAULT 0',
-            'delivered_at INTEGER',
-            'read_at INTEGER',
-          ]) {
-            await addColumn('messages', col);
-          }
-          await createPrivacyTables(db);
-        }
-        if (oldVersion < 6) {
-          for (final col in [
-            'reply_to_id TEXT',
-            'reply_to_sender TEXT',
-            'reply_to_snippet TEXT',
-            'edited INTEGER NOT NULL DEFAULT 0',
-            'edited_ts INTEGER',
-            'starred INTEGER NOT NULL DEFAULT 0',
-            'pinned INTEGER NOT NULL DEFAULT 0',
-            'pinned_ts INTEGER NOT NULL DEFAULT 0',
-            'duration_ms INTEGER NOT NULL DEFAULT 0',
-            'peaks TEXT',
-            'media_key TEXT',
-            'media_iv TEXT',
-            'media_tag TEXT',
-            'media_hash TEXT',
-          ]) {
-            await addColumn('messages', col);
-          }
-          await _createSlice6Tables(db);
-        }
-        if (oldVersion < 9) {
-          await addColumn(
-            'chats',
-            "auto_download TEXT NOT NULL DEFAULT 'default'",
-          );
-        }
-        if (oldVersion < 8) {
-          // Worker 8: thumbnails, chunk manifest, receipts,
-          // resumable transfers, pagination index.
-          await addColumn('messages', 'thumb_path TEXT');
-          await addColumn('messages', 'media_chunks TEXT');
-          await _createMediaSyncTables(db);
-          await _createHardeningIndexes(db);
-        }
-        if (oldVersion < 8) {
-          for (final col in [
-            'pinned_at INTEGER NOT NULL DEFAULT 0',
-            'archived INTEGER NOT NULL DEFAULT 0',
-            'folder TEXT',
-          ]) {
-            await addColumn('chats', col);
-          }
-          await _createFeatureGapTables(db);
-        }
+        await _createGroupTables(db);
+        await addColumn('members_seen', 'joined_at INTEGER NOT NULL DEFAULT 0');
+        await _createSlice6Tables(db);
+        await _createPollTables(db);
+        await _createHardeningIndexes(db);
+        await _createMediaSyncTables(db);
+        await _createCardTables(db);
+        await _createHeldTable(db);
+        await createPrivacyTables(db);
+        await _createFeatureGapTables(db);
+        // Obsolete duplicate stores from pre-integration branches:
+        // receipts live in `receipts`, status in `status_updates`.
+        await db.execute('DROP TABLE IF EXISTS message_receipts');
+        await db.execute('DROP TABLE IF EXISTS status_posts');
       },
       onCreate: (db, _) async {
         final batch = db.batch();

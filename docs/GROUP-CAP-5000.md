@@ -1,7 +1,7 @@
 # Group cap: strict 5,000 members
 
 X Group groups hold **at most 5,000 members, exactly**. There is no
->5,000 / 100k mode; that direction was cancelled on 20 Dec 2026.
+larger-group mode; that direction was cancelled on 20 Dec 2026.
 Everything below is about staying fast and calm *within* the cap.
 
 ## Policy (`GroupCap` in `lib/data/group_meta.dart`)

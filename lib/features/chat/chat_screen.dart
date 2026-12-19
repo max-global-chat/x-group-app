@@ -259,6 +259,8 @@ class _ChatScreenState extends State<ChatScreen> {
         await showEventComposer(context, widget.state, _chat, onSent: _load);
       case AttachAction.stickers:
         await showStickerPicker(context, widget.state, _chat, onSent: _load);
+      case AttachAction.gif:
+        await _pickGif();
     }
   }
 
@@ -270,6 +272,16 @@ class _ChatScreenState extends State<ChatScreen> {
     if (picked != null) {
       await _sendPicked(picked.path, picked.name, viewOnce: _viewOnceNext);
     }
+  }
+
+  Future<void> _pickGif() async {
+    await widget.state.permissions.request(AppPermission.photos);
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['gif'],
+    );
+    final f = result?.files.single;
+    if (f?.path != null) await _sendPicked(f!.path!, f.name);
   }
 
   Future<void> _pickDocument() async {
@@ -518,6 +530,39 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ),
       ],
+    );
+  }
+
+  Future<void> _pinnedSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(title: Text('${_pinned.length} pinned messages')),
+            for (final m in _pinned)
+              ListTile(
+                leading: const Icon(Icons.push_pin),
+                title: Text(
+                  AppState.snippetOf(m),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(m.sender),
+                trailing: IconButton(
+                  icon: const Icon(Icons.close),
+                  tooltip: 'Unpin',
+                  onPressed: () async {
+                    await widget.state.togglePin(_chat, m);
+                    if (context.mounted) Navigator.pop(context);
+                    await _load();
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1172,7 +1217,9 @@ class _ChatScreenState extends State<ChatScreen> {
     // Photos: auto-resize/compress like WhatsApp, show size.
     // Other files (and unreadable images) send as-is, explained.
     final mime = lookupMimeType(name) ?? '';
-    if (mime.startsWith('image/')) {
+    // GIFs bypass photo compression: recompressing to JPEG would
+    // kill the animation. Sent as-is, animated everywhere.
+    if (mime.startsWith('image/') && mime != 'image/gif') {
       final bytes = await file.readAsBytes();
       final compressed = ImageCompressor.compress(bytes, ImageTargets.media);
       if (compressed != null && compressed.bytes.length < bytes.length) {
@@ -2522,12 +2569,20 @@ class _ChatScreenState extends State<ChatScreen> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        'Pinned: ${AppState.snippetOf(_pinned.last)}',
+                        _pinned.length == 1
+                            ? 'Pinned: ${AppState.snippetOf(_pinned.last)}'
+                            : '${_pinned.length} pinned · '
+                                  '${AppState.snippetOf(_pinned.last)}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 13),
                       ),
                     ),
+                    if (_pinned.length > 1)
+                      TextButton(
+                        onPressed: _pinnedSheet,
+                        child: const Text('View all'),
+                      ),
                   ],
                 ),
               ),
