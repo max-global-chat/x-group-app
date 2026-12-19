@@ -1,27 +1,27 @@
+import 'package:app_badge_plus/app_badge_plus.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
-/// Local notifications + the seam FCM plugs into.
-///
-/// FCM-READY, NOT FCM-LIVE: there is no Firebase project yet (needs the
-/// user's Google account). When it exists: add firebase_core +
-/// firebase_messaging, register the device token with the backend, and
-/// on a wake-up push fetch ciphertext, decrypt, then call
-/// [showMessage] — no plaintext ever transits FCM (mastery brief §6).
-/// Until then this service proves permission, channel, preview and
-/// tap-routing on-device.
+/// Local notifications + the seam FCM plugs into. FCM-READY, NOT
+/// FCM-LIVE: no Firebase project yet (needs owner's Google
+/// account). Until then notifications fire while the process is
+/// alive; a fully closed app cannot be woken — diagnostics say
+/// so honestly. Later: wake-up push -> fetch -> decrypt -> show.
 class NotificationService {
   NotificationService([FlutterLocalNotificationsPlugin? plugin])
     : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
-
   final FlutterLocalNotificationsPlugin _plugin;
   void Function(String chatId)? onTapChat;
   bool _ready = false;
-
+  String? _launchChatId;
+  static const channelId = 'messages_v2';
   static const _channel = AndroidNotificationChannel(
-    'messages',
+    channelId,
     'Messages',
     description: 'New X Group messages',
     importance: Importance.high,
+    playSound: true,
+    enableVibration: true,
+    showBadge: true,
   );
 
   Future<void> init() async {
@@ -36,9 +36,9 @@ class NotificationService {
     );
     await _plugin.initialize(
       settings,
-      onDidReceiveNotificationResponse: (response) {
-        final payload = response.payload;
-        if (payload != null && payload.isNotEmpty) onTapChat?.call(payload);
+      onDidReceiveNotificationResponse: (r) {
+        final p = r.payload;
+        if (p != null && p.isNotEmpty) onTapChat?.call(p);
       },
     );
     await _plugin
@@ -46,18 +46,43 @@ class NotificationService {
           AndroidFlutterLocalNotificationsPlugin
         >()
         ?.createNotificationChannel(_channel);
+    final launch = await _plugin.getNotificationAppLaunchDetails();
+    if (launch?.didNotificationLaunchApp ?? false) {
+      _launchChatId = launch?.notificationResponse?.payload;
+    }
     _ready = true;
   }
 
-  /// Device-level permission: ask once via the system prompt (Android 13+).
+  String? takeLaunchChatId() {
+    final id = _launchChatId;
+    _launchChatId = null;
+    return (id == null || id.isEmpty) ? null : id;
+  }
+
   Future<bool> requestPermission() async {
     await init();
-    final android = _plugin
+    final a = _plugin
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
         >();
-    final granted = await android?.requestNotificationsPermission();
-    return granted ?? true;
+    return await a?.requestNotificationsPermission() ?? true;
+  }
+
+  Future<bool> areEnabled() async {
+    await init();
+    final a = _plugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >();
+    return await a?.areNotificationsEnabled() ?? true;
+  }
+
+  Future<void> setBadge(int count) async {
+    try {
+      if (await AppBadgePlus.isSupported()) {
+        await AppBadgePlus.updateBadge(count < 0 ? 0 : count);
+      }
+    } catch (_) {}
   }
 
   Future<void> showMessage({
@@ -65,6 +90,7 @@ class NotificationService {
     required String title,
     required String body,
     bool showPreview = true,
+    int badgeCount = 0,
   }) async {
     await init();
     await _plugin.show(
@@ -78,16 +104,30 @@ class NotificationService {
           channelDescription: _channel.description,
           importance: Importance.high,
           priority: Priority.high,
+          playSound: true,
+          enableVibration: true,
+          number: badgeCount > 0 ? badgeCount : null,
+          category: AndroidNotificationCategory.message,
+          visibility: NotificationVisibility.private,
         ),
-        iOS: const DarwinNotificationDetails(),
+        iOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+          badgeNumber: badgeCount,
+        ),
       ),
       payload: chatId,
     );
+    if (badgeCount > 0) await setBadge(badgeCount);
+  }
+
+  Future<void> cancelForChat(String chatId) async {
+    await init();
+    await _plugin.cancel(chatId.hashCode & 0x7fffffff);
   }
 }
 
-/// Push transport seam. [LocalOnlyPush] is today's reality;
-/// FcmPush implements the same interface once Firebase exists.
 abstract interface class PushService {
   Future<void> register();
   String get transportName;
@@ -97,5 +137,6 @@ class LocalOnlyPush implements PushService {
   @override
   Future<void> register() async {}
   @override
-  String get transportName => 'local-only (FCM pending Firebase project)';
+  String get transportName =>
+      'Local only — closed-app push needs the Firebase project (not created yet)';
 }

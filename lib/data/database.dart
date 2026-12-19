@@ -9,7 +9,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 2;
+  static const _version = 3;
 
   static Future<AppDatabase> open({
     String? path,
@@ -21,6 +21,18 @@ class AppDatabase {
       version: _version,
       singleInstance: singleInstance,
       onUpgrade: (db, oldVersion, _) async {
+        if (oldVersion < 3) {
+          for (final col in [
+            'media_path TEXT',
+            'media_name TEXT',
+            'media_type TEXT',
+            'media_size INTEGER NOT NULL DEFAULT 0',
+            'media_url TEXT',
+            'media_data TEXT',
+          ]) {
+            await db.execute('ALTER TABLE messages ADD COLUMN $col');
+          }
+        }
         if (oldVersion < 2) {
           await db.execute(
             'ALTER TABLE messages ADD COLUMN locked INTEGER NOT NULL DEFAULT 0',
@@ -40,12 +52,16 @@ class AppDatabase {
             last_message TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL DEFAULT 0,
             unread INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0)''',
         );
-        batch.execute('''
+        batch.execute(
+          '''
           CREATE TABLE messages(
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
             sender TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL,
             mine INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
-            locked INTEGER NOT NULL DEFAULT 0, sender_pubkey TEXT)''');
+            locked INTEGER NOT NULL DEFAULT 0, sender_pubkey TEXT,
+            media_path TEXT, media_name TEXT, media_type TEXT,
+            media_size INTEGER NOT NULL DEFAULT 0, media_url TEXT, media_data TEXT)''',
+        );
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -228,4 +244,42 @@ class AppDatabase {
   }
 
   Future<void> close() => _db.close();
+}
+
+extension AppDatabaseStorage on AppDatabase {
+  Future<void> updateMessageMedia(Message m) => _db.update(
+    'messages',
+    {
+      'media_path': m.mediaPath,
+      'media_url': m.mediaUrl,
+      'media_data': m.mediaData,
+    },
+    where: 'id = ?',
+    whereArgs: [m.id],
+  );
+
+  /// Storage dashboard: message/media bytes held ON THIS PHONE.
+  Future<List<({String chatId, int messages, int mediaBytes})>>
+  storageByChat() async {
+    final rows = await _db.rawQuery(
+      'SELECT chat_id, COUNT(*) AS n, COALESCE(SUM(media_size),0) AS bytes '
+      'FROM messages GROUP BY chat_id ORDER BY bytes DESC',
+    );
+    return rows
+        .map(
+          (r) => (
+            chatId: r['chat_id']! as String,
+            messages: (r['n'] as int?) ?? 0,
+            mediaBytes: (r['bytes'] as int?) ?? 0,
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> clearChatMedia(String chatId) => _db.update(
+    'messages',
+    {'media_path': null},
+    where: 'chat_id = ?',
+    whereArgs: [chatId],
+  );
 }

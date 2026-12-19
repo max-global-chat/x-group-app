@@ -1,8 +1,17 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:mime/mime.dart';
+import 'package:open_filex/open_filex.dart';
 
 import '../../app/app_state.dart';
 import '../../core/theme.dart';
+import '../../data/media_store.dart';
 import '../../data/models.dart';
+import '../../data/permission_service.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.state, required this.chat});
@@ -51,6 +60,154 @@ class _ChatScreenState extends State<ChatScreen> {
     _composer.clear();
     await widget.state.sendText(widget.chat, text);
     await _load();
+  }
+
+  Future<void> _attachSheet() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo),
+              title: const Text('Photo / video'),
+              onTap: () => Navigator.pop(context, 'media'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.attach_file),
+              title: const Text('File'),
+              onTap: () => Navigator.pop(context, 'file'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.camera_alt),
+              title: const Text('Camera'),
+              onTap: () => Navigator.pop(context, 'camera'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.mic),
+              title: const Text('Voice note'),
+              onTap: () => Navigator.pop(context, 'mic'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.location_on),
+              title: const Text('Location'),
+              onTap: () => Navigator.pop(context, 'location'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+    final perms = widget.state.permissions;
+    switch (choice) {
+      case 'media':
+        await perms.request(AppPermission.photos);
+        await perms.request(AppPermission.videos);
+        final picked = await ImagePicker().pickMedia();
+        if (picked != null) await _sendPicked(picked.path, picked.name);
+      case 'file':
+        final result = await FilePicker.platform.pickFiles();
+        final f = result?.files.single;
+        if (f?.path != null) await _sendPicked(f!.path!, f.name);
+      case 'camera':
+        // First-use permission, only now.
+        final st = await perms.request(AppPermission.camera);
+        if (!st.usable) {
+          _snack('Camera permission is off.');
+          return;
+        }
+        final shot = await ImagePicker().pickImage(source: ImageSource.camera);
+        if (shot != null) await _sendPicked(shot.path, shot.name);
+      case 'mic':
+        final st = await perms.request(AppPermission.microphone);
+        _snack(
+          st.usable
+              ? 'Microphone allowed — voice recording lands in the next slice.'
+              : 'Microphone permission is off.',
+        );
+      case 'location':
+        final st = await perms.request(AppPermission.location);
+        if (!st.usable) {
+          _snack('Location permission is off.');
+          return;
+        }
+        try {
+          final pos = await Geolocator.getCurrentPosition();
+          await widget.state.sendText(
+            widget.chat,
+            '📍 https://www.openstreetmap.org/?mlat=${pos.latitude}&mlon=${pos.longitude}',
+          );
+          await _load();
+        } catch (_) {
+          _snack('Could not get location.');
+        }
+    }
+  }
+
+  Future<void> _sendPicked(String path, String name) async {
+    final file = File(path);
+    final size = await file.length();
+    await widget.state.sendAttachment(
+      widget.chat,
+      sourcePath: path,
+      fileName: name,
+      mimeType: lookupMimeType(name),
+      size: size,
+      caption: _composer.text.trim(),
+    );
+    _composer.clear();
+    await _load();
+  }
+
+  void _snack(String text) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    }
+  }
+
+  Widget _mediaBubble(Message m) {
+    if (!m.hasMedia) return const SizedBox.shrink();
+    final children = <Widget>[];
+    if (m.isImage && m.mediaOnDevice) {
+      children.add(
+        ClipRRect(
+          borderRadius: BorderRadius.circular(12),
+          child: Image.file(File(m.mediaPath!), width: 240, fit: BoxFit.cover),
+        ),
+      );
+    } else {
+      children.add(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(m.isImage ? Icons.photo : Icons.insert_drive_file),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                '${m.mediaName}\n${MediaStore.formatBytes(m.mediaSize)}'
+                '${m.mediaOnDevice ? ' · on this phone' : ' · tap to download'}',
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    return InkWell(
+      onTap: () async {
+        if (m.mediaOnDevice) {
+          await OpenFilex.open(m.mediaPath!);
+        } else {
+          final ok = await widget.state.downloadMedia(m);
+          _snack(ok ? 'Saved to this phone.' : 'Download failed — will retry.');
+          await _load();
+        }
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: children,
+      ),
+    );
   }
 
   @override
@@ -137,14 +294,16 @@ class _ChatScreenState extends State<ChatScreen> {
                                     fontWeight: FontWeight.w700,
                                   ),
                                 ),
-                              Text(
-                                m.body,
-                                style: m.locked
-                                    ? const TextStyle(
-                                        fontStyle: FontStyle.italic,
-                                      )
-                                    : null,
-                              ),
+                              _mediaBubble(m),
+                              if (m.body.isNotEmpty)
+                                Text(
+                                  m.body,
+                                  style: m.locked
+                                      ? const TextStyle(
+                                          fontStyle: FontStyle.italic,
+                                        )
+                                      : null,
+                                ),
                               if (m.mine) ...[
                                 const SizedBox(height: 2),
                                 Icon(
@@ -167,6 +326,11 @@ class _ChatScreenState extends State<ChatScreen> {
               padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
               child: Row(
                 children: [
+                  IconButton(
+                    onPressed: _attachSheet,
+                    icon: const Icon(Icons.attach_file),
+                    tooltip: 'Attach photo, file, camera, location',
+                  ),
                   Expanded(
                     child: TextField(
                       controller: _composer,

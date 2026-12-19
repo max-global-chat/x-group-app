@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import '../api_client.dart';
 import '../database.dart';
 import '../identity_service.dart';
 import '../models.dart';
+import '../media_store.dart';
 import '../notification_service.dart';
+import 'blossom_client.dart';
 import 'envelope.dart';
 import 'mqtt_transport.dart';
 import 'nostr_event.dart';
@@ -34,7 +38,11 @@ class SyncEngine {
     this.onChanged,
     this.openChatId,
     this.showPreview = true,
-  });
+    MediaStore? mediaStore,
+    BlossomClient? blossom,
+    this.autoDownloadMedia = true,
+  }) : mediaStore = mediaStore ?? MediaStore(),
+       blossom = blossom ?? BlossomClient();
 
   final AppDatabase db;
   final ApiClient api;
@@ -45,6 +53,9 @@ class SyncEngine {
   final void Function()? onChanged;
   final String? Function()? openChatId;
   bool showPreview;
+  bool autoDownloadMedia;
+  final MediaStore mediaStore;
+  final BlossomClient blossom;
 
   Timer? _timer;
   bool _busy = false;
@@ -132,12 +143,40 @@ class SyncEngine {
 
   Future<bool> _publish(Message message) async {
     final p = profile();
-    final object = Envelope.plainText(
-      message: message,
-      fromId: _deviceId,
-      name: p.displayName,
-      code: p.code,
-    );
+    Map<String, dynamic> object;
+    if (message.hasMedia && message.mediaPath != null) {
+      final file = File(message.mediaPath!);
+      if (!await file.exists()) return false;
+      String? dataUrl;
+      String? url;
+      if (message.mediaSize <= 512 * 1024) {
+        final bytes = await file.readAsBytes();
+        dataUrl =
+            'data:${message.mediaType ?? 'application/octet-stream'};base64,${base64Encode(bytes)}';
+      } else {
+        url = await blossom.upload(
+          file: file,
+          secret: identity.secret,
+          contentType: message.mediaType ?? 'application/octet-stream',
+        );
+        if (url == null) return false; // stays in outbox, retries
+      }
+      object = Envelope.plainMedia(
+        message: message,
+        fromId: _deviceId,
+        name: p.displayName,
+        code: p.code,
+        dataUrl: dataUrl,
+        url: url,
+      );
+    } else {
+      object = Envelope.plainText(
+        message: message,
+        fromId: _deviceId,
+        name: p.displayName,
+        code: p.code,
+      );
+    }
     final legs = <Future<bool>>[];
     legs.add(() async {
       try {
@@ -153,10 +192,14 @@ class SyncEngine {
           pushPreview: {
             'from': p.displayName,
             'group': '',
-            'kind': 'text',
-            'text': message.body.length > 120
-                ? message.body.substring(0, 120)
-                : message.body,
+            'kind': message.hasMedia
+                ? (message.isImage ? 'photo' : 'file')
+                : 'text',
+            'text': message.hasMedia
+                ? (message.mediaName ?? 'File')
+                : (message.body.length > 120
+                      ? message.body.substring(0, 120)
+                      : message.body),
           },
         );
         return true;
@@ -262,6 +305,9 @@ class SyncEngine {
     final isOpen = openChatId?.call() == room;
     final inserted = await db.insertIncoming(message, countUnread: !isOpen);
     if (!inserted) return false;
+    if (message.hasMedia && autoDownloadMedia) {
+      unawaited(_saveInboundMedia(message));
+    }
     final chat = await db.chat(room);
     if (!isOpen && chat != null && !chat.muted) {
       await notifications.showMessage(
@@ -271,8 +317,50 @@ class SyncEngine {
             : '${chat.title} · ${message.sender}',
         body: message.locked ? 'New message' : message.body,
         showPreview: showPreview && !message.locked,
+        badgeCount: await db.totalUnread(),
       );
     }
     return true;
+  }
+}
+
+extension SyncMedia on SyncEngine {
+  /// Received media lands on THIS phone's storage; the delivery
+  /// copy (inline data / hosted URL) is then cleared from SQLite.
+  Future<void> _saveInboundMedia(Message message) async {
+    try {
+      File? saved;
+      if (message.mediaData != null) {
+        saved = await mediaStore.saveDataUrl(
+          chatId: message.chatId,
+          messageId: message.id,
+          fileName: message.mediaName ?? 'file',
+          dataUrl: message.mediaData!,
+        );
+      } else if (message.mediaUrl != null) {
+        final bytes = await blossom.download(message.mediaUrl!);
+        if (bytes != null) {
+          saved = await mediaStore.saveBytes(
+            chatId: message.chatId,
+            messageId: message.id,
+            fileName: message.mediaName ?? 'file',
+            bytes: bytes,
+          );
+        }
+      }
+      if (saved != null) {
+        await db.updateMessageMedia(
+          message.copyWith(mediaPath: saved.path, clearDelivery: true),
+        );
+        onChanged?.call();
+      }
+    } catch (_) {}
+  }
+
+  /// Manual download (auto-download off): same on-device save.
+  Future<bool> downloadMedia(Message message) async {
+    await _saveInboundMedia(message);
+    final updated = await db.messageById(message.id);
+    return updated?.mediaOnDevice ?? false;
   }
 }

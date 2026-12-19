@@ -35,3 +35,26 @@ Genuine Flutter app (Dart), Android first. Package `dev.xgroup.app`, label
 
 Live PWA stays until this app is phone-proven. No spending approved:
 Play US$25 / Apple US$99yr remain gated.
+
+## Slice 3 — permissions, on-device storage, notifications
+- Root cause of missing prompt: v1 set `notif_asked` BEFORE a
+  splash-timer request; a swallowed request (activity not resumed /
+  restore navigation / process death) left the flag set, so the
+  system dialog never appeared again. Media permissions were also
+  absent from AndroidManifest entirely.
+- Fix: explicit first-open screen (user taps Allow -> Android
+  dialogs: notifications, photos, videos, audio), done-flag written
+  only after the flow runs; existing installs get the v2 flow once.
+  Camera/mic/location requested only at first use. Settings >
+  Permissions shows live status + Allow/Open phone Settings.
+- Storage is WhatsApp-style: SQLite + app-documents/media on the
+  USER'S phone; server = delivery/store-forward only, Blossom =
+  delivery copy for large files; received media auto-downloads to
+  device (toggle), delivery copy then cleared. Storage dashboard:
+  per-chat usage, clear media, auto-download control.
+- Attach photo/video/file/camera/location; view images in chat,
+  open files, tap-to-download when auto-download off.
+- Notifications: high channel w/ sound+vibrate+badge, preview
+  toggle, launcher badge = total unread, tap opens exact chat
+  (incl. cold start), cancel on open, test + diagnostics screen.
+  Closed-app push still needs Firebase project (honest in-app).

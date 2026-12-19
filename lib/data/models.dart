@@ -83,6 +83,12 @@ class Message {
     this.status = MessageStatus.pending,
     this.locked = false,
     this.senderPubkey,
+    this.mediaPath,
+    this.mediaName,
+    this.mediaType,
+    this.mediaSize = 0,
+    this.mediaUrl,
+    this.mediaData,
   });
 
   final String id; // client UUID = idempotency key
@@ -98,6 +104,25 @@ class Message {
   final bool locked;
   final String? senderPubkey;
 
+  /// On-device media (WhatsApp-style): [mediaPath] is the file on
+  /// THIS phone; [mediaUrl]/[mediaData] are only the delivery copy
+  /// until downloaded, then cleared. Server never archives media.
+  final String? mediaPath;
+  final String? mediaName;
+  final String? mediaType;
+  final int mediaSize;
+  final String? mediaUrl;
+  final String? mediaData;
+
+  bool get hasMedia => mediaName != null;
+  bool get mediaOnDevice => mediaPath != null;
+  bool get isImage =>
+      (mediaType?.startsWith('image/') ?? false) ||
+      RegExp(
+        r'\.(png|jpe?g|gif|webp|bmp)$',
+        caseSensitive: false,
+      ).hasMatch(mediaName ?? '');
+
   Map<String, Object?> toMap() => {
     'id': id,
     'chat_id': chatId,
@@ -108,6 +133,12 @@ class Message {
     'status': status.name,
     'locked': locked ? 1 : 0,
     'sender_pubkey': senderPubkey,
+    'media_path': mediaPath,
+    'media_name': mediaName,
+    'media_type': mediaType,
+    'media_size': mediaSize,
+    'media_url': mediaUrl,
+    'media_data': mediaData,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -120,6 +151,35 @@ class Message {
     status: MessageStatus.values.byName((m['status'] as String?) ?? 'pending'),
     locked: ((m['locked'] as int?) ?? 0) == 1,
     senderPubkey: m['sender_pubkey'] as String?,
+    mediaPath: m['media_path'] as String?,
+    mediaName: m['media_name'] as String?,
+    mediaType: m['media_type'] as String?,
+    mediaSize: (m['media_size'] as int?) ?? 0,
+    mediaUrl: m['media_url'] as String?,
+    mediaData: m['media_data'] as String?,
+  );
+
+  Message copyWith({
+    String? mediaPath,
+    String? mediaUrl,
+    String? mediaData,
+    bool clearDelivery = false,
+  }) => Message(
+    id: id,
+    chatId: chatId,
+    sender: sender,
+    body: body,
+    createdAt: createdAt,
+    mine: mine,
+    status: status,
+    locked: locked,
+    senderPubkey: senderPubkey,
+    mediaPath: mediaPath ?? this.mediaPath,
+    mediaName: mediaName,
+    mediaType: mediaType,
+    mediaSize: mediaSize,
+    mediaUrl: clearDelivery ? null : (mediaUrl ?? this.mediaUrl),
+    mediaData: clearDelivery ? null : (mediaData ?? this.mediaData),
   );
 }
 

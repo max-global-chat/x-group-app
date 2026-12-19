@@ -1,0 +1,76 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:http/http.dart' as http;
+
+import 'nostr_event.dart';
+
+/// Blossom (BUD-01) upload: file bytes go straight from the
+/// sender's phone to a free Blossom host; our server stores no
+/// media. Receivers download onto their own storage. The URL is
+/// the file's SHA-256, verified before it is trusted/shared.
+class BlossomClient {
+  BlossomClient({http.Client? client}) : _client = client ?? http.Client();
+  final http.Client _client;
+  static const servers = [
+    'https://blossom.primal.net',
+    'https://blossom.band',
+    'https://nostr.download',
+  ];
+
+  Future<String?> upload({
+    required File file,
+    required List<int> secret,
+    required String contentType,
+  }) async {
+    final bytes = await file.readAsBytes();
+    final hash = await Sha256().hash(bytes);
+    final hex = hash.bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final auth = await NostrEvent.sign(
+      secret: secret,
+      kind: 24242,
+      tags: [
+        ['t', 'upload'],
+        ['x', hex],
+        ['expiration', '${now + 300}'],
+      ],
+      content: 'Upload $hex',
+    );
+    final header =
+        'Nostr ${base64Encode(utf8.encode(jsonEncode(auth.toJson())))}';
+    for (final server in servers) {
+      try {
+        final res = await _client
+            .put(
+              Uri.parse('$server/upload'),
+              headers: {'Authorization': header, 'Content-Type': contentType},
+              body: bytes,
+            )
+            .timeout(const Duration(seconds: 120));
+        if (res.statusCode < 200 || res.statusCode >= 300) continue;
+        final decoded = jsonDecode(res.body);
+        final url = decoded is Map ? decoded['url'] as String? : null;
+        if (url != null && url.contains(hex)) return url;
+      } catch (_) {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  Future<List<int>?> download(String url) async {
+    try {
+      final uri = Uri.parse(url);
+      if (uri.scheme != 'https') return null;
+      final res = await _client.get(uri).timeout(const Duration(seconds: 120));
+      if (res.statusCode != 200) return null;
+      return res.bodyBytes;
+    } catch (_) {
+      return null;
+    }
+  }
+}

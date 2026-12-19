@@ -27,6 +27,7 @@ class FakeNotifications extends NotificationService {
     required String title,
     required String body,
     bool showPreview = true,
+    int badgeCount = 0,
   }) async {
     shown.add((chatId, title, showPreview ? body : 'New message'));
   }
@@ -99,7 +100,10 @@ class FakeServer {
 
 Future<(AppDatabase, IdentityService, SyncEngine, FakeNotifications, FakeMqtt)>
 makePeer(FakeServer server, String name) async {
-  final db = await AppDatabase.open(path: inMemoryDatabasePath, singleInstance: false);
+  final db = await AppDatabase.open(
+    path: inMemoryDatabasePath,
+    singleInstance: false,
+  );
   FlutterSecureStorage.setMockInitialValues({});
   final identity = IdentityService();
   await identity.ensureIdentity();
@@ -264,7 +268,10 @@ void main() {
   });
 
   test('failed flush backs off, stays pending', () async {
-    final db = await AppDatabase.open(path: inMemoryDatabasePath, singleInstance: false);
+    final db = await AppDatabase.open(
+      path: inMemoryDatabasePath,
+      singleInstance: false,
+    );
     FlutterSecureStorage.setMockInitialValues({});
     final identity = IdentityService();
     await identity.ensureIdentity();

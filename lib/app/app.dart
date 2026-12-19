@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../core/theme.dart';
 import '../features/home/home_screen.dart';
+import '../features/permissions/permission_flow_screen.dart';
 import '../features/search/search_screen.dart';
 import '../features/settings/settings_screen.dart';
 import 'app_state.dart';
@@ -33,6 +34,7 @@ class _Root extends StatefulWidget {
 class _RootState extends State<_Root> {
   bool _splashDone = false;
   bool _restored = false;
+  bool? _needsPermissions;
 
   @override
   void initState() {
@@ -43,21 +45,26 @@ class _RootState extends State<_Root> {
     };
     Future<void>.delayed(const Duration(milliseconds: 900), () async {
       if (!mounted) return;
-      setState(() => _splashDone = true);
-      // First open: one system notification-permission ask (device-level).
-      final asked = await widget.state.db.setting('notif_asked');
-      if (asked == null) {
-        await widget.state.db.setSetting('notif_asked', '1');
-        await widget.state.notifications.requestPermission();
-      }
-      await _restoreLastChat();
+      // v2 flow: explicit screen, user taps Allow, THEN Android
+      // shows system dialogs. (v1 set its flag before a timer-fired
+      // request; a swallowed request meant no prompt, ever.)
+      final needs = await widget.state.needsPermissionFlow;
+      if (!mounted) return;
+      setState(() {
+        _splashDone = true;
+        _needsPermissions = needs;
+      });
+      if (!needs) await _restoreLastChat();
     });
   }
 
   Future<void> _restoreLastChat() async {
     if (_restored) return;
     _restored = true;
-    final id = widget.state.lastChatId;
+    // Notification tap (cold start) wins over last-chat restore.
+    final id =
+        widget.state.notifications.takeLaunchChatId() ??
+        widget.state.lastChatId;
     if (id == null) return;
     final chat = await widget.state.db.chat(id);
     if (chat != null && mounted) {
@@ -111,6 +118,16 @@ class _RootState extends State<_Root> {
             ],
           ),
         ),
+      );
+    }
+    if (_needsPermissions == true) {
+      return PermissionFlowScreen(
+        state: widget.state,
+        onDone: () async {
+          if (!mounted) return;
+          setState(() => _needsPermissions = false);
+          await _restoreLastChat();
+        },
       );
     }
     return AnimatedBuilder(

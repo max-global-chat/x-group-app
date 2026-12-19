@@ -35,6 +35,34 @@ abstract final class Envelope {
     '_room': message.chatId,
   };
 
+  /// Media object, PWA-shaped: small files inline as data URL,
+  /// larger hosted (Blossom URL). Delivery copy only — receivers
+  /// save to their own phone storage.
+  static Map<String, dynamic> plainMedia({
+    required Message message,
+    required String fromId,
+    required String name,
+    String? code,
+    String? dataUrl,
+    String? url,
+  }) => {
+    'v': 1,
+    'id': message.id,
+    'type': message.isImage ? 'image' : 'file',
+    'text': message.body,
+    'fromId': fromId,
+    'name': name,
+    'code': code ?? '',
+    'country': '',
+    'ts': message.createdAt,
+    '_room': message.chatId,
+    'fileName': message.mediaName ?? 'file',
+    'fileType': message.mediaType ?? 'application/octet-stream',
+    'fileSize': message.mediaSize,
+    'data': ?dataUrl,
+    'url': ?url,
+  };
+
   static Future<NostrEvent> signedEvent({
     required List<int> secret,
     required String room,
@@ -113,12 +141,22 @@ abstract final class Envelope {
     final name = (raw['name'] as String?)?.trim();
     final ts = raw['ts'];
     final text = raw['text'] as String? ?? '';
+    final isMedia = const {
+      'image',
+      'video',
+      'hosted-video',
+      'audio',
+      'file',
+      'document',
+    }.contains(type);
     final body = switch (type) {
       'text' => text,
-      'image' => '📷 Photo',
-      'video' || 'hosted-video' => '🎬 Video',
+      'image' => text.isNotEmpty ? text : '📷 Photo',
+      'video' || 'hosted-video' => text.isNotEmpty ? text : '🎬 Video',
       'audio' => '🎤 Voice note',
-      'file' || 'file-offer' => '📎 ${raw['fileName'] ?? 'File'}',
+      'file' ||
+      'file-offer' ||
+      'document' => text.isNotEmpty ? text : '📎 ${raw['fileName'] ?? 'File'}',
       'poll' => '📊 Poll',
       'notice' => text,
       _ => text.isNotEmpty ? text : 'Message',
@@ -139,6 +177,13 @@ abstract final class Envelope {
         mine: own,
         status: MessageStatus.sent,
         senderPubkey: authorPubkey,
+        mediaName: isMedia ? (raw['fileName'] as String? ?? 'file') : null,
+        mediaType: isMedia ? raw['fileType'] as String? : null,
+        mediaSize: isMedia && raw['fileSize'] is num
+            ? (raw['fileSize'] as num).toInt()
+            : 0,
+        mediaUrl: isMedia ? raw['url'] as String? : null,
+        mediaData: isMedia ? raw['data'] as String? : null,
       ),
       ownEcho: own,
     );

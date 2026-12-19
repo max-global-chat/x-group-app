@@ -6,7 +6,9 @@ import '../core/ids.dart';
 import '../data/api_client.dart';
 import '../data/database.dart';
 import '../data/identity_service.dart';
+import '../data/media_store.dart';
 import '../data/models.dart';
+import '../data/permission_service.dart';
 import '../data/notification_service.dart';
 import '../data/transport/mqtt_transport.dart';
 import '../data/transport/nostr_event.dart';
@@ -22,14 +24,20 @@ class AppState extends ChangeNotifier {
     required this.api,
     required this.identity,
     required this.notifications,
+    PermissionService? permissions,
+    MediaStore? mediaStore,
     MqttTransport? mqtt,
     this.enableSync = true,
-  }) : _mqttOverride = mqtt;
+  }) : _mqttOverride = mqtt,
+       permissions = permissions ?? PermissionService(),
+       mediaStore = mediaStore ?? MediaStore();
 
   final AppDatabase db;
   final ApiClient api;
   final IdentityService identity;
   final NotificationService notifications;
+  final PermissionService permissions;
+  final MediaStore mediaStore;
   final MqttTransport? _mqttOverride;
 
   /// Tests construct AppState without network timers.
@@ -42,6 +50,7 @@ class AppState extends ChangeNotifier {
   String? lastChatId;
   String? openChatId;
   bool showPreview = true;
+  bool autoDownloadMedia = true;
   bool ready = false;
 
   Future<void> bootstrap() async {
@@ -54,6 +63,7 @@ class AppState extends ChangeNotifier {
     accountUsername = await db.setting('account_username');
     lastChatId = await db.setting('last_chat_id');
     showPreview = (await db.setting('show_preview')) != '0';
+    autoDownloadMedia = (await db.setting('auto_download_media')) != '0';
     if (await db.chat('saved') == null) {
       await db.upsertChat(
         const Chat(id: 'saved', kind: ChatKind.saved, title: 'Saved messages'),
@@ -75,6 +85,8 @@ class AppState extends ChangeNotifier {
         onChanged: () => unawaited(reloadChats()),
         openChatId: () => openChatId,
         showPreview: showPreview,
+        mediaStore: mediaStore,
+        autoDownloadMedia: autoDownloadMedia,
       );
       unawaited(sync!.start());
     }
@@ -89,6 +101,70 @@ class AppState extends ChangeNotifier {
   Future<void> reloadChats() async {
     chats = await db.chats();
     notifyListeners();
+    // Launcher badge always mirrors total unread.
+    await notifications.setBadge(await db.totalUnread());
+  }
+
+  Future<bool> get needsPermissionFlow async =>
+      PermissionFlow.shouldShow(await db.setting(PermissionFlow.doneKey));
+
+  /// Mark done ONLY after the flow actually ran (v1 bug: flag was
+  /// set before requesting, so a swallowed request never retried).
+  Future<void> completePermissionFlow() =>
+      db.setSetting(PermissionFlow.doneKey, '1');
+
+  Future<void> setAutoDownloadMedia(bool value) async {
+    autoDownloadMedia = value;
+    sync?.autoDownloadMedia = value;
+    await db.setSetting('auto_download_media', value ? '1' : '0');
+    notifyListeners();
+  }
+
+  /// Attach a file: copy onto THIS phone first (user storage),
+  /// then queue delivery. Server/Blossom carry only a copy.
+  Future<Message> sendAttachment(
+    Chat chat, {
+    required String sourcePath,
+    required String fileName,
+    required String? mimeType,
+    required int size,
+    String caption = '',
+  }) async {
+    final id = Ids.newId('msg');
+    final saved = await mediaStore.importFile(
+      chatId: chat.id,
+      messageId: id,
+      sourcePath: sourcePath,
+      fileName: fileName,
+    );
+    final message = Message(
+      id: id,
+      chatId: chat.id,
+      sender: profile.displayName,
+      body: caption.trim(),
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+      status: chat.kind == ChatKind.saved
+          ? MessageStatus.sent
+          : MessageStatus.pending,
+      mediaPath: saved.path,
+      mediaName: fileName,
+      mediaType: mimeType,
+      mediaSize: size,
+    );
+    if (chat.kind == ChatKind.saved) {
+      await db.insertIncoming(message, countUnread: false);
+    } else {
+      await db.insertOutgoing(message);
+    }
+    await reloadChats();
+    unawaited(sync?.flushOutbox() ?? Future.value());
+    return message;
+  }
+
+  Future<bool> downloadMedia(Message message) async {
+    final ok = await sync?.downloadMedia(message) ?? false;
+    await reloadChats();
+    return ok;
   }
 
   Future<Chat> createGroup(String name) async {
@@ -157,6 +233,7 @@ class AppState extends ChangeNotifier {
     lastChatId = chatId;
     await db.setSetting('last_chat_id', chatId);
     await db.markRead(chatId);
+    await notifications.cancelForChat(chatId);
     await reloadChats();
     unawaited(sync?.pullRoom(chatId) ?? Future.value());
   }

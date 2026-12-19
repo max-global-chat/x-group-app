@@ -1,7 +1,7 @@
 name: x_group_app
 description: "X Group — genuine native chat app (Flutter)"
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ^3.10.4
@@ -17,6 +17,14 @@ dependencies:
   flutter_local_notifications: ^19.4.0
   cryptography: ^2.7.0
   mqtt_client: ^10.14.0
+  permission_handler: ^11.3.1
+  path_provider: ^2.1.5
+  file_picker: ^8.1.7
+  open_filex: ^4.5.0
+  app_badge_plus: ^1.2.3
+  image_picker: ^1.1.2
+  geolocator: ^13.0.2
+  mime: ^2.0.0
 
 dev_dependencies:
   flutter_test:
