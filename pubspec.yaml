@@ -46,3 +46,5 @@ flutter:
   uses-material-design: true
   assets:
     - assets/logo.png
+    - assets/i18n/en.json
+    - assets/i18n/hi.json

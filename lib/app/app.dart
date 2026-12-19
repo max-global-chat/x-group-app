@@ -3,6 +3,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import '../core/theme.dart';
 import '../data/group_meta.dart';
+import '../features/explore/explore_screen.dart';
 import '../features/group/join_screen.dart';
 import '../features/home/home_screen.dart';
 import '../features/permissions/permission_flow_screen.dart';
@@ -231,6 +232,15 @@ class _RootState extends State<_Root> {
             ],
           ),
           actions: [
+            IconButton(
+              icon: const Icon(Icons.explore),
+              tooltip: 'Explore groups',
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ExploreScreen(state: widget.state),
+                ),
+              ),
+            ),
             IconButton(
               icon: const Icon(Icons.search),
               tooltip: widget.state.strings.findPeople,

@@ -1,0 +1,30 @@
+STAGED PATCH for tools/server-api/api.php — apply by hand at
+deploy time, parse-check (php -l) BEFORE upload, do not deploy
+from this commit. Three small insertions:
+
+1) After the optional-modules requires near the top:
+
+if (is_file(__DIR__ . '/device_first.php')) require_once __DIR__ . '/device_first.php';
+
+2) Inside POST /cron/run cleanup, after the existing sweeps
+   (before "/* 2. Push."): device-first TTL purge rides the
+   same hourly cron + lock + heartbeat.
+
+    if (function_exists('xg_df_cleanup')) {
+        try { xg_df_cleanup($pdo); } catch (Throwable $e) { /* best-effort */ }
+    }
+
+3) Ban enforcement in POST /messages, right after signature
+   verification (server relay only; relays stay honest-users):
+
+    if (xg_table_exists('banned_pubkeys')) {
+        $bst = $pdo->prepare('SELECT 1 FROM banned_pubkeys WHERE pubkey = ? LIMIT 1');
+        $bst->execute(array($sender));
+        if ($bst->fetch()) xg_error(403, 'banned', 'this device is suspended from the server relay');
+    }
+   (Note: $pdo is created later in that route today — move the
+   check to just after $pdo = xg_db(); in the publish route.)
+
+4) Immediately before the final "/* No route matched. */":
+
+if (function_exists('xg_df_route') && xg_df_route($method, $seg)) exit;

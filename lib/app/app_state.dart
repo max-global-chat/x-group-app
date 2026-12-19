@@ -9,6 +9,7 @@ import '../data/account_service.dart';
 import '../data/api_client.dart';
 import '../data/crypto/signal_crypto.dart';
 import '../data/database.dart';
+import '../data/device_first.dart';
 import '../data/identity_service.dart';
 import '../data/group_meta.dart';
 import '../data/group_service.dart';
@@ -81,6 +82,11 @@ class AppState extends ChangeNotifier {
   String? openChatId;
   bool showPreview = true;
   bool autoDownloadMedia = true;
+
+  /// Device-first settings: auto-download per network/type
+  /// (photos+audio ON on Wi-Fi and mobile by default) and
+  /// Save-to-Gallery (ON by default, album "X Group").
+  DeviceFirstSettings deviceFirst = DeviceFirstSettings.defaults;
 
   /// Settings parity (slice 7), persisted on-device.
   String themeMode = 'system'; // system|light|dark
@@ -168,6 +174,14 @@ class AppState extends ChangeNotifier {
     lastChatId = await db.setting('last_chat_id');
     showPreview = (await db.setting('show_preview')) != '0';
     autoDownloadMedia = (await db.setting('auto_download_media')) != '0';
+    try {
+      final raw = await db.setting('device_first_settings');
+      deviceFirst = DeviceFirstSettings.fromJson(
+        raw == null ? null : jsonDecode(raw) as Map<String, dynamic>,
+      );
+    } catch (_) {
+      deviceFirst = DeviceFirstSettings.defaults;
+    }
     if (await db.chat('saved') == null) {
       await db.upsertChat(
         const Chat(id: 'saved', kind: ChatKind.saved, title: 'Saved messages'),
@@ -196,6 +210,7 @@ class AppState extends ChangeNotifier {
         showPreview: showPreview,
         mediaStore: mediaStore,
         autoDownloadMedia: autoDownloadMedia,
+        deviceFirst: deviceFirst,
         groupService: groups,
         crypto: crypto,
       );
@@ -322,6 +337,24 @@ class AppState extends ChangeNotifier {
     await db.setSetting('auto_download_media', value ? '1' : '0');
     notifyListeners();
   }
+
+  Future<void> setDeviceFirst(DeviceFirstSettings value) async {
+    deviceFirst = value;
+    sync?.deviceFirst = value;
+    await db.setSetting('device_first_settings', jsonEncode(value.toJson()));
+    notifyListeners();
+  }
+
+  Future<void> setSaveToGallery(bool value) =>
+      setDeviceFirst(deviceFirst.copyWith(saveToGallery: value));
+
+  Future<void> setAutoDownloadCell(
+    NetworkKind network,
+    MediaKind kind,
+    bool value,
+  ) => setDeviceFirst(
+    deviceFirst.copyWith(network: network, kind: kind, value: value),
+  );
 
   /// Attach a file: copy onto THIS phone first (user storage),
   /// then queue delivery. Server/Blossom carry only a copy.

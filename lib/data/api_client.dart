@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'device_first.dart';
 import 'group_meta.dart';
 import 'models.dart';
 
@@ -448,4 +449,170 @@ class ApiClient {
       return false;
     }
   }
+
+  // ---- Device-first relay / explore / owner admin (phase 3) ----
+  // Server is relay-only. ACK = "stored on my device, purge
+  // your copy". Admin endpoints are owner-only and metadata
+  // only: E2EE content is never readable server-side.
+
+  Future<Map<String, dynamic>> _postWith(
+    String path,
+    Map<String, dynamic> body,
+    Map<String, String> headers,
+  ) => _json(
+    _client.post(
+      Uri.parse('$baseUrl$path'),
+      headers: {..._headers, ...headers},
+      body: jsonEncode(body),
+    ),
+  );
+
+  /// POST /api/relay/ack — purge server copies now on device.
+  Future<int> ackStored({
+    required String room,
+    required Iterable<String> messageIds,
+    required String deviceId,
+    String? pubkey,
+  }) async {
+    try {
+      final body = await _post(
+        '/relay/ack',
+        ackPayload(
+          room: room,
+          messageIds: messageIds,
+          deviceId: deviceId,
+          pubkey: pubkey,
+        ),
+      );
+      return (body['purged'] as num?)?.toInt() ?? 0;
+    } on ApiException {
+      return 0; // TTL backstop still purges; never block chat.
+    }
+  }
+
+  /// POST /api/groups/ttl — group-admin relay TTL (24–72h).
+  Future<bool> setGroupRelayTtl({
+    required String room,
+    required int hours,
+    required Map<String, dynamic> proof,
+  }) async {
+    try {
+      final body = await _post('/groups/ttl', {
+        'room': room,
+        'ttlHours': RelayTtl.clampGroupHours(hours),
+        'proof': proof,
+      });
+      return body['ok'] == true;
+    } on ApiException {
+      return false;
+    }
+  }
+
+  /// GET /api/explore?category=&q= — public groups only.
+  /// Private groups are never listed. Monetization hooks come
+  /// back OFF unless the owner enabled them server-side.
+  Future<({List<ExploreGroup> groups, MonetizationHooks hooks})> exploreGroups({
+    String category = 'all',
+    String query = '',
+  }) async {
+    final body = await _json(
+      _client.get(
+        Uri.parse('$baseUrl/explore').replace(
+          queryParameters: {
+            if (category != 'all') 'category': category,
+            if (query.trim().isNotEmpty) 'q': query.trim(),
+          },
+        ),
+        headers: _headers,
+      ),
+    );
+    final raw = body['groups'];
+    final groups = raw is List
+        ? raw
+              .whereType<Map<String, dynamic>>()
+              .map(ExploreGroup.fromJson)
+              .where((g) => g.isPublic && g.room.isNotEmpty)
+              .toList()
+        : <ExploreGroup>[];
+    return (
+      groups: groups,
+      hooks: MonetizationHooks.fromJson(
+        body['monetization'] is Map<String, dynamic>
+            ? body['monetization'] as Map<String, dynamic>
+            : null,
+      ),
+    );
+  }
+
+  /// GET /api/invite/SLUG — preview before joining.
+  Future<ExploreGroup?> invitePreview(String slug) async {
+    if (!isValidInviteSlug(slug)) return null;
+    try {
+      final body = await _json(
+        _client.get(Uri.parse('$baseUrl/invite/$slug'), headers: _headers),
+      );
+      if (body['ok'] != true || body['group'] is! Map<String, dynamic>) {
+        return null;
+      }
+      return ExploreGroup.fromJson(body['group'] as Map<String, dynamic>);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  /// POST /api/reports — metadata-only report (room/pubkey/
+  /// reason). Message content is never sent with a report.
+  Future<bool> reportContent({
+    required String room,
+    String? reportedPubkey,
+    required String reason,
+    required String reporterPubkey,
+  }) async {
+    try {
+      final body = await _post('/reports', {
+        'room': room,
+        'reportedPubkey': ?reportedPubkey,
+        'reason': reason,
+        'reporterPubkey': reporterPubkey,
+      });
+      return body['ok'] == true;
+    } on ApiException {
+      return false;
+    }
+  }
+
+  // Owner (Super Admin) — token held in memory by the screen
+  // only, never persisted. Password is checked server-side
+  // against a hash in server config; no credential in the app.
+
+  Future<String> ownerLogin(String password) async {
+    final body = await _post('/admin/login', {'password': password});
+    final token = (body['token'] as String?) ?? '';
+    if (token.isEmpty) throw ApiException('Owner sign-in failed.');
+    return token;
+  }
+
+  Future<OwnerAdminStats> ownerStats(String ownerToken) async {
+    final body = await _json(
+      _client.get(
+        Uri.parse('$baseUrl/admin/stats'),
+        headers: {..._headers, 'Authorization': 'Bearer $ownerToken'},
+      ),
+    );
+    return OwnerAdminStats.fromJson(body);
+  }
+
+  /// Moderation / controls: verify|suspend|ban|unban group or
+  /// pubkey, resolve report, set TTL, cleanup, broadcast.
+  /// Metadata only — cannot read or decrypt E2EE content.
+  Future<Map<String, dynamic>> ownerAction(
+    String ownerToken,
+    String action,
+    Map<String, dynamic> payload,
+  ) => _postWith(
+    '/admin/action',
+    {'action': action, ...payload},
+    {'Authorization': 'Bearer $ownerToken'},
+  );
 }

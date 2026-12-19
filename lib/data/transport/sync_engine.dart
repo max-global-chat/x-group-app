@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../api_client.dart';
+import '../device_first.dart';
 import '../database.dart';
 import '../identity_service.dart';
 import '../models.dart';
@@ -52,6 +53,8 @@ class SyncEngine {
     MediaStore? mediaStore,
     BlossomClient? blossom,
     this.autoDownloadMedia = true,
+    this.deviceFirst = DeviceFirstSettings.defaults,
+    this.networkKind = NetworkKind.unknown,
     CryptoService? crypto,
     GroupService? groupService,
   }) : mediaStore = mediaStore ?? MediaStore(),
@@ -91,6 +94,12 @@ class SyncEngine {
   final String? Function()? openChatId;
   bool showPreview;
   bool autoDownloadMedia;
+
+  /// Device-first: per-network/type auto-download, gallery
+  /// save, and ACK-purge of the server relay copy once the
+  /// message/media is stored on this phone.
+  DeviceFirstSettings deviceFirst;
+  NetworkKind networkKind;
 
   /// Ephemeral awareness (slice 6): typing/presence/profile are
   /// public metadata like the PWA — never message content.
@@ -931,8 +940,19 @@ class SyncEngine {
       );
     }
     await groups.applyPendingDelete(room, message.id);
-    if (message.hasMedia && autoDownloadMedia) {
+    if (message.hasMedia &&
+        autoDownloadMedia &&
+        deviceFirst.shouldAutoDownload(
+          mediaKindOf(mimeType: message.mediaType, fileName: message.mediaName),
+          networkKind,
+        )) {
       unawaited(_saveInboundMedia(message));
+    } else if (!message.hasMedia && !message.locked) {
+      // Decrypted text is in SQLite on this phone: ACK so the
+      // server relay copy is purged (TTL is only a backstop).
+      // A LOCKED placeholder must never ACK — its ciphertext
+      // may still be needed for key heal/retry.
+      unawaited(_ackStored(message));
     }
     final chat = await db.chat(room);
     if (!isOpen && chat != null && !chat.muted) {
@@ -1272,12 +1292,24 @@ extension SyncMedia on SyncEngine {
           );
         }
         if (bytes != null) {
-          saved = await mediaStore.saveBytes(
+          // Per-chat override (media visibility): hide = private
+          // app storage only, show = gallery, default = global
+          // Save-to-Gallery setting (ON by default).
+          final chat = await db.chat(message.chatId);
+          final gallery = switch (chat?.mediaVisibility) {
+            'hide' => false,
+            'show' => true,
+            _ => deviceFirst.saveToGallery,
+          };
+          final result = await mediaStore.saveReceived(
             chatId: message.chatId,
             messageId: message.id,
             fileName: message.mediaName ?? 'file',
             bytes: bytes,
+            mimeType: message.mediaType,
+            saveToGallery: gallery,
           );
+          saved = result.file;
         }
       }
       if (saved != null) {
@@ -1285,8 +1317,20 @@ extension SyncMedia on SyncEngine {
           message.copyWith(mediaPath: saved.path, clearDelivery: true),
         );
         onChanged?.call();
+        // Stored on device (private + gallery per setting):
+        // purge the server relay copy.
+        await _ackStored(message);
       }
     } catch (_) {}
+  }
+
+  Future<void> _ackStored(Message message) async {
+    await api.ackStored(
+      room: message.chatId,
+      messageIds: [message.id],
+      deviceId: identity.deviceId ?? 'device',
+      pubkey: identity.publicKeyHex,
+    );
   }
 
   /// Manual download (auto-download off): same on-device save.
