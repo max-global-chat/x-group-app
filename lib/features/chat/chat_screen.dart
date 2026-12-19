@@ -13,6 +13,7 @@ import '../../core/theme.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
 import '../../data/group_meta.dart';
+import '../../data/hardening.dart';
 import '../../data/image_compressor.dart';
 import '../../data/permission_service.dart';
 import '../../data/voice_service.dart';
@@ -42,6 +43,7 @@ class _ChatScreenState extends State<ChatScreen> {
   final _player = VoicePlayer();
   Timer? _recordTimer;
   bool _composerEmpty = true;
+  final Set<String> _revealedSpoilers = {};
 
   /// Live chat row (name/logo/muted/left change under us).
   Chat get _chat =>
@@ -81,10 +83,8 @@ class _ChatScreenState extends State<ChatScreen> {
     final messages = await widget.state.messages(widget.chat.id);
     final reactions = await widget.state.reactions(widget.chat.id);
     final pinned = await widget.state.pinned(widget.chat.id);
-    final pollVotes = <String, List<PollVote>>{};
-    for (final m in messages.where((m) => m.isPoll)) {
-      pollVotes[m.id] = await widget.state.pollVotes(m);
-    }
+    // One query for all polls (was N+1 per poll per load).
+    final pollVotes = await widget.state.pollVotesForChat(widget.chat.id);
     var memberCount = _memberCount;
     var iAmAdmin = _iAmAdmin;
     if (widget.chat.kind == ChatKind.group) {
@@ -157,6 +157,11 @@ class _ChatScreenState extends State<ChatScreen> {
               onTap: () => Navigator.pop(context, 'poll'),
             ),
             ListTile(
+              leading: const Icon(Icons.checklist),
+              title: const Text('Checklist / tasks'),
+              onTap: () => Navigator.pop(context, 'checklist'),
+            ),
+            ListTile(
               leading: const Icon(Icons.location_on),
               title: const Text('Location'),
               onTap: () => Navigator.pop(context, 'location'),
@@ -188,6 +193,8 @@ class _ChatScreenState extends State<ChatScreen> {
         if (shot != null) await _sendPicked(shot.path, shot.name);
       case 'poll':
         await _createPoll();
+      case 'checklist':
+        await _createChecklist();
       case 'mic':
         await _startRecording();
       case 'location':
@@ -207,6 +214,243 @@ class _ChatScreenState extends State<ChatScreen> {
           _snack('Could not get location.');
         }
     }
+  }
+
+  Future<void> _createChecklist() async {
+    final controller = TextEditingController();
+    final create = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Checklist / tasks'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLines: 6,
+          decoration: const InputDecoration(
+            hintText: 'One task per line\nAdd @username to assign',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Send'),
+          ),
+        ],
+      ),
+    );
+    if (create != true || !mounted) return;
+    try {
+      await widget.state.sendChecklist(
+        widget.chat,
+        controller.text.split('\n'),
+      );
+      await _load();
+    } catch (e) {
+      _snack('$e');
+    }
+  }
+
+  /// Message body with spoiler blur + checklist rendering.
+  Widget _bodyWidget(Message m) {
+    final items = parseChecklist(m.body);
+    if (items != null) {
+      final done = items.where((i) => i.done).length;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '☑ Tasks $done/${items.length}',
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          for (var i = 0; i < items.length; i++)
+            InkWell(
+              onTap: () async {
+                await widget.state.toggleChecklist(_chat, m, i);
+                await _load();
+              },
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    items[i].done
+                        ? Icons.check_box
+                        : Icons.check_box_outline_blank,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      items[i].text +
+                          (items[i].assignee == null
+                              ? ''
+                              : '  @${items[i].assignee}'),
+                      style: items[i].done
+                          ? const TextStyle(
+                              decoration: TextDecoration.lineThrough,
+                            )
+                          : null,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      );
+    }
+    final segments = parseSpoilers(m.body);
+    if (segments.every((seg) => !seg.spoiler)) {
+      return Text(
+        m.body,
+        style: m.locked ? const TextStyle(fontStyle: FontStyle.italic) : null,
+      );
+    }
+    return Wrap(
+      children: [
+        for (var i = 0; i < segments.length; i++)
+          if (!segments[i].spoiler)
+            Text(segments[i].text)
+          else
+            InkWell(
+              onTap: () => setState(() => _revealedSpoilers.add('${m.id}:$i')),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.75),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  _revealedSpoilers.contains('${m.id}:$i')
+                      ? segments[i].text
+                      : '▓▓▓ spoiler — tap to reveal',
+                  style: const TextStyle(color: Colors.white),
+                ),
+              ),
+            ),
+      ],
+    );
+  }
+
+  Future<void> _showDigest() async {
+    final since = DateTime.now().millisecondsSinceEpoch - 24 * 60 * 60 * 1000;
+    final digest = await widget.state.catchUp(widget.chat.id, since);
+    if (!mounted) return;
+    String line(Message m) =>
+        '${m.sender}: ${spoilerSafeText(AppState.snippetOf(m))}';
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Catch up — last 24 hours'),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (digest.isEmpty) const Text('Nothing needs your attention.'),
+              if (digest.mentions.isNotEmpty) ...[
+                const Text(
+                  'Mentions',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                for (final m in digest.mentions) Text(line(m)),
+              ],
+              if (digest.pinned.isNotEmpty) ...[
+                const Text(
+                  'Pinned',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                for (final m in digest.pinned) Text(line(m)),
+              ],
+              if (digest.openPolls.isNotEmpty) ...[
+                const Text(
+                  'Open polls',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                for (final m in digest.openPolls) Text(line(m)),
+              ],
+              if (digest.openTasks.isNotEmpty) ...[
+                const Text(
+                  'Open tasks',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                for (final m in digest.openTasks) Text(line(m)),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _forward(Message message) async {
+    final guard = forwardGuard(message);
+    if (!guard.allowed) {
+      _snack(guard.reason);
+      return;
+    }
+    final targets = widget.state.chats.where((c) => !c.left).toList();
+    final target = await showModalBottomSheet<Chat>(
+      context: context,
+      builder: (context) => ListView(
+        shrinkWrap: true,
+        children: [
+          const ListTile(title: Text('Forward to…')),
+          for (final c in targets)
+            ListTile(
+              title: Text(c.title),
+              onTap: () => Navigator.pop(context, c),
+            ),
+        ],
+      ),
+    );
+    if (target == null || !mounted) return;
+    try {
+      await widget.state.forwardMessage(target, message);
+      _snack('Forwarded to ${target.title}.');
+    } on StateError catch (e) {
+      _snack(e.message);
+    }
+  }
+
+  Future<void> _showReplyChain(Message message) async {
+    final chain = await widget.state.replyChainFor(message);
+    if (!mounted || chain.length < 2) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Reply chain'),
+        content: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final m in chain)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text(
+                    '${m.sender}: ${spoilerSafeText(AppState.snippetOf(m))}',
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Done'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _createPoll() async {
@@ -387,7 +631,11 @@ class _ChatScreenState extends State<ChatScreen> {
         Text(
           '$totalVotes votes · ${votes.length} voters'
           '${poll.anonymous ? ' · Anonymous' : ''}'
-          '${ended ? ' · Poll ended' : ''}',
+          '${ended
+              ? ' · Poll ended'
+              : pollCountdown(poll, DateTime.now().millisecondsSinceEpoch) == null
+              ? ''
+              : ' · ${pollCountdown(poll, DateTime.now().millisecondsSinceEpoch)}'}',
           style: const TextStyle(fontSize: 12),
         ),
         Row(
@@ -800,6 +1048,12 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               if (!message.deleted)
                 ListTile(
+                  leading: const Icon(Icons.forward),
+                  title: const Text('Forward'),
+                  onTap: () => Navigator.pop(context, 'forward'),
+                ),
+              if (!message.deleted)
+                ListTile(
                   leading: const Icon(Icons.push_pin),
                   title: Text(message.pinned ? 'Unpin' : 'Pin'),
                   onTap: () => Navigator.pop(context, 'pin'),
@@ -832,6 +1086,9 @@ class _ChatScreenState extends State<ChatScreen> {
         return;
       } else if (choice == 'star') {
         await widget.state.toggleStar(message);
+      } else if (choice == 'forward') {
+        await _forward(message);
+        return;
       } else if (choice == 'pin') {
         await widget.state.togglePin(_chat, message);
       } else if (choice == 'everyone') {
@@ -935,6 +1192,13 @@ class _ChatScreenState extends State<ChatScreen> {
             ],
           ),
         ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.summarize_outlined),
+            tooltip: 'Catch up',
+            onPressed: _showDigest,
+          ),
+        ],
       ),
       body: Column(
         children: [
@@ -1044,26 +1308,33 @@ class _ChatScreenState extends State<ChatScreen> {
                                       ),
                                     ),
                                   if (!m.deleted && m.replyToSnippet != null)
-                                    Container(
-                                      margin: const EdgeInsets.only(bottom: 6),
-                                      padding: const EdgeInsets.all(8),
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withValues(
-                                          alpha: 0.06,
+                                    InkWell(
+                                      onTap: () => _showReplyChain(m),
+                                      child: Container(
+                                        margin: const EdgeInsets.only(
+                                          bottom: 6,
                                         ),
-                                        borderRadius: BorderRadius.circular(8),
-                                        border: const Border(
-                                          left: BorderSide(
-                                            color: XColors.burntOrange,
-                                            width: 3,
+                                        padding: const EdgeInsets.all(8),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withValues(
+                                            alpha: 0.06,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            8,
+                                          ),
+                                          border: const Border(
+                                            left: BorderSide(
+                                              color: XColors.burntOrange,
+                                              width: 3,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                      child: Text(
-                                        '${m.replyToSender ?? ''}\n${m.replyToSnippet}',
-                                        maxLines: 3,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 12),
+                                        child: Text(
+                                          '${m.replyToSender ?? ''}\n${m.replyToSnippet}',
+                                          maxLines: 3,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
                                       ),
                                     ),
                                   if (m.deleted)
@@ -1082,14 +1353,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                     _mediaBubble(m),
                                     if (m.isPoll && !m.deleted) _pollBubble(m),
                                     if (m.body.isNotEmpty && !m.isPoll)
-                                      Text(
-                                        m.body,
-                                        style: m.locked
-                                            ? const TextStyle(
-                                                fontStyle: FontStyle.italic,
-                                              )
-                                            : null,
-                                      ),
+                                      _bodyWidget(m),
                                   ],
                                   if (!m.deleted) _reactionChips(m),
                                   Row(

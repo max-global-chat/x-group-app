@@ -20,6 +20,7 @@ class _SearchScreenState extends State<SearchScreen> {
   final _query = TextEditingController();
   Timer? _debounce;
   List<Person> _results = const [];
+  List<Message> _messages = const [];
   String? _error;
   bool _loading = false;
 
@@ -39,10 +40,17 @@ class _SearchScreenState extends State<SearchScreen> {
     if (value.trim().length < 2) {
       setState(() {
         _results = const [];
+        _messages = const [];
         _error = null;
       });
       return;
     }
+    // On-device smart message search (from:/has:/is:/before:/after:).
+    unawaited(
+      widget.state.smartSearchMessages(value).then((hits) {
+        if (mounted) setState(() => _messages = hits);
+      }),
+    );
     setState(() {
       _loading = true;
       _error = null;
@@ -72,7 +80,7 @@ class _SearchScreenState extends State<SearchScreen> {
               autofocus: true,
               onChanged: _onChanged,
               decoration: const InputDecoration(
-                hintText: 'Name, @username or code',
+                hintText: 'People, or messages: from:sahil has:media is:pinned',
                 prefixIcon: Icon(Icons.search),
               ),
             ),
@@ -84,6 +92,26 @@ class _SearchScreenState extends State<SearchScreen> {
               child: Text(
                 _error!,
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+          if (_messages.isNotEmpty)
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 260),
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: _messages.length,
+                itemBuilder: (context, i) {
+                  final m = _messages[i];
+                  return ListTile(
+                    leading: const Icon(Icons.chat_bubble_outline),
+                    title: Text(
+                      m.body.isEmpty ? (m.mediaName ?? 'Message') : m.body,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(m.sender),
+                  );
+                },
               ),
             ),
           Expanded(
