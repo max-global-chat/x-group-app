@@ -5,6 +5,7 @@ import 'package:image_picker/image_picker.dart';
 
 import '../../app/app_state.dart';
 import '../../data/database.dart';
+import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/permission_service.dart';
 import '../auth/sign_in_screen.dart';
@@ -33,8 +34,9 @@ class SettingsScreen extends StatelessWidget {
               title: Text(state.profile.displayName),
               subtitle: Text(
                 [
-                  if (state.profile.username != null)
-                    '@${state.profile.username}',
+                  if (state.effectiveUsername != null)
+                    '@${state.effectiveUsername}'
+                        '${state.usernameStatus == 'saved' ? '' : ' (${state.usernameStatus})'}',
                   if (state.profile.code != null) state.profile.code!,
                   'ID ${state.identity.fingerprint}',
                 ].join(' · '),
@@ -52,7 +54,8 @@ class SettingsScreen extends StatelessWidget {
               ),
               subtitle: Text(
                 state.accountUsername == null
-                    ? 'Optional — restore your identity after deleting the app'
+                    ? 'Optional, no OTP — password + recovery code '
+                          'restore your identity'
                     : 'Tap to sign out',
               ),
               onTap: () async {
@@ -170,7 +173,7 @@ class SettingsScreen extends StatelessWidget {
 
   Future<void> _editProfile(BuildContext context) async {
     final name = TextEditingController(text: state.profile.displayName);
-    final username = TextEditingController(text: state.profile.username ?? '');
+    final username = TextEditingController(text: state.effectiveUsername ?? '');
     final save = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -186,29 +189,49 @@ class SettingsScreen extends StatelessWidget {
             TextField(
               controller: username,
               autocorrect: false,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: '@username (unique)',
                 prefixText: '@',
+                helperText: switch (state.usernameStatus) {
+                  'saved' => 'Saved — you do not need to enter it again.',
+                  'pending' => 'Saved on this phone — claiming when online.',
+                  'taken' => 'Taken — pick another name.',
+                  _ => 'Saved on this phone as soon as you tap Save.',
+                },
               ),
             ),
             ListTile(
               leading: const Icon(Icons.photo_camera),
               title: const Text('Change photo'),
+              subtitle: const Text(ImageTargets.profileGuidance),
               onTap: () async {
                 final picked = await ImagePicker().pickImage(
                   source: ImageSource.gallery,
-                  maxWidth: 256,
-                  maxHeight: 256,
-                  imageQuality: 70,
                 );
                 if (picked == null) return;
                 final bytes = await picked.readAsBytes();
-                try {
-                  await state.setProfilePhoto(
-                    'data:image/jpeg;base64,${base64Encode(bytes)}',
+                final compressed = ImageCompressor.compress(
+                  bytes,
+                  ImageTargets.profile,
+                );
+                if (compressed == null) {
+                  if (context.mounted) {
+                    _snack(
+                      context,
+                      'That file is not a photo we can read. '
+                      'Try a JPG or PNG.',
+                    );
+                  }
+                  return;
+                }
+                await state.setProfilePhoto(compressed.dataUrl);
+                if (context.mounted) {
+                  _snack(
+                    context,
+                    'Profile photo saved '
+                    '(${compressed.width}×${compressed.height}, '
+                    '${compressed.sizeLabel}).',
                   );
-                } on ArgumentError catch (e) {
-                  if (context.mounted) _snack(context, e.message as String);
                 }
               },
             ),
@@ -238,7 +261,9 @@ class SettingsScreen extends StatelessWidget {
     if (wanted.isNotEmpty && wanted != (state.profile.username ?? '')) {
       try {
         final claimed = await state.claimUsername(wanted);
-        if (context.mounted) _snack(context, 'You are @$claimed now.');
+        if (context.mounted) {
+          _snack(context, state.strings.usernameSaved(claimed));
+        }
       } catch (e) {
         if (context.mounted) {
           _snack(context, e.toString().replaceFirst('Bad state: ', ''));
@@ -513,8 +538,9 @@ class _DiagnosticsSectionState extends State<_DiagnosticsSection> {
           'Unread badge count: $unread\n'
           'Battery unrestricted: ${battery.label}\n'
           'Preview: ${state.showPreview ? 'on' : 'off'}\n'
-          'Push: ${state.pushStatus}. Keep battery Unrestricted '
-          'for X Group so alerts are not delayed.',
+          '${state.pushDiagnostics}\n'
+          'Keep battery Unrestricted for X Group so alerts are '
+          'not delayed.',
     );
   }
 

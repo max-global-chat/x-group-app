@@ -13,6 +13,7 @@ import '../../core/theme.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
 import '../../data/group_meta.dart';
+import '../../data/image_compressor.dart';
 import '../../data/permission_service.dart';
 import '../../data/voice_service.dart';
 import '../group/group_avatar.dart';
@@ -132,6 +133,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ListTile(
               leading: const Icon(Icons.photo),
               title: const Text('Photo / video'),
+              subtitle: const Text(ImageTargets.mediaGuidance),
               onTap: () => Navigator.pop(context, 'media'),
             ),
             ListTile(
@@ -499,8 +501,31 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _sendPicked(String path, String name) async {
-    final file = File(path);
+    var file = File(path);
+    var sendName = name;
+    // Photos: auto-resize/compress like WhatsApp, show size.
+    // Other files (and unreadable images) send as-is, explained.
+    final mime = lookupMimeType(name) ?? '';
+    if (mime.startsWith('image/')) {
+      final bytes = await file.readAsBytes();
+      final compressed = ImageCompressor.compress(bytes, ImageTargets.media);
+      if (compressed != null && compressed.bytes.length < bytes.length) {
+        final tmp = File(
+          '${Directory.systemTemp.path}/xg_${DateTime.now().millisecondsSinceEpoch}.jpg',
+        );
+        await tmp.writeAsBytes(compressed.bytes);
+        file = tmp;
+        sendName = name.replaceAll(RegExp(r'\.[^.]+$'), '.jpg');
+        _snack(
+          'Photo resized to ${compressed.width}×${compressed.height}, '
+          '${compressed.sizeLabel} (was '
+          '${CompressedImage.formatSize(bytes.length)}).',
+        );
+      }
+    }
     final size = await file.length();
+    path = file.path;
+    name = sendName;
     await widget.state.sendAttachment(
       widget.chat,
       sourcePath: path,

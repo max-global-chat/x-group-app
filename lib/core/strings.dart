@@ -58,4 +58,47 @@ class AppStrings {
   String get textSizeHint => hindi
       ? 'फ़ोन की सेटिंग के साथ मिलकर काम करता है'
       : 'Works together with your phone setting';
+
+  // Account / password clarity (19 Dec user confusion: OTP?).
+  String get accountOptional => hindi
+      ? 'खाता वैकल्पिक है। बिना खाते के भी X Group चलता है।'
+      : 'An account is optional. X Group works without one.';
+  String get passwordExplains => hindi
+      ? 'पासवर्ड आपके एन्क्रिप्टेड बैकअप को खोलता है, ताकि ऐप '
+            'डिलीट करने या नया फ़ोन लेने पर आपकी पहचान वापस मिले। '
+            'सर्वर आपका बैकअप पढ़ नहीं सकता।'
+      : 'Your password opens your encrypted backup, so your '
+            'identity comes back if you delete the app or change '
+            'phones. The server cannot read the backup.';
+  String get noOtp => hindi
+      ? 'कोई OTP या ईमेल नहीं आता। पासवर्ड भूल जाएँ तो सिर्फ़ '
+            'रिकवरी कोड काम करता है — वह खाता बनाते समय एक बार '
+            'दिखाया जाता है। उसे सुरक्षित रखें।'
+      : 'No OTP or email is sent. If you forget your password, '
+            'only your recovery code works — it is shown once when '
+            'you create the account. Keep it safe.';
+  String get createSteps => hindi
+      ? '1) यूज़रनेम चुनें  2) पासवर्ड बनाएँ (8+ अक्षर)  '
+            '3) रिकवरी कोड सुरक्षित रखें'
+      : '1) Pick a username  2) Make a password (8+ characters)  '
+            '3) Save the recovery code';
+  String get forgotGuidance => hindi
+      ? 'यूज़रनेम, रिकवरी कोड और नया पासवर्ड डालें। OTP नहीं आएगा। '
+            'पासवर्ड और कोड दोनों खो जाएँ तो बैकअप नहीं खुलेगा — '
+            'फिर नया खाता/पहचान बनानी होगी।'
+      : 'Enter your username, recovery code and a new password. '
+            'No OTP will arrive. If you lose both password and '
+            'code, the backup cannot be opened — you would start '
+            'with a new account/identity.';
+  String usernameSaved(String u) =>
+      hindi ? '@$u सुरक्षित हो गया है।' : '@$u is saved.';
+  String usernamePending(String u) => hindi
+      ? '@$u इस फ़ोन पर सुरक्षित है; ऑनलाइन होते ही दावा किया जाएगा।'
+      : '@$u is saved on this phone; it will be claimed when '
+            'you are back online.';
+  String usernameTaken(String u) => hindi
+      ? '@$u पहले से लिया हुआ है। दूसरा नाम चुनें — यह नाम इस '
+            'फ़ोन पर दिखता रहेगा ताकि आप बदल सकें।'
+      : '@$u is already taken. Pick another — this name stays '
+            'filled in here so you can change it.';
 }

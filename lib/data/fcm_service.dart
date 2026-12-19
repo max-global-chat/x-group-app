@@ -74,6 +74,16 @@ class FcmPushService implements PushService {
   bool _configured = false;
   String? token;
   String? _registeredKey;
+  Timer? _retryTimer;
+  int _retryAttempt = 0;
+
+  /// Diagnostics (19 Dec: user got no closed-app notification and
+  /// could not see why). Never exposes the token itself.
+  bool get tokenPresent => token != null && token!.isNotEmpty;
+  bool? lastRegistrationOk;
+  DateTime? lastRegistrationAt;
+  List<String> registeredRooms = const [];
+  String? lastRegistrationError;
 
   bool get configured => _configured;
 
@@ -118,6 +128,10 @@ class FcmPushService implements PushService {
       unawaited(refreshRegistration());
     });
     await messaging.register();
+    // Token may arrive via onRegistered; also try now and retry
+    // with backoff so first-open registration cannot silently fail.
+    unawaited(refreshRegistration());
+    _scheduleRetry();
     return true;
   }
 
@@ -130,24 +144,56 @@ class FcmPushService implements PushService {
   /// (Re-)register token + room interest with the server.
   /// Deduped by a hash of token/rooms/muted: callers may invoke
   /// on every chat-list change; only real changes hit the API.
+  void _scheduleRetry() {
+    _retryTimer?.cancel();
+    if (lastRegistrationOk == true) return;
+    final delay = Duration(
+      seconds: [10, 30, 90, 300][_retryAttempt.clamp(0, 3)],
+    );
+    _retryTimer = Timer(delay, () {
+      _retryAttempt++;
+      unawaited(refreshRegistration());
+      _scheduleRetry();
+    });
+  }
+
   Future<void> refreshRegistration() async {
     final current = token;
-    if (!_configured || current == null || current.isEmpty) return;
+    if (!_configured || current == null || current.isEmpty) {
+      if (_configured) _scheduleRetry();
+      return;
+    }
     final interest = rooms?.call() ?? (rooms: <String>[], muted: <String>[]);
     final sortedRooms = [...interest.rooms]..sort();
     final sortedMuted = [...interest.muted]..sort();
     final key = '$current|${sortedRooms.join(',')}|${sortedMuted.join(',')}';
     if (key == _registeredKey) return;
     final proof = await _registrationProof(current, sortedRooms, sortedMuted);
-    final ok = await api.registerPushToken(
-      current,
-      deviceId(),
-      rooms: sortedRooms,
-      muted: sortedMuted,
-      pubkey: pubkey?.call(),
-      proof: proof,
-    );
-    if (ok) _registeredKey = key;
+    bool ok;
+    try {
+      ok = await api.registerPushToken(
+        current,
+        deviceId(),
+        rooms: sortedRooms,
+        muted: sortedMuted,
+        pubkey: pubkey?.call(),
+        proof: proof,
+      );
+      lastRegistrationError = ok ? null : 'server did not confirm';
+    } catch (e) {
+      ok = false;
+      lastRegistrationError = '$e';
+    }
+    lastRegistrationOk = ok;
+    lastRegistrationAt = DateTime.now();
+    if (ok) {
+      _registeredKey = key;
+      registeredRooms = sortedRooms;
+      _retryAttempt = 0;
+      _retryTimer?.cancel();
+    } else {
+      _scheduleRetry();
+    }
   }
 
   /// Signed proof mirroring the server contract (fcm.php

@@ -23,6 +23,14 @@ class _SignInScreenState extends State<SignInScreen> {
   final _code = TextEditingController();
 
   @override
+  void initState() {
+    super.initState();
+    // Prefill once-known names; never ask again for what we know.
+    _username.text =
+        widget.state.accountUsername ?? widget.state.effectiveUsername ?? '';
+  }
+
+  @override
   void dispose() {
     _username.dispose();
     _password.dispose();
@@ -91,6 +99,7 @@ class _SignInScreenState extends State<SignInScreen> {
       if (!mounted) return;
       setState(() => _error = '$e'.replaceFirst('Bad state: ', ''));
     } finally {
+      _password.clear(); // never leave a password sitting in the field
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -112,22 +121,26 @@ class _SignInScreenState extends State<SignInScreen> {
           const SizedBox(height: 16),
           Text(switch (_mode) {
             'create' =>
-              'Create a free account so your identity survives '
-                  'deleting the app. Your backup is encrypted on '
-                  'this phone — the server cannot read it.',
-            'forgot' =>
-              'Enter your username, recovery code and a new '
-                  'password. Your identity is restored on this phone.',
+              '${widget.state.strings.createSteps}\n\n'
+                  '${widget.state.strings.passwordExplains}\n\n'
+                  '${widget.state.strings.noOtp}',
+            'forgot' => widget.state.strings.forgotGuidance,
             _ =>
-              'Sign in to restore your X Group identity on this phone. '
-                  'No account? You can keep using X Group without one.',
+              '${widget.state.strings.accountOptional}\n\n'
+                  '${widget.state.strings.passwordExplains}\n\n'
+                  '${widget.state.strings.noOtp}',
           }, textAlign: TextAlign.center),
           const SizedBox(height: 24),
           TextField(
             controller: _username,
             autocorrect: false,
             autofillHints: const [AutofillHints.username],
-            decoration: const InputDecoration(labelText: 'Username'),
+            decoration: const InputDecoration(
+              labelText: 'Account username',
+              helperText:
+                  'The name you chose when creating the '
+                  'account (not a phone number).',
+            ),
           ),
           const SizedBox(height: 12),
           TextField(
@@ -136,7 +149,14 @@ class _SignInScreenState extends State<SignInScreen> {
             autofillHints: const [AutofillHints.password],
             onSubmitted: (_) => _submit(),
             decoration: InputDecoration(
-              labelText: _mode == 'forgot' ? 'New password' : 'Password',
+              labelText: _mode == 'forgot'
+                  ? 'New password (8+ characters)'
+                  : _mode == 'create'
+                  ? 'Create password (8+ characters)'
+                  : 'Password',
+              helperText: _mode == 'signin'
+                  ? null
+                  : 'Opens your encrypted backup. We cannot see it.',
               suffixIcon: IconButton(
                 icon: Icon(
                   _showPassword ? Icons.visibility_off : Icons.visibility,

@@ -67,6 +67,15 @@ class AppState extends ChangeNotifier {
   late final GroupService groups;
   List<Chat> chats = const [];
   Profile profile = const Profile(displayName: 'You');
+
+  /// Username entered but not yet claimed on the server (offline
+  /// or taken). Persisted IMMEDIATELY on entry and always
+  /// prefilled — the user never has to type it again (19 Dec bug:
+  /// only a server-confirmed name was saved, so returning to
+  /// Profile showed a blank field).
+  String? usernamePending;
+  String usernameStatus = 'none'; // none|saved|pending|taken
+  String? get effectiveUsername => profile.username ?? usernamePending;
   String? accountUsername;
   String? lastChatId;
   String? openChatId;
@@ -138,6 +147,14 @@ class AppState extends ChangeNotifier {
       code: await db.setting('code'),
       photo: await db.setting('profile_photo'),
     );
+    usernamePending = await db.setting('username_pending');
+    usernameStatus =
+        await db.setting('username_status') ??
+        (profile.username != null
+            ? 'saved'
+            : usernamePending != null
+            ? 'pending'
+            : 'none');
     themeMode = await db.setting('theme_mode') ?? 'system';
     language = await db.setting('language') ?? 'en';
     textScale = double.tryParse(await db.setting('text_scale') ?? '') ?? 1.0;
@@ -159,6 +176,10 @@ class AppState extends ChangeNotifier {
     await reloadChats();
     ready = true;
     notifyListeners();
+    // Claim a saved-but-pending username in the background.
+    if (usernamePending != null && usernameStatus == 'pending') {
+      unawaited(claimUsername(usernamePending!).then((_) {}, onError: (_) {}));
+    }
     if (enableSync) {
       sync = SyncEngine(
         db: db,
@@ -252,8 +273,43 @@ class AppState extends ChangeNotifier {
 
   /// Mark done ONLY after the flow actually ran (v1 bug: flag was
   /// set before requesting, so a swallowed request never retried).
-  Future<void> completePermissionFlow() =>
-      db.setSetting(PermissionFlow.doneKey, '1');
+  Future<void> completePermissionFlow() async {
+    await db.setSetting(PermissionFlow.doneKey, '1');
+    // Permission just granted: (re)register for closed-app push now.
+    unawaited(push?.register() ?? Future.value());
+  }
+
+  /// Plain diagnostics for Settings: is push registered, for which
+  /// identity/rooms. Explains the common mismatch: messages sent
+  /// to a different identity/@username cannot wake this phone
+  /// until sign-in restores that identity here.
+  String get pushDiagnostics {
+    final p = push;
+    final who = effectiveUsername != null
+        ? '@$effectiveUsername ($usernameStatus)'
+        : 'no @username yet';
+    if (p == null) {
+      return 'Push: not started. This phone identity: $who. '
+          'Messages sent to a different @username/identity will '
+          'not wake this phone.';
+    }
+    return 'Firebase configured: ${p.configured ? 'yes' : 'no'}\n'
+        'FCM token on this phone: ${p.tokenPresent ? 'yes' : 'no'}\n'
+        'Registered with server: '
+        '${p.lastRegistrationOk == null
+            ? 'not yet'
+            : p.lastRegistrationOk!
+            ? 'yes'
+            : 'no — retrying automatically'}'
+        '${p.lastRegistrationError != null ? ' (${p.lastRegistrationError})' : ''}\n'
+        'Rooms registered: ${p.registeredRooms.length}'
+        '${p.registeredRooms.isEmpty ? '' : ' (${p.registeredRooms.join(', ')})'}\n'
+        'This phone identity: ${profile.displayName}, $who, '
+        'ID ${identity.fingerprint}\n'
+        'Note: messages sent to a different @username/identity '
+        'will not wake this phone. Sign in (Account & recovery) '
+        'to restore that identity here.';
+  }
 
   Future<void> setAutoDownloadMedia(bool value) async {
     autoDownloadMedia = value;
@@ -769,8 +825,18 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Claim/change @username with signed proof (PWA flow). Pending
-  /// name persists on-device if the server is unreachable.
+  Future<void> _persistUsername(String? pending, String status) async {
+    usernamePending = pending;
+    usernameStatus = status;
+    await db.setSetting('username_pending', pending);
+    await db.setSetting('username_status', status);
+    notifyListeners();
+  }
+
+  /// Claim/change @username with signed proof (PWA flow).
+  /// The entered name is saved on this phone FIRST (pending), so
+  /// returning to Profile always shows it prefilled — saved,
+  /// pending (offline) or taken — never blank, never re-asked.
   Future<String> claimUsername(String raw) async {
     final reason = Usernames.validate(raw);
     if (reason != null) {
@@ -782,10 +848,16 @@ class AppState extends ChangeNotifier {
       });
     }
     final username = Usernames.normalize(raw);
-    if (profile.username == username) return username;
+    if (profile.username == username) {
+      await _persistUsername(null, 'saved');
+      return username;
+    }
+    // Save immediately, before any network call.
+    await _persistUsername(username, 'pending');
     final available = await api.usernameAvailable(username);
     if (available == false) {
-      throw StateError('@$username is already taken.');
+      await _persistUsername(username, 'taken');
+      throw StateError(strings.usernameTaken(username));
     }
     final change = profile.username != null;
     final proof = await NostrEvent.sign(
@@ -808,13 +880,14 @@ class AppState extends ChangeNotifier {
         change: change,
       );
     } on ApiException catch (e) {
-      // Offline: keep pending, claim later; never silently lose it.
-      await db.setSetting('username_pending', username);
-      throw StateError(
-        available == null
-            ? 'Could not reach the server — @$username is saved on this phone and will be claimed when you are back online.'
-            : e.message,
-      );
+      if (e.statusCode == 409) {
+        await _persistUsername(username, 'taken');
+        throw StateError(strings.usernameTaken(username));
+      }
+      // Offline/server error: stays saved as pending, retried on
+      // next open. Never silently lost, never re-asked.
+      await _persistUsername(username, 'pending');
+      throw StateError(strings.usernamePending(username));
     }
     profile = Profile(
       displayName: profile.displayName,
@@ -823,8 +896,7 @@ class AppState extends ChangeNotifier {
       photo: profile.photo,
     );
     await db.setSetting('username', username);
-    await db.setSetting('username_pending', null);
-    notifyListeners();
+    await _persistUsername(null, 'saved');
     return username;
   }
 
@@ -1097,6 +1169,10 @@ class AppState extends ChangeNotifier {
     );
     await db.setSetting('display_name', profile.displayName);
     await db.setSetting('username', profile.username);
+    usernamePending = null;
+    usernameStatus = profile.username != null ? 'saved' : 'none';
+    await db.setSetting('username_pending', null);
+    await db.setSetting('username_status', usernameStatus);
     await db.setSetting('code', profile.code);
     await db.setSetting('profile_photo', profile.photo);
     final now = DateTime.now().millisecondsSinceEpoch;

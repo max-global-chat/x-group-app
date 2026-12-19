@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -14,6 +13,7 @@ import '../../core/theme.dart';
 import '../../data/database.dart';
 import '../../data/group_meta.dart';
 import '../../data/group_service.dart';
+import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
 import '../home/home_screen.dart';
@@ -844,6 +844,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             ListTile(
               leading: const Icon(Icons.photo),
               title: const Text('Choose photo'),
+              subtitle: const Text(ImageTargets.groupGuidance),
               onTap: () => Navigator.pop(context, 'pick'),
             ),
             if (data.chat.logo != null)
@@ -864,20 +865,20 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       return;
     }
     if (choice != 'pick') return;
-    // Small + compressed so the data URL stays under the PWA's
-    // 200k-char logo cap.
-    final picked = await ImagePicker().pickImage(
-      source: ImageSource.gallery,
-      maxWidth: 384,
-      maxHeight: 384,
-      imageQuality: 60,
-    );
+    // Any photo: auto-resized/compressed under the PWA 200k cap.
+    final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
     if (picked == null) return;
     final bytes = await File(picked.path).readAsBytes();
-    final dataUrl = 'data:image/jpeg;base64,${base64Encode(bytes)}';
+    final compressed = ImageCompressor.compress(bytes, ImageTargets.group);
+    if (compressed == null) {
+      _snack('That file is not a photo we can read. Try JPG or PNG.');
+      return;
+    }
     await _guard(
-      () => state.groups.setLogo(roomId, dataUrl),
-      'Group photo updated for everyone.',
+      () => state.groups.setLogo(roomId, compressed.dataUrl),
+      'Group photo updated for everyone '
+      '(${compressed.width}×${compressed.height}, '
+      '${compressed.sizeLabel}).',
     );
   }
 
