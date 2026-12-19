@@ -222,8 +222,9 @@ class AppState extends ChangeNotifier {
       await db.insertOutgoing(message);
     }
     await reloadChats();
-    // Flush now (server + MQTT race); DM rows stay held in the
-    // outbox until Signal E2EE lands — never plaintext.
+    // Flush now (server + MQTT race), encrypted v2; rows stay
+    // held in the outbox while crypto is unavailable — never
+    // plaintext.
     unawaited(sync?.flushOutbox() ?? Future.value());
     return message;
   }

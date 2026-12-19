@@ -235,19 +235,18 @@ class _ChatScreenState extends State<ChatScreen> {
           if (widget.chat.kind == ChatKind.dm)
             const MaterialBanner(
               content: Text(
-                'Direct messages are end-to-end encrypted. '
-                'Encryption is not in this build yet, so messages '
-                'you send here are held on this phone, not sent '
-                'as plain text.',
+                'Direct messages are end-to-end encrypted '
+                '(Signal). Locked messages are waiting for the '
+                "sender's key.",
               ),
               actions: [SizedBox.shrink()],
             )
           else if (widget.chat.kind == ChatKind.group)
             const MaterialBanner(
               content: Text(
-                'Group encryption is not in this build yet — '
-                'messages you send here are not encrypted. '
-                'Locked messages were encrypted by the sender.',
+                'Group messages are end-to-end encrypted '
+                '(Signal). Locked messages are waiting for the '
+                "sender's key.",
               ),
               actions: [SizedBox.shrink()],
             ),

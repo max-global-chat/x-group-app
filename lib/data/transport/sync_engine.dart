@@ -8,6 +8,7 @@ import '../identity_service.dart';
 import '../models.dart';
 import '../media_store.dart';
 import '../notification_service.dart';
+import '../crypto/signal_crypto.dart';
 import 'blossom_client.dart';
 import 'envelope.dart';
 import 'mqtt_transport.dart';
@@ -22,11 +23,13 @@ import 'nostr_event.dart';
 ///  2. MQTT wss QoS 1 on `<room>/messages` — instant leg.
 /// Inbound from either leg dedupes by message id in SQLite.
 ///
-/// E2EE honesty: group sends are v1 plaintext (PWA renders them
-/// marked plain in an encrypted room); DM sends are HELD in the
-/// outbox — DMs promise Signal encryption and this build cannot
-/// do it yet, so it never downgrades a DM to plaintext. Inbound
-/// v2 envelopes file as locked placeholders.
+/// E2EE: every send (group + DM) is a Signal Sender-Keys v2
+/// envelope, PWA-compatible (see crypto/). If encryption is
+/// unavailable the send stays in the outbox — never plaintext.
+/// Inbound v2 decrypts to the real message; failure files a
+/// locked placeholder (ciphertext kept) and sends a keyreq.
+/// Key exchange rides MQTT keybundle/keydist/keyreq; the server
+/// leg stores only c=messages envelopes.
 class SyncEngine {
   SyncEngine({
     required this.db,
@@ -41,8 +44,16 @@ class SyncEngine {
     MediaStore? mediaStore,
     BlossomClient? blossom,
     this.autoDownloadMedia = true,
+    CryptoService? crypto,
   }) : mediaStore = mediaStore ?? MediaStore(),
-       blossom = blossom ?? BlossomClient();
+       blossom = blossom ?? BlossomClient(),
+       crypto = crypto ?? SignalCrypto(db: db, identity: identity) {
+    final c = this.crypto;
+    if (c is SignalCrypto) {
+      c.publishChannel = (room, channel, object) async =>
+          await mqtt?.publishChannel(room, channel, object) ?? false;
+    }
+  }
 
   final AppDatabase db;
   final ApiClient api;
@@ -56,11 +67,13 @@ class SyncEngine {
   bool autoDownloadMedia;
   final MediaStore mediaStore;
   final BlossomClient blossom;
+  final CryptoService crypto;
 
   Timer? _timer;
+  Timer? _bundleTimer;
   bool _busy = false;
   bool _started = false;
-  StreamSubscription<(String, Map<String, dynamic>)>? _mqttSub;
+  StreamSubscription<(String, String, Map<String, dynamic>)>? _mqttSub;
 
   String get _pubkey => identity.publicKeyHex ?? '';
   String get _deviceId => identity.deviceId ?? '';
@@ -68,23 +81,38 @@ class SyncEngine {
   Future<void> start() async {
     if (_started) return;
     _started = true;
+    await crypto.init();
     final rooms = await _syncRooms();
     final transport = mqtt;
     if (transport != null) {
       _mqttSub = transport.inbound.listen((event) async {
-        await ingestObject(event.$1, event.$2);
+        await ingestChannel(event.$1, event.$2, event.$3);
       });
       unawaited(transport.connect(rooms));
     }
+    for (final room in rooms) {
+      unawaited(crypto.publishBundle(room));
+    }
+    await retryLocked(requestKeys: true);
     await syncNow();
     _timer = Timer.periodic(
       const Duration(seconds: 15),
       (_) => unawaited(syncNow()),
     );
+    // Bundle republish (PWA: every 60s) — a peer who was offline
+    // learns our bundle, and their bundle/keydist heals us.
+    _bundleTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
+      for (final room in await _syncRooms()) {
+        await crypto.publishBundle(room);
+      }
+    });
   }
 
   Future<void> dispose() async {
     _timer?.cancel();
+    _bundleTimer?.cancel();
+    final c = crypto;
+    if (c is SignalCrypto) c.dispose();
     await _mqttSub?.cancel();
     await mqtt?.dispose();
   }
@@ -113,9 +141,11 @@ class SyncEngine {
     }
   }
 
-  /// Publish every due outbox row. DM rows are held (see class
-  /// doc); saved messages never enter the outbox.
+  /// Publish every due outbox row, encrypted v2 (group + DM).
+  /// Rows stay held while crypto is not ready — never plaintext.
+  /// Saved messages never enter the outbox.
   Future<void> flushOutbox() async {
+    if (!crypto.isReady) await crypto.init();
     final now = DateTime.now().millisecondsSinceEpoch;
     final rows = await db.pendingOutbox();
     var changed = false;
@@ -128,8 +158,8 @@ class SyncEngine {
         await db.completeOutbox(messageId);
         continue;
       }
-      if (Rooms.isDm(message.chatId)) continue; // held for E2EE
       if (!Rooms.isValid(message.chatId)) continue;
+      if (!crypto.isReady) continue; // held, never plaintext
       final ok = await _publish(message);
       if (ok) {
         await db.completeOutbox(messageId);
@@ -177,6 +207,14 @@ class SyncEngine {
         code: p.code,
       );
     }
+    // Encrypt: inner object -> v2 Sender-Keys envelope. Null =
+    // crypto unavailable; hold in outbox, never send plaintext.
+    // Announce our bundle first so a peer who missed it can open
+    // the distribution that encryptObject fans out.
+    unawaited(crypto.publishBundle(message.chatId));
+    final envelope = await crypto.encryptObject(message.chatId, object);
+    if (envelope == null) return false;
+    object = envelope;
     final legs = <Future<bool>>[];
     legs.add(() async {
       try {
@@ -235,6 +273,7 @@ class SyncEngine {
   /// Cursor advances only after ingest, never backwards.
   Future<bool> pullRoom(String room) async {
     if (!Rooms.isValid(room)) return false;
+    if (!crypto.isReady) await crypto.init();
     var cursor = int.tryParse(await db.setting('sync_cursor:$room') ?? '') ?? 0;
     var changed = false;
     for (var page = 0; page < 10; page++) {
@@ -251,12 +290,7 @@ class SyncEngine {
         return changed;
       }
       for (final raw in events) {
-        final inbound = await Envelope.parseEvent(
-          raw,
-          room: room,
-          myPubkey: _pubkey,
-          myDeviceId: _deviceId,
-        );
+        final inbound = await _ingestEvent(raw, room);
         if (inbound != null) {
           changed = await _file(room, inbound) || changed;
         }
@@ -270,17 +304,183 @@ class SyncEngine {
     return changed;
   }
 
-  /// Ingest one MQTT inner object.
+  /// Ingest one MQTT payload on [channel] for [room].
+  Future<void> ingestChannel(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  ) async {
+    if (!Rooms.isValid(room)) return;
+    try {
+      await _ingestChannel(room, channel, object);
+    } catch (_) {
+      // Junk/hostile payloads and transient store errors must
+      // never take down the sync loop; keyreq/bundle republish
+      // heals a dropped key exchange.
+    }
+  }
+
+  Future<void> _ingestChannel(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  ) async {
+    if (!crypto.isReady) await crypto.init();
+    switch (channel) {
+      case 'messages':
+        await ingestObject(room, object);
+      case 'keybundle':
+        await crypto.ingestBundle(room, object);
+        await retryLocked();
+      case 'keydist':
+        final status = await crypto.ingestKeyDist(room, object);
+        if (status == 'ok') await retryLocked();
+      case 'keyreq':
+        await crypto.ingestKeyReq(room, object);
+    }
+  }
+
+  /// Ingest one MQTT messages object (v1 plain or v2 envelope).
   Future<void> ingestObject(String room, Map<String, dynamic> object) async {
     if (!Rooms.isValid(room)) return;
-    final inbound = Envelope.parseObject(
+    final inbound = await _inboundFromObject(room, object);
+    if (inbound == null) return;
+    if (await _file(room, inbound)) onChanged?.call();
+  }
+
+  /// v2 envelope -> decrypted inner -> Inbound; failure -> locked
+  /// placeholder + keyreq. v1 -> plain parse (legacy readable).
+  Future<Inbound?> _inboundFromObject(
+    String room,
+    Map<String, dynamic> object, {
+    String? authorPubkey,
+  }) async {
+    if (object['v'] == 2 && object['enc'] == 1) {
+      final from = object['from'];
+      if (from is String && authorPubkey != null && authorPubkey != from) {
+        return null; // signer binding
+      }
+      if (from == _pubkey) {
+        // Own envelope echo: confirm outbox, never file twice.
+        return Envelope.parseObject(
+          object,
+          room: room,
+          myPubkey: _pubkey,
+          myDeviceId: _deviceId,
+          authorPubkey: authorPubkey,
+        );
+      }
+      final inner = await crypto.decryptEnvelope(room, object);
+      if (inner != null) {
+        // Inner id must match envelope id (PWA encryptObject).
+        if (inner['id'] != object['id']) return null;
+        return Envelope.parseObject(
+          inner,
+          room: room,
+          myPubkey: _pubkey,
+          myDeviceId: _deviceId,
+          authorPubkey: from as String?,
+        );
+      }
+      // Locked: file placeholder with ciphertext, ask for keys.
+      final locked = Envelope.parseObject(
+        object,
+        room: room,
+        myPubkey: _pubkey,
+        myDeviceId: _deviceId,
+        authorPubkey: authorPubkey,
+      );
+      if (locked != null && from is String) {
+        unawaited(
+          crypto.requestKeys(room, from, dist: object['dist'] as String?),
+        );
+      }
+      return locked;
+    }
+    return Envelope.parseObject(
       object,
       room: room,
       myPubkey: _pubkey,
       myDeviceId: _deviceId,
+      authorPubkey: authorPubkey,
     );
-    if (inbound == null) return;
-    if (await _file(room, inbound)) onChanged?.call();
+  }
+
+  /// Signed server event -> Inbound (decrypting v2).
+  Future<Inbound?> _ingestEvent(Map<String, dynamic> raw, String room) async {
+    final event = NostrEvent.tryParse(raw);
+    if (event == null || event.kind != 1) return null;
+    if (event.tag('c') != 'messages' || event.tag('g') != room) return null;
+    if (!await event.verify()) return null;
+    Object? content;
+    try {
+      content = jsonDecode(event.content);
+    } catch (_) {
+      return null;
+    }
+    if (content is! Map<String, dynamic>) return null;
+    return _inboundFromObject(room, content, authorPubkey: event.pubkey);
+  }
+
+  /// Retry locked placeholders whose sender key may have arrived.
+  /// Optionally re-ask senders for keys (boot / bundle refresh).
+  Future<void> retryLocked({bool requestKeys = false}) async {
+    if (!crypto.isReady) return;
+    var changed = false;
+    for (final message in await db.lockedMessages()) {
+      final from = message.senderPubkey;
+      if (from == null || message.envelopeSkm == null) continue;
+      final inner = await crypto.decryptEnvelope(message.chatId, {
+        'v': 2,
+        'enc': 1,
+        'id': message.id,
+        'from': from,
+        'dist': message.envelopeDist,
+        'room': message.chatId,
+        'skm': message.envelopeSkm,
+        'ts': message.createdAt,
+        'push': 1,
+      });
+      if (inner == null) {
+        if (requestKeys) {
+          unawaited(
+            crypto.requestKeys(
+              message.chatId,
+              from,
+              dist: message.envelopeDist,
+            ),
+          );
+        }
+        continue;
+      }
+      final inbound = Envelope.parseObject(
+        inner,
+        room: message.chatId,
+        myPubkey: _pubkey,
+        myDeviceId: _deviceId,
+        authorPubkey: from,
+      );
+      if (inbound == null) continue;
+      await db.unlockMessage(
+        Message(
+          id: message.id,
+          chatId: message.chatId,
+          sender: inbound.message.sender,
+          body: inbound.message.body,
+          createdAt: message.createdAt,
+          mine: false,
+          status: MessageStatus.sent,
+          senderPubkey: from,
+          mediaName: inbound.message.mediaName,
+          mediaType: inbound.message.mediaType,
+          mediaSize: inbound.message.mediaSize,
+          mediaUrl: inbound.message.mediaUrl,
+          mediaData: inbound.message.mediaData,
+        ),
+      );
+      changed = true;
+    }
+    if (changed) onChanged?.call();
   }
 
   Future<bool> _file(String room, Inbound inbound) async {

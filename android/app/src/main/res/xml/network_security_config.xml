@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OWASP MASVS-NETWORK: TLS only, system CAs only in release.
+     No cleartext, no user-CA trust. Pinning deliberately not used:
+     free shared-hosting certs rotate; a bad pin locks out every
+     user (documented in docs/SECURITY.md). -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

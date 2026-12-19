@@ -12,9 +12,10 @@ import 'nostr_event.dart';
 /// content of a signed kind-1 event on Nostr/server.
 ///
 /// Encrypted (v2) envelope: {v:2, enc:1, id, from, dist, room,
-/// skm, ts, push} where skm is a Signal SenderKeyMessage. This
-/// build cannot decrypt v2 yet (see CryptoService) — it files a
-/// locked placeholder instead of dropping the message.
+/// skm, ts, push} where skm is a Signal SenderKeyMessage.
+/// SyncEngine decrypts via SignalCrypto; parseObject alone files
+/// a locked placeholder (ciphertext kept for retry) instead of
+/// dropping the message.
 abstract final class Envelope {
   static Map<String, dynamic> plainText({
     required Message message,
@@ -127,6 +128,8 @@ abstract final class Envelope {
           status: MessageStatus.sent,
           locked: true,
           senderPubkey: from,
+          envelopeSkm: raw['skm'] as String?,
+          envelopeDist: raw['dist'] as String?,
         ),
         ownEcho: from == myPubkey,
       );

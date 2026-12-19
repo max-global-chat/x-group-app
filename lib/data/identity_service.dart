@@ -5,6 +5,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'transport/secp256k1.dart';
 
+export 'crypto/crypto_service.dart';
+
 /// Device identity: a secp256k1 (Nostr) keypair generated on first
 /// open, secret kept in the platform keystore via
 /// flutter_secure_storage — never in SQLite, never sent anywhere.
@@ -74,37 +76,7 @@ class IdentityService {
   }
 }
 
-/// Crypto facade. Features depend on this interface only.
-///
-/// E2EE STATUS (honest): the PWA encrypts with Signal Sender Keys
-/// (libsignal WASM); DMs always, groups from birth. The only Dart
-/// binding speaking the modern libsignal wire format is the
-/// unofficial `libsignal` FFI package (Rust core, prebuilt Android
-/// arm64) — AGPL-3.0, so distributing the app then requires
-/// publishing the whole app source under AGPL. That is a
-/// client/licensing decision, so it is NOT integrated yet. Until
-/// then: inbound v2 = locked placeholders, DM sends held (never
-/// plaintext), group sends v1 plaintext (PWA marks them plain).
-/// See docs/TRANSPORT.md.
-abstract interface class CryptoService {
-  Future<List<int>> encryptForRoom(String roomId, List<int> plaintext);
-  Future<List<int>> decryptFromRoom(String roomId, List<int> ciphertext);
-  bool get isSignalBacked;
-}
-
-class PendingSignalCrypto implements CryptoService {
-  @override
-  bool get isSignalBacked => false;
-
-  @override
-  Future<List<int>> encryptForRoom(String roomId, List<int> plaintext) =>
-      throw StateError(
-        'Signal E2EE not yet wired in native app — see docs/TRANSPORT.md',
-      );
-
-  @override
-  Future<List<int>> decryptFromRoom(String roomId, List<int> ciphertext) =>
-      throw StateError(
-        'Signal E2EE not yet wired in native app — see docs/TRANSPORT.md',
-      );
-}
+// E2EE lives in lib/data/crypto/: CryptoService facade +
+// SignalCrypto (Signal Sender Keys, PWA-compatible). The old
+// PendingSignalCrypto stub is gone; sends are held only while
+// SignalCrypto is not ready, never downgraded to plaintext.

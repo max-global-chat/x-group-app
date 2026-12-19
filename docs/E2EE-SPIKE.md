@@ -1,10 +1,13 @@
 # E2EE spike — unofficial libsignal FFI (evaluation only, NOT integrated)
 
-Status 19 Dec 2026: **not integrated, no dependency added, nothing
-faked.** Native today: `PendingSignalCrypto` throws, inbound v2 =
-locked placeholders, DM sends held (never plaintext), group sends
-v1 plaintext with honest banner. This doc is the evaluation + exact
-integration plan once the licensing decision is made.
+Status 19 Dec 2026: **integrated** (`libsignal: 9.0.1` exact pin,
+durable SQLite stores, keybundle/keydist/keyreq over MQTT,
+group+DM v2 sends, DM un-held; golden-vector interop with the
+PWA proven both directions — see docs/TRANSPORT.md). The
+licensing section below remains the owner/client decision record
+for distribution; release hygiene (AGPL LICENSE + source offer)
+is still owed before store release. The rest of this doc is the
+original evaluation.
 
 ## Candidate
 

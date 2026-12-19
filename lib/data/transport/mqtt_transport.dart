@@ -4,18 +4,29 @@ import 'dart:convert';
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
 
-/// Live MQTT leg: same public wss brokers and `<room>/messages`
-/// topics as the PWA. QoS 1 publish; confirmation via the
-/// `published` stream (PUBACK). Server publish/pull is the durable
-/// leg — MQTT is the instant leg, exactly like the PWA's race.
+/// Live MQTT leg: same public wss brokers and `<room>/<channel>`
+/// topics as the PWA (messages + E2EE keybundle/keydist/keyreq).
+/// QoS 1 publish; confirmation via the `published` stream
+/// (PUBACK). Server publish/pull is the durable leg for messages;
+/// key exchange is MQTT-only in native (server stores only
+/// c=messages, no Nostr relay leg yet) — bundle republish +
+/// keyreq heal missed exchanges when both sides are online.
 abstract interface class MqttTransport {
-  Stream<(String room, Map<String, dynamic> object)> get inbound;
+  Stream<(String room, String channel, Map<String, dynamic> object)>
+  get inbound;
   bool get connected;
   Future<void> connect(List<String> rooms);
   Future<void> subscribeRooms(List<String> rooms);
   Future<bool> publish(String room, Map<String, dynamic> object);
+  Future<bool> publishChannel(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  );
   Future<void> dispose();
 }
+
+const mqttChannels = ['messages', 'keybundle', 'keydist', 'keyreq'];
 
 class MqttClientTransport implements MqttTransport {
   MqttClientTransport({required this.clientId});
@@ -28,14 +39,15 @@ class MqttClientTransport implements MqttTransport {
     'wss://mqtt.iotbhai.io',
   ];
 
-  final _inbound = StreamController<(String, Map<String, dynamic>)>.broadcast();
+  final _inbound =
+      StreamController<(String, String, Map<String, dynamic>)>.broadcast();
   MqttServerClient? _client;
   final Set<String> _rooms = {};
   final Map<int, Completer<bool>> _pendingAcks = {};
 
   @override
-  Stream<(String room, Map<String, dynamic> object)> get inbound =>
-      _inbound.stream;
+  Stream<(String room, String channel, Map<String, dynamic> object)>
+  get inbound => _inbound.stream;
 
   @override
   bool get connected =>
@@ -102,15 +114,20 @@ class MqttClientTransport implements MqttTransport {
   }
 
   void _handle(String topic, MqttMessage payload) {
-    if (!topic.endsWith('/messages')) return;
-    final room = topic.substring(0, topic.length - '/messages'.length);
+    final slash = topic.lastIndexOf('/');
+    if (slash <= 0) return;
+    final room = topic.substring(0, slash);
+    final channel = topic.substring(slash + 1);
+    if (!mqttChannels.contains(channel)) return;
     if (payload is! MqttPublishMessage) return;
     try {
       final text = MqttPublishPayload.bytesToStringAsString(
         payload.payload.message,
       );
       final decoded = jsonDecode(text);
-      if (decoded is Map<String, dynamic>) _inbound.add((room, decoded));
+      if (decoded is Map<String, dynamic>) {
+        _inbound.add((room, channel, decoded));
+      }
     } catch (_) {
       // Junk on a public broker topic: drop.
     }
@@ -122,19 +139,29 @@ class MqttClientTransport implements MqttTransport {
     final client = _client;
     if (client == null || !connected) return;
     for (final room in rooms) {
-      client.subscribe('$room/messages', MqttQos.atLeastOnce);
+      for (final channel in mqttChannels) {
+        client.subscribe('$room/$channel', MqttQos.atLeastOnce);
+      }
     }
   }
 
   @override
-  Future<bool> publish(String room, Map<String, dynamic> object) async {
+  Future<bool> publish(String room, Map<String, dynamic> object) =>
+      publishChannel(room, 'messages', object);
+
+  @override
+  Future<bool> publishChannel(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  ) async {
     final client = _client;
     if (client == null || !connected) return false;
     final builder = MqttClientPayloadBuilder()..addString(jsonEncode(object));
     final payload = builder.payload;
     if (payload == null) return false;
     final id = client.publishMessage(
-      '$room/messages',
+      '$room/$channel',
       MqttQos.atLeastOnce,
       payload,
     );

@@ -9,7 +9,10 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 3;
+  static const _version = 4;
+
+  /// Raw handle for the Signal stores (same SQLite file, own tables).
+  Database get raw => _db;
 
   static Future<AppDatabase> open({
     String? path,
@@ -21,6 +24,15 @@ class AppDatabase {
       version: _version,
       singleInstance: singleInstance,
       onUpgrade: (db, oldVersion, _) async {
+        if (oldVersion < 4) {
+          await db.execute('ALTER TABLE messages ADD COLUMN envelope_skm TEXT');
+          await db.execute(
+            'ALTER TABLE messages ADD COLUMN envelope_dist TEXT',
+          );
+          for (final sql in signalTables) {
+            await db.execute(sql);
+          }
+        }
         if (oldVersion < 3) {
           for (final col in [
             'media_path TEXT',
@@ -52,16 +64,15 @@ class AppDatabase {
             last_message TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL DEFAULT 0,
             unread INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0)''',
         );
-        batch.execute(
-          '''
+        batch.execute('''
           CREATE TABLE messages(
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
             sender TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL,
             mine INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
             locked INTEGER NOT NULL DEFAULT 0, sender_pubkey TEXT,
             media_path TEXT, media_name TEXT, media_type TEXT,
-            media_size INTEGER NOT NULL DEFAULT 0, media_url TEXT, media_data TEXT)''',
-        );
+            media_size INTEGER NOT NULL DEFAULT 0, media_url TEXT, media_data TEXT,
+            envelope_skm TEXT, envelope_dist TEXT)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -75,6 +86,9 @@ class AppDatabase {
         batch.execute(
           'CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)',
         );
+        for (final sql in signalTables) {
+          batch.execute(sql);
+        }
         await batch.commit(noResult: true);
       },
     );
@@ -282,4 +296,74 @@ extension AppDatabaseStorage on AppDatabase {
     where: 'chat_id = ?',
     whereArgs: [chatId],
   );
+}
+
+/// Signal (E2EE) tables. Records are the serialized libsignal
+/// records, written durably (SQLite commit) before the store
+/// future completes — see lib/data/crypto/signal_stores.dart.
+/// The Signal identity private key is NOT here: it lives in the
+/// platform keystore (flutter_secure_storage).
+const signalTables = <String>[
+  'CREATE TABLE IF NOT EXISTS signal_sessions(name TEXT NOT NULL, device_id INTEGER NOT NULL, record BLOB NOT NULL, PRIMARY KEY(name, device_id))',
+  'CREATE TABLE IF NOT EXISTS signal_identities(name TEXT NOT NULL, device_id INTEGER NOT NULL, identity_key BLOB NOT NULL, PRIMARY KEY(name, device_id))',
+  'CREATE TABLE IF NOT EXISTS signal_prekeys(id INTEGER PRIMARY KEY, record BLOB NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS signal_signed_prekeys(id INTEGER PRIMARY KEY, record BLOB NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS signal_kyber_prekeys(id INTEGER PRIMARY KEY, record BLOB NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS signal_kyber_used(kyber_id INTEGER NOT NULL, signed_id INTEGER NOT NULL, base_key BLOB NOT NULL, PRIMARY KEY(kyber_id, signed_id, base_key))',
+  'CREATE TABLE IF NOT EXISTS signal_sender_keys(name TEXT NOT NULL, device_id INTEGER NOT NULL, dist TEXT NOT NULL, record BLOB NOT NULL, PRIMARY KEY(name, device_id, dist))',
+  'CREATE TABLE IF NOT EXISTS signal_bundles(pubkey TEXT PRIMARY KEY, bundle TEXT NOT NULL, device_id TEXT, ev_ts INTEGER NOT NULL DEFAULT 0, seen_at INTEGER NOT NULL DEFAULT 0)',
+  'CREATE TABLE IF NOT EXISTS signal_room_members(room TEXT NOT NULL, pubkey TEXT NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room, pubkey))',
+  'CREATE TABLE IF NOT EXISTS signal_room_keys(room TEXT PRIMARY KEY, dist TEXT, dist_bytes BLOB, dist_ts INTEGER NOT NULL DEFAULT 0, prev_dist TEXT, prev_bytes BLOB, prev_ts INTEGER NOT NULL DEFAULT 0)',
+  'CREATE TABLE IF NOT EXISTS signal_dist_sent(room TEXT NOT NULL, pubkey TEXT NOT NULL, dist TEXT NOT NULL, PRIMARY KEY(room, pubkey))',
+  'CREATE TABLE IF NOT EXISTS signal_archive(room TEXT NOT NULL, dist TEXT NOT NULL, bytes BLOB, ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room, dist))',
+  'CREATE TABLE IF NOT EXISTS signal_known(room TEXT NOT NULL, pubkey TEXT NOT NULL, PRIMARY KEY(room, pubkey))',
+];
+
+extension AppDatabaseE2ee on AppDatabase {
+  /// Locked v2 placeholders that still carry their ciphertext —
+  /// retried when a sender key arrives / on boot.
+  Future<List<Message>> lockedMessages({
+    String? chatId,
+    int limit = 100,
+  }) async {
+    final rows = await _db.query(
+      'messages',
+      where: chatId == null
+          ? 'locked = 1 AND envelope_skm IS NOT NULL'
+          : 'locked = 1 AND envelope_skm IS NOT NULL AND chat_id = ?',
+      whereArgs: chatId == null ? null : [chatId],
+      orderBy: 'created_at ASC',
+      limit: limit,
+    );
+    return rows.map(Message.fromMap).toList();
+  }
+
+  /// A locked placeholder decrypted: replace content in place,
+  /// clear the stored ciphertext, fix the chat preview if this
+  /// was the latest message.
+  Future<void> unlockMessage(Message message) async {
+    await _db.transaction((txn) async {
+      await txn.update(
+        'messages',
+        {
+          'sender': message.sender,
+          'body': message.body,
+          'locked': 0,
+          'envelope_skm': null,
+          'envelope_dist': null,
+          'media_name': message.mediaName,
+          'media_type': message.mediaType,
+          'media_size': message.mediaSize,
+          'media_url': message.mediaUrl,
+          'media_data': message.mediaData,
+        },
+        where: 'id = ?',
+        whereArgs: [message.id],
+      );
+      await txn.rawUpdate(
+        'UPDATE chats SET last_message = ? WHERE id = ? AND last_at <= ?',
+        [message.body, message.chatId, message.createdAt],
+      );
+    });
+  }
 }

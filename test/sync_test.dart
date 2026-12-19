@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:x_group_app/data/api_client.dart';
+import 'package:x_group_app/data/crypto/signal_crypto.dart';
 import 'package:x_group_app/data/database.dart';
 import 'package:x_group_app/data/identity_service.dart';
 import 'package:x_group_app/data/models.dart';
@@ -33,13 +34,34 @@ class FakeNotifications extends NotificationService {
   }
 }
 
+/// Shared in-memory MQTT bus: publish on one peer's fake is
+/// delivered to every other peer (like a broker topic fan-out).
+class FakeBus {
+  final peers = <FakeMqtt>[];
+  void deliver(
+    FakeMqtt from,
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  ) {
+    for (final peer in peers) {
+      if (peer != from) peer.controller.add((room, channel, object));
+    }
+  }
+}
+
 class FakeMqtt implements MqttTransport {
+  FakeMqtt([this.bus]) {
+    bus?.peers.add(this);
+  }
+  final FakeBus? bus;
   final controller =
-      StreamController<(String, Map<String, dynamic>)>.broadcast();
-  final published = <(String, Map<String, dynamic>)>[];
+      StreamController<(String, String, Map<String, dynamic>)>.broadcast();
+  final published = <(String, String, Map<String, dynamic>)>[];
   bool ack = true;
   @override
-  Stream<(String, Map<String, dynamic>)> get inbound => controller.stream;
+  Stream<(String, String, Map<String, dynamic>)> get inbound =>
+      controller.stream;
   @override
   bool get connected => true;
   @override
@@ -47,8 +69,16 @@ class FakeMqtt implements MqttTransport {
   @override
   Future<void> subscribeRooms(List<String> rooms) async {}
   @override
-  Future<bool> publish(String room, Map<String, dynamic> object) async {
-    published.add((room, object));
+  Future<bool> publish(String room, Map<String, dynamic> object) =>
+      publishChannel(room, 'messages', object);
+  @override
+  Future<bool> publishChannel(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  ) async {
+    published.add((room, channel, object));
+    if (ack) bus?.deliver(this, room, channel, object);
     return ack;
   }
 
@@ -98,17 +128,50 @@ class FakeServer {
   });
 }
 
+/// Per-peer secure storage (the platform mock is global, which
+/// would make two test peers share one Signal identity).
+class FakeSecureStorage extends FlutterSecureStorage {
+  final map = <String, String>{};
+  @override
+  Future<String?> read({
+    required String key,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async => map[key];
+  @override
+  Future<void> write({
+    required String key,
+    required String? value,
+    AppleOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    AppleOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async {
+    if (value == null) {
+      map.remove(key);
+    } else {
+      map[key] = value;
+    }
+  }
+}
+
 Future<(AppDatabase, IdentityService, SyncEngine, FakeNotifications, FakeMqtt)>
-makePeer(FakeServer server, String name) async {
+makePeer(FakeServer server, String name, [FakeBus? bus]) async {
   final db = await AppDatabase.open(
     path: inMemoryDatabasePath,
     singleInstance: false,
   );
-  FlutterSecureStorage.setMockInitialValues({});
-  final identity = IdentityService();
+  final storage = FakeSecureStorage();
+  final identity = IdentityService(storage);
   await identity.ensureIdentity();
   final notifications = FakeNotifications();
-  final mqtt = FakeMqtt();
+  final mqtt = FakeMqtt(bus);
   final engine = SyncEngine(
     db: db,
     api: ApiClient(client: server.client),
@@ -116,6 +179,11 @@ makePeer(FakeServer server, String name) async {
     notifications: notifications,
     profile: () => Profile(displayName: name, code: 'ABCD'),
     mqtt: mqtt,
+    crypto: SignalCrypto(db: db, identity: identity, storage: storage),
+  );
+  // No engine.start() in tests (timers); wire MQTT inbound by hand.
+  mqtt.controller.stream.listen(
+    (event) => engine.ingestChannel(event.$1, event.$2, event.$3),
   );
   return (db, identity, engine, notifications, mqtt);
 }
@@ -129,8 +197,9 @@ void main() {
 
   test('group message delivers native -> server -> native, deduped', () async {
     final server = FakeServer();
-    final (dbA, _, engineA, _, mqttA) = await makePeer(server, 'Asha');
-    final (dbB, _, engineB, notifB, _) = await makePeer(server, 'Bala');
+    final bus = FakeBus();
+    final (dbA, _, engineA, _, mqttA) = await makePeer(server, 'Asha', bus);
+    final (dbB, _, engineB, notifB, _) = await makePeer(server, 'Bala', bus);
     const room = 'gc-abcdefghij';
     await dbA.upsertChat(
       const Chat(id: room, kind: ChatKind.group, title: 'Family'),
@@ -138,6 +207,14 @@ void main() {
     await dbB.upsertChat(
       const Chat(id: room, kind: ChatKind.group, title: 'Family'),
     );
+    // E2EE key exchange over MQTT: bundles both ways (join
+    // rotation is debounced; the first send fans its distribution
+    // out to known members before the envelope).
+    await engineA.crypto.init();
+    await engineB.crypto.init();
+    await engineA.crypto.publishBundle(room);
+    await engineB.crypto.publishBundle(room);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
 
     const message = Message(
       id: 'msg-1',
@@ -150,10 +227,30 @@ void main() {
     await engineA.flushOutbox();
     expect(await dbA.pendingOutbox(), isEmpty);
     expect((await dbA.messages(room)).single.status, MessageStatus.sent);
-    expect(mqttA.published.single.$1, room);
+    final sentEnvelope = mqttA.published
+        .where((p) => p.$2 == 'messages')
+        .single
+        .$3;
+    expect(sentEnvelope['v'], 2, reason: 'group send is encrypted v2');
+    expect(sentEnvelope['skm'], isA<String>());
+    expect(
+      mqttA.published.any((p) => p.$2 == 'keydist'),
+      isTrue,
+      reason: 'sender key distributed before ciphertext',
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 300));
 
     await engineB.pullRoom(room);
-    final received = await dbB.messages(room);
+    var received = await dbB.messages(room);
+    for (
+      var i = 0;
+      i < 200 && (received.isEmpty || received.single.locked);
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await engineB.retryLocked();
+      received = await dbB.messages(room);
+    }
     expect(received.single.body, 'hello from native');
     expect(received.single.sender, 'Asha');
     expect(received.single.mine, isFalse);
@@ -163,10 +260,11 @@ void main() {
     // Second pull + MQTT copy of the same message: no duplicate,
     // no second unread/notification.
     await engineB.pullRoom(room);
-    await engineB.ingestObject(room, mqttA.published.single.$2);
+    await engineB.ingestObject(room, sentEnvelope);
     expect(await dbB.messages(room), hasLength(1));
     expect(await dbB.totalUnread(), 1);
     expect(notifB.shown, hasLength(1));
+    await Future<void>.delayed(const Duration(seconds: 2));
     await dbA.close();
     await dbB.close();
   });
@@ -245,13 +343,43 @@ void main() {
     await db.close();
   });
 
-  test('DM send is held in outbox, never published plaintext', () async {
+  test('DM send is encrypted v2 and decrypts at the peer', () async {
     final server = FakeServer();
-    final (db, identity, engine, _, mqtt) = await makePeer(server, 'Asha');
-    final peerPub = Secp256k1.publicKeyHex(Secp256k1.generateSecret());
-    final room = Rooms.dmRoomId(identity.publicKeyHex!, peerPub)!;
-    await db.upsertChat(Chat(id: room, kind: ChatKind.dm, title: 'Peer'));
-    await db.insertOutgoing(
+    final bus = FakeBus();
+    final (dbA, idA, engineA, _, mqttA) = await makePeer(server, 'Asha', bus);
+    final (dbB, idB, engineB, _, _) = await makePeer(server, 'Bala', bus);
+    final room = Rooms.dmRoomId(idA.publicKeyHex!, idB.publicKeyHex!)!;
+    await dbA.upsertChat(
+      Chat(
+        id: room,
+        kind: ChatKind.dm,
+        title: 'Bala',
+        peerPubkey: idB.publicKeyHex,
+      ),
+    );
+    await dbB.upsertChat(
+      Chat(
+        id: room,
+        kind: ChatKind.dm,
+        title: 'Asha',
+        peerPubkey: idA.publicKeyHex,
+      ),
+    );
+    await engineA.crypto.init();
+    await engineB.crypto.init();
+    await engineA.crypto.publishBundle(room);
+    await engineB.crypto.publishBundle(room);
+    for (var i = 0; i < 200; i++) {
+      final aKnows = await engineA.crypto.knownMembers(room);
+      final bKnows = await engineB.crypto.knownMembers(room);
+      if (aKnows.contains(idB.publicKeyHex) &&
+          bKnows.contains(idA.publicKeyHex)) {
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+
+    await dbA.insertOutgoing(
       Message(
         id: 'msg-dm',
         chatId: room,
@@ -260,11 +388,30 @@ void main() {
         createdAt: 1000,
       ),
     );
-    await engine.flushOutbox();
-    expect(await db.pendingOutbox(), hasLength(1));
-    expect(mqtt.published, isEmpty);
-    expect(server.rooms, isEmpty);
-    await db.close();
+    await engineA.flushOutbox();
+    expect(await dbA.pendingOutbox(), isEmpty);
+    final envelope = mqttA.published.where((p) => p.$2 == 'messages').single.$3;
+    expect(envelope['v'], 2);
+    expect(jsonEncode(envelope), isNot(contains('secret hello')));
+    expect(jsonEncode(server.rooms), isNot(contains('secret hello')));
+
+    await engineB.pullRoom(room);
+    // Key exchange + decrypt are async over the bus; poll briefly.
+    var received = await dbB.messages(room);
+    for (
+      var i = 0;
+      i < 200 && (received.isEmpty || received.single.locked);
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await engineB.retryLocked();
+      received = await dbB.messages(room);
+    }
+    expect(received.single.body, 'secret hello');
+    expect(received.single.locked, isFalse);
+    await Future<void>.delayed(const Duration(seconds: 2));
+    await dbA.close();
+    await dbB.close();
   });
 
   test('failed flush backs off, stays pending', () async {

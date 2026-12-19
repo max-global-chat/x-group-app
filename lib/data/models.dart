@@ -89,6 +89,8 @@ class Message {
     this.mediaSize = 0,
     this.mediaUrl,
     this.mediaData,
+    this.envelopeSkm,
+    this.envelopeDist,
   });
 
   final String id; // client UUID = idempotency key
@@ -99,9 +101,13 @@ class Message {
   final bool mine;
   final MessageStatus status;
 
-  /// True for an inbound v2 (Signal) envelope this build cannot
-  /// decrypt yet — filed as a placeholder, never dropped.
+  /// True for an inbound v2 (Signal) envelope not yet decrypted
+  /// (sender key missing) — filed as a placeholder, never dropped.
+  /// [envelopeSkm]/[envelopeDist] keep the ciphertext so it can be
+  /// retried when the key arrives; cleared on unlock.
   final bool locked;
+  final String? envelopeSkm;
+  final String? envelopeDist;
   final String? senderPubkey;
 
   /// On-device media (WhatsApp-style): [mediaPath] is the file on
@@ -139,6 +145,8 @@ class Message {
     'media_size': mediaSize,
     'media_url': mediaUrl,
     'media_data': mediaData,
+    'envelope_skm': envelopeSkm,
+    'envelope_dist': envelopeDist,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -157,6 +165,8 @@ class Message {
     mediaSize: (m['media_size'] as int?) ?? 0,
     mediaUrl: m['media_url'] as String?,
     mediaData: m['media_data'] as String?,
+    envelopeSkm: m['envelope_skm'] as String?,
+    envelopeDist: m['envelope_dist'] as String?,
   );
 
   Message copyWith({
@@ -180,6 +190,8 @@ class Message {
     mediaSize: mediaSize,
     mediaUrl: clearDelivery ? null : (mediaUrl ?? this.mediaUrl),
     mediaData: clearDelivery ? null : (mediaData ?? this.mediaData),
+    envelopeSkm: envelopeSkm,
+    envelopeDist: envelopeDist,
   );
 }
 
