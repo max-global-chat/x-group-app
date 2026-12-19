@@ -30,6 +30,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with: {name: build-log, path: build.log}
+      - name: Surface build failure
+        if: failure()
+        run: |
+          grep -iE 'error|failed|exception|what went wrong' build.log | tail -40 | while IFS= read -r line; do echo "::error::$line"; done
       - name: Show split APK sizes
         run: ls -lh build/app/outputs/flutter-apk/
       - uses: actions/upload-artifact@v4
