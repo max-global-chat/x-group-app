@@ -397,11 +397,14 @@ class ApiClient {
   }
 
   /// Register an FCM device token for wake-up-only push
-  /// (POST /api/push/register-device, server slice 8).
-  /// Best-effort; failure never blocks chat. Carries the room
+  /// (POST /api/push/register-device). Carries the room
   /// interest + a signed proof binding pubkey/token/interest —
   /// never message content. Wake payloads are data-only {room}.
-  Future<bool> registerPushToken(
+  /// The server result is surfaced whole: a registration whose
+  /// proof was dropped (pubStored false) cannot wake for
+  /// first-contact DMs, and diagnostics must say so instead of
+  /// a bare "registered: yes".
+  Future<PushRegistrationResult> registerPushToken(
     String token,
     String deviceId, {
     List<String> rooms = const [],
@@ -411,7 +414,7 @@ class ApiClient {
     String platform = 'android',
   }) async {
     try {
-      await _json(
+      final body = await _json(
         _client.post(
           Uri.parse('$baseUrl/push/register-device'),
           headers: _headers,
@@ -426,9 +429,15 @@ class ApiClient {
           }),
         ),
       );
-      return true;
-    } catch (_) {
-      return false;
+      return PushRegistrationResult(
+        ok: body['ok'] == true,
+        rooms: (body['rooms'] as num?)?.toInt(),
+        proofVerified: body['proofVerified'] == true,
+        pubStored: body['pubStored'] == true,
+        fcmConfigured: body['fcmConfigured'] == true,
+      );
+    } catch (e) {
+      return PushRegistrationResult(ok: false, error: '$e');
     }
   }
 
@@ -448,4 +457,22 @@ class ApiClient {
       return false;
     }
   }
+}
+
+/// Server answer to push/register-device (fcm.php xg_fcm_register).
+class PushRegistrationResult {
+  const PushRegistrationResult({
+    required this.ok,
+    this.rooms,
+    this.proofVerified = false,
+    this.pubStored = false,
+    this.fcmConfigured = false,
+    this.error,
+  });
+  final bool ok;
+  final int? rooms;
+  final bool proofVerified;
+  final bool pubStored;
+  final bool fcmConfigured;
+  final String? error;
 }

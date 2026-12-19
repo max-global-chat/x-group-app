@@ -53,10 +53,38 @@ class HomeScreen extends StatelessWidget {
                     child: const Icon(Icons.bookmark),
                   )
                 : GroupAvatar(name: chat.title, logo: chat.logo, radius: 26),
-            title: Text(
-              chat.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            title: Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    chat.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                // Presence badge: green dot (DM peer online) /
+                // online count (group), from 90s presence data.
+                if (state.presenceBadge(chat).peerOnline) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    width: 9,
+                    height: 9,
+                    decoration: const BoxDecoration(
+                      color: Colors.green,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ] else if (chat.kind == ChatKind.group &&
+                    state.presenceBadge(chat).online > 0) ...[
+                  const SizedBox(width: 6),
+                  Text(
+                    '${state.presenceBadge(chat).online} online',
+                    style: Theme.of(
+                      context,
+                    ).textTheme.bodySmall?.copyWith(color: Colors.green),
+                  ),
+                ],
+              ],
             ),
             subtitle: Text(
               chat.left

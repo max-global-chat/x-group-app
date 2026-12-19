@@ -543,7 +543,12 @@ class _DiagnosticsSectionState extends State<_DiagnosticsSection> {
           'Preview: ${state.showPreview ? 'on' : 'off'}\n'
           '${state.pushDiagnostics}\n'
           'Keep battery Unrestricted for X Group so alerts are '
-          'not delayed.',
+          'not delayed. If alerts still arrive only when you '
+          'open the app: phone Settings → Apps → X Group → '
+          'Battery → Unrestricted, and allow background/'
+          'autostart if your phone offers it (Xiaomi/Oppo/'
+          'Vivo/Samsung). Force-stopping the app blocks all '
+          'alerts until you open it again.',
     );
   }
 
@@ -667,6 +672,15 @@ class _NotificationsSection extends StatelessWidget {
         title: Text(state.strings.showPreview),
         value: state.showPreview,
         onChanged: state.setShowPreview,
+      ),
+      SwitchListTile(
+        title: const Text('Smart alerts for large groups'),
+        subtitle: const Text(
+          'Groups with 500+ members alert only for mentions, '
+          '@all and admins; the rest count as unread silently',
+        ),
+        value: state.smartLargeGroups,
+        onChanged: state.setSmartLargeGroups,
       ),
       SwitchListTile(
         title: Text(state.strings.sound),
