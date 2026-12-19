@@ -17,16 +17,30 @@ import 'nostr_event.dart';
 /// a locked placeholder (ciphertext kept for retry) instead of
 /// dropping the message.
 abstract final class Envelope {
+  /// Sender-set disappearing expiry: accept only a plausible
+  /// window after the message ts (timers are 24h/7d/90d; allow
+  /// clock skew, reject absurd/hostile values).
+  static int? _validExpiresAt(Object? raw, Object? ts) {
+    if (raw is! num || ts is! num) return null;
+    final exp = raw.toInt();
+    final sent = ts.toInt();
+    if (exp <= sent) return null;
+    if (exp - sent > 91 * 24 * 60 * 60 * 1000) return null;
+    return exp;
+  }
+
   static Map<String, dynamic> plainText({
     required Message message,
     required String fromId,
     required String name,
     String? code,
     String country = '',
+    String? username,
   }) => {
     'v': 1,
     'id': message.id,
     'type': 'text',
+    'username': ?username,
     'text': message.body,
     'fromId': fromId,
     'name': name,
@@ -34,6 +48,7 @@ abstract final class Envelope {
     'country': country,
     'ts': message.createdAt,
     '_room': message.chatId,
+    'expiresAt': ?message.expiresAt,
   };
 
   /// Media object, PWA-shaped: small files inline as data URL,
@@ -62,6 +77,7 @@ abstract final class Envelope {
     'fileSize': message.mediaSize,
     'data': ?dataUrl,
     'url': ?url,
+    'expiresAt': ?message.expiresAt,
   };
 
   static Future<NostrEvent> signedEvent({
@@ -130,6 +146,7 @@ abstract final class Envelope {
           senderPubkey: from,
           envelopeSkm: raw['skm'] as String?,
           envelopeDist: raw['dist'] as String?,
+          senderId: raw['fromId'] is String ? raw['fromId'] as String : null,
         ),
         ownEcho: from == myPubkey,
       );
@@ -180,6 +197,7 @@ abstract final class Envelope {
         mine: own,
         status: MessageStatus.sent,
         senderPubkey: authorPubkey,
+        senderId: fromId.isEmpty ? null : fromId,
         mediaName: isMedia ? (raw['fileName'] as String? ?? 'file') : null,
         mediaType: isMedia ? raw['fileType'] as String? : null,
         mediaSize: isMedia && raw['fileSize'] is num
@@ -187,8 +205,16 @@ abstract final class Envelope {
             : 0,
         mediaUrl: isMedia ? raw['url'] as String? : null,
         mediaData: isMedia ? raw['data'] as String? : null,
+        expiresAt: _validExpiresAt(raw['expiresAt'], ts),
       ),
       ownEcho: own,
+      senderUsername: raw['username'] is String
+          ? raw['username'] as String
+          : null,
+      senderCode: raw['code'] is String && (raw['code'] as String).isNotEmpty
+          ? raw['code'] as String
+          : null,
+      senderCountry: raw['country'] is String ? raw['country'] as String : '',
     );
   }
 
@@ -221,8 +247,17 @@ abstract final class Envelope {
 }
 
 class Inbound {
-  const Inbound({required this.message, required this.ownEcho});
+  const Inbound({
+    required this.message,
+    required this.ownEcho,
+    this.senderUsername,
+    this.senderCode,
+    this.senderCountry = '',
+  });
   final Message message;
+  final String? senderUsername;
+  final String? senderCode;
+  final String senderCountry;
 
   /// My own message coming back on a transport — confirm the
   /// outbox row, never count unread or notify.

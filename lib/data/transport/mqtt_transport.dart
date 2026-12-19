@@ -5,19 +5,25 @@ import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
 
 /// Live MQTT leg: same public wss brokers and `<room>/<channel>`
-/// topics as the PWA (messages + E2EE keybundle/keydist/keyreq).
-/// QoS 1 publish; confirmation via the `published` stream
-/// (PUBACK). Server publish/pull is the durable leg for messages;
-/// key exchange is MQTT-only in native (server stores only
-/// c=messages, no Nostr relay leg yet) — bundle republish +
-/// keyreq heal missed exchanges when both sides are online.
+/// topics as the PWA — messages, meta (retained QoS 0), joinreq,
+/// deletes, presence, plus E2EE keybundle/keydist/keyreq.
+/// QoS 1 publish; confirmation via PUBACK. Server publish/pull is
+/// the durable leg for messages; key exchange is MQTT-only in
+/// native (server stores only c=messages, no Nostr relay leg yet)
+/// — bundle republish + keyreq heal missed exchanges online.
 abstract interface class MqttTransport {
+  /// (room, channel, object).
   Stream<(String room, String channel, Map<String, dynamic> object)>
   get inbound;
   bool get connected;
   Future<void> connect(List<String> rooms);
   Future<void> subscribeRooms(List<String> rooms);
-  Future<bool> publish(String room, Map<String, dynamic> object);
+  Future<bool> publish(
+    String room,
+    Map<String, dynamic> object, {
+    String channel = 'messages',
+    bool retain = false,
+  });
   Future<bool> publishChannel(
     String room,
     String channel,
@@ -26,7 +32,16 @@ abstract interface class MqttTransport {
   Future<void> dispose();
 }
 
-const mqttChannels = ['messages', 'keybundle', 'keydist', 'keyreq'];
+const mqttChannels = [
+  'messages',
+  'meta',
+  'joinreq',
+  'deletes',
+  'presence',
+  'keybundle',
+  'keydist',
+  'keyreq',
+];
 
 class MqttClientTransport implements MqttTransport {
   MqttClientTransport({required this.clientId});
@@ -140,30 +155,50 @@ class MqttClientTransport implements MqttTransport {
     if (client == null || !connected) return;
     for (final room in rooms) {
       for (final channel in mqttChannels) {
-        client.subscribe('$room/$channel', MqttQos.atLeastOnce);
+        client.subscribe(
+          '$room/$channel',
+          channel == 'meta' || channel == 'presence'
+              ? MqttQos.atMostOnce
+              : MqttQos.atLeastOnce,
+        );
       }
     }
   }
-
-  @override
-  Future<bool> publish(String room, Map<String, dynamic> object) =>
-      publishChannel(room, 'messages', object);
 
   @override
   Future<bool> publishChannel(
     String room,
     String channel,
     Map<String, dynamic> object,
-  ) async {
+  ) => publish(room, object, channel: channel);
+
+  @override
+  Future<bool> publish(
+    String room,
+    Map<String, dynamic> object, {
+    String channel = 'messages',
+    bool retain = false,
+  }) async {
     final client = _client;
     if (client == null || !connected) return false;
     final builder = MqttClientPayloadBuilder()..addString(jsonEncode(object));
     final payload = builder.payload;
     if (payload == null) return false;
+    if (channel == 'meta' || channel == 'presence') {
+      // PWA publishes meta retained at QoS 0; no PUBACK to await.
+      client.publishMessage(
+        '$room/$channel',
+        MqttQos.atMostOnce,
+        payload,
+        retain: retain,
+      );
+      return true;
+    }
     final id = client.publishMessage(
       '$room/$channel',
       MqttQos.atLeastOnce,
       payload,
+      retain: retain,
     );
     final completer = Completer<bool>();
     _pendingAcks[id] = completer;

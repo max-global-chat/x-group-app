@@ -9,6 +9,7 @@ import '../models.dart';
 import '../media_store.dart';
 import '../notification_service.dart';
 import '../crypto/signal_crypto.dart';
+import '../group_service.dart';
 import 'blossom_client.dart';
 import 'envelope.dart';
 import 'mqtt_transport.dart';
@@ -45,6 +46,7 @@ class SyncEngine {
     BlossomClient? blossom,
     this.autoDownloadMedia = true,
     CryptoService? crypto,
+    GroupService? groupService,
   }) : mediaStore = mediaStore ?? MediaStore(),
        blossom = blossom ?? BlossomClient(),
        crypto = crypto ?? SignalCrypto(db: db, identity: identity) {
@@ -53,6 +55,20 @@ class SyncEngine {
       c.publishChannel = (room, channel, object) async =>
           await mqtt?.publishChannel(room, channel, object) ?? false;
     }
+    groups =
+        groupService ??
+        GroupService(
+          db: db,
+          api: api,
+          identity: identity,
+          profile: profile,
+          mqtt: () => mqtt,
+          onChanged: onChanged,
+        );
+    groups.encryptSideEvent = (room, object) async {
+      if (!this.crypto.isReady) await this.crypto.init();
+      return this.crypto.encryptObject(room, object);
+    };
   }
 
   final AppDatabase db;
@@ -68,6 +84,9 @@ class SyncEngine {
   final MediaStore mediaStore;
   final BlossomClient blossom;
   final CryptoService crypto;
+
+  /// Group meta/members/join-approval (slice 5).
+  late final GroupService groups;
 
   Timer? _timer;
   Timer? _bundleTimer;
@@ -119,7 +138,11 @@ class SyncEngine {
 
   Future<List<String>> _syncRooms() async {
     final chats = await db.chats();
-    return chats.map((c) => c.id).where(Rooms.isValid).toList(growable: false);
+    return chats
+        .where((c) => !c.left)
+        .map((c) => c.id)
+        .where(Rooms.isValid)
+        .toList(growable: false);
   }
 
   /// One full round: flush outbox, pull every room, refresh MQTT
@@ -128,9 +151,17 @@ class SyncEngine {
     if (_busy) return;
     _busy = true;
     try {
+      await sweepExpired();
       await flushOutbox();
       final rooms = await _syncRooms();
       await mqtt?.subscribeRooms(rooms);
+      for (final room in rooms.where(Rooms.isGroup)) {
+        await groups.publishPresence(room);
+        final chat = await db.chat(room);
+        if (chat?.joinState == 'waiting') {
+          await groups.publishJoinRequest(room);
+        }
+      }
       var changed = false;
       for (final room in rooms) {
         changed = await pullRoom(room) || changed;
@@ -139,6 +170,21 @@ class SyncEngine {
     } finally {
       _busy = false;
     }
+  }
+
+  /// Disappearing-messages enforcement on this phone: expired
+  /// rows + their media files are deleted (timer set at send
+  /// time by the sender; pre-timer messages never expire).
+  Future<void> sweepExpired() async {
+    final paths = await db.deleteExpired();
+    for (final path in paths) {
+      try {
+        await File(path).delete();
+      } catch (_) {
+        // Already gone; row deletion is what matters.
+      }
+    }
+    if (paths.isNotEmpty) onChanged?.call();
   }
 
   /// Publish every due outbox row, encrypted v2 (group + DM).
@@ -160,6 +206,10 @@ class SyncEngine {
       }
       if (!Rooms.isValid(message.chatId)) continue;
       if (!crypto.isReady) continue; // held, never plaintext
+      final chat = await db.chat(message.chatId);
+      if (chat == null || chat.left || chat.joinState != 'joined') {
+        continue; // left / awaiting approval: never send
+      }
       final ok = await _publish(message);
       if (ok) {
         await db.completeOutbox(messageId);
@@ -205,6 +255,7 @@ class SyncEngine {
         fromId: _deviceId,
         name: p.displayName,
         code: p.code,
+        username: p.username,
       );
     }
     // Encrypt: inner object -> v2 Sender-Keys envelope. Null =
@@ -274,6 +325,13 @@ class SyncEngine {
   Future<bool> pullRoom(String room) async {
     if (!Rooms.isValid(room)) return false;
     if (!crypto.isReady) await crypto.init();
+    final chat = await db.chat(room);
+    if (chat != null &&
+        (chat.left ||
+            chat.joinState == 'waiting' ||
+            chat.joinState == 'declined')) {
+      return false; // approval gate: meta/joinreq only, no messages
+    }
     var cursor = int.tryParse(await db.setting('sync_cursor:$room') ?? '') ?? 0;
     var changed = false;
     for (var page = 0; page < 10; page++) {
@@ -304,7 +362,13 @@ class SyncEngine {
     return changed;
   }
 
-  /// Ingest one MQTT payload on [channel] for [room].
+  /// Ingest one MQTT inner object on the messages channel.
+  Future<void> ingestObject(String room, Map<String, dynamic> object) =>
+      ingestChannel(room, 'messages', object);
+
+  /// Dispatch one MQTT payload by channel (PWA topics): messages,
+  /// meta/joinreq/deletes/presence (group), keybundle/keydist/
+  /// keyreq (E2EE).
   Future<void> ingestChannel(
     String room,
     String channel,
@@ -327,8 +391,23 @@ class SyncEngine {
   ) async {
     if (!crypto.isReady) await crypto.init();
     switch (channel) {
+      case 'meta':
+        if (Rooms.isGroup(room)) await groups.applyMeta(room, object);
+      case 'joinreq':
+        if (Rooms.isGroup(room)) await groups.ingestJoinRequest(room, object);
+      case 'deletes':
+        if (Rooms.isGroup(room)) await _ingestDelete(room, object);
+      case 'presence':
+        if (Rooms.isGroup(room)) await groups.ingestPresence(room, object);
       case 'messages':
-        await ingestObject(room, object);
+        final chat = await db.chat(room);
+        if (chat != null &&
+            (chat.left ||
+                chat.joinState == 'waiting' ||
+                chat.joinState == 'declined')) {
+          return;
+        }
+        await _ingestMessageObject(room, object);
       case 'keybundle':
         await crypto.ingestBundle(room, object);
         await retryLocked();
@@ -340,8 +419,37 @@ class SyncEngine {
     }
   }
 
+  /// Delete side event: v2 envelope (E2EE rooms / native) is
+  /// decrypted first, inner id must match the envelope, and the
+  /// signed proof inside must belong to the envelope sender.
+  /// Plaintext is accepted only for non-E2EE rooms (PWA legacy);
+  /// GroupService re-checks author/admin + proof binding.
+  Future<void> _ingestDelete(String room, Map<String, dynamic> object) async {
+    if (object['v'] == 2 && object['enc'] == 1) {
+      final inner = await crypto.decryptEnvelope(room, object);
+      if (inner == null) {
+        final from = object['from'];
+        if (from is String) {
+          unawaited(
+            crypto.requestKeys(room, from, dist: object['dist'] as String?),
+          );
+        }
+        return;
+      }
+      if (inner['id'] != object['id']) return;
+      final proof = inner['proof'];
+      if (proof is Map && proof['pubkey'] != object['from']) return;
+      await groups.ingestDelete(room, inner, decrypted: true);
+      return;
+    }
+    await groups.ingestDelete(room, object);
+  }
+
   /// Ingest one MQTT messages object (v1 plain or v2 envelope).
-  Future<void> ingestObject(String room, Map<String, dynamic> object) async {
+  Future<void> _ingestMessageObject(
+    String room,
+    Map<String, dynamic> object,
+  ) async {
     if (!Rooms.isValid(room)) return;
     final inbound = await _inboundFromObject(room, object);
     if (inbound == null) return;
@@ -502,9 +610,24 @@ class SyncEngine {
         lastAt: message.createdAt,
       ),
     );
+    final existingChat = await db.chat(room);
+    if (existingChat != null && existingChat.left) return false;
     final isOpen = openChatId?.call() == room;
     final inserted = await db.insertIncoming(message, countUnread: !isOpen);
     if (!inserted) return false;
+    if (Rooms.isGroup(room) && message.senderId != null) {
+      await db.noteMemberSeen(
+        room,
+        memberId: message.senderId!,
+        name: message.sender,
+        username: inbound.senderUsername,
+        code: inbound.senderCode,
+        country: inbound.senderCountry,
+        pubkey: message.senderPubkey,
+        atMs: message.createdAt,
+      );
+    }
+    await groups.applyPendingDelete(room, message.id);
     if (message.hasMedia && autoDownloadMedia) {
       unawaited(_saveInboundMedia(message));
     }

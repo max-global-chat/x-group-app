@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'group_meta.dart';
 import 'models.dart';
 
 class ApiException implements Exception {
@@ -206,5 +207,58 @@ class ApiClient {
         : <Map<String, dynamic>>[];
     final next = (body['next'] as num?)?.toInt() ?? since;
     return (events, next);
+  }
+
+  /// GET /api/groups/meta?room= — public invite preview
+  /// (name/logo only). Null when the group never published one
+  /// (404) — the join screen then relies on the retained MQTT
+  /// meta, or says the group could not be found.
+  Future<({String name, String logo})?> groupPreview(String room) async {
+    try {
+      final body = await _json(
+        _client.get(
+          Uri.parse(
+            '$baseUrl/groups/meta',
+          ).replace(queryParameters: {'room': room}),
+          headers: _headers,
+        ),
+      );
+      if (body['ok'] != true) return null;
+      final name = GroupMetaProtocol.cleanName(body['name']);
+      final logo = GroupMetaProtocol.validLogo(body['logo']) ?? '';
+      return name.isEmpty ? null : (name: name, logo: logo);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  /// POST /api/groups/meta — publish the share-preview name/logo.
+  /// [proof] is the signed groupmeta event binding room + name +
+  /// sha256(logo); the server refuses unsigned writes. Best
+  /// effort: callers ignore failures (preview falls back).
+  Future<bool> publishGroupPreview({
+    required String room,
+    required String name,
+    required String logo,
+    required Map<String, dynamic> proof,
+  }) async {
+    try {
+      final body = await _json(
+        _client.post(
+          Uri.parse('$baseUrl/groups/meta'),
+          headers: _headers,
+          body: jsonEncode({
+            'room': room,
+            'name': name,
+            'logo': logo,
+            'proof': proof,
+          }),
+        ),
+      );
+      return body['ok'] == true;
+    } on ApiException {
+      return false;
+    }
   }
 }

@@ -11,7 +11,10 @@ import '../../app/app_state.dart';
 import '../../core/theme.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
+import '../../data/group_meta.dart';
 import '../../data/permission_service.dart';
+import '../group/group_avatar.dart';
+import '../group/group_info_screen.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.state, required this.chat});
@@ -26,6 +29,13 @@ class _ChatScreenState extends State<ChatScreen> {
   final _composer = TextEditingController();
   final _scroll = ScrollController();
   List<Message> _messages = const [];
+  int _memberCount = 0;
+  bool _iAmAdmin = false;
+
+  /// Live chat row (name/logo/muted/left change under us).
+  Chat get _chat =>
+      widget.state.chats.where((c) => c.id == widget.chat.id).firstOrNull ??
+      widget.chat;
 
   @override
   void initState() {
@@ -45,8 +55,21 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _load() async {
     final messages = await widget.state.messages(widget.chat.id);
+    var memberCount = _memberCount;
+    var iAmAdmin = _iAmAdmin;
+    if (widget.chat.kind == ChatKind.group) {
+      try {
+        final data = await widget.state.groups.load(widget.chat.id);
+        memberCount = data.memberCount;
+        iAmAdmin = data.iAmAdmin;
+      } catch (_) {}
+    }
     if (!mounted) return;
-    setState(() => _messages = messages);
+    setState(() {
+      _messages = messages;
+      _memberCount = memberCount;
+      _iAmAdmin = iAmAdmin;
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) {
         _scroll.jumpTo(_scroll.position.maxScrollExtent);
@@ -57,8 +80,12 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _send() async {
     final text = _composer.text.trim();
     if (text.isEmpty) return;
-    _composer.clear();
-    await widget.state.sendText(widget.chat, text);
+    try {
+      await widget.state.sendText(widget.chat, text);
+      _composer.clear();
+    } on StateError catch (e) {
+      _snack(e.message);
+    }
     await _load();
   }
 
@@ -210,29 +237,133 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  Future<void> _messageActions(Message message) async {
+    final canDeleteEveryone = GroupMetaProtocol.canDeleteForEveryone(
+      mine: message.mine,
+      iAmAdmin: _iAmAdmin,
+      messageAtMs: message.createdAt,
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+      alreadyDeleted: message.deleted,
+    );
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (canDeleteEveryone)
+              ListTile(
+                leading: const Icon(Icons.delete_forever),
+                title: const Text('Delete for everyone'),
+                subtitle: const Text(
+                  'Replaces this message with "This message was '
+                  'deleted" for everyone in the group.',
+                ),
+                onTap: () => Navigator.pop(context, 'everyone'),
+              ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline),
+              title: const Text('Delete for me'),
+              subtitle: const Text('Removes it only from this phone.'),
+              onTap: () => Navigator.pop(context, 'me'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (choice == 'everyone') {
+      try {
+        await widget.state.groups.deleteForEveryone(_chat.id, message);
+        _snack('Message deleted for everyone.');
+      } on StateError catch (e) {
+        _snack(e.message);
+      }
+      await _load();
+    } else if (choice == 'me') {
+      await widget.state.deleteMessageForMe(message);
+      await _load();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(widget.chat.title, overflow: TextOverflow.ellipsis),
-            Text(switch (widget.chat.kind) {
-              ChatKind.group => 'Group',
-              ChatKind.dm =>
-                widget.chat.username != null
-                    ? '@${widget.chat.username}'
-                    : 'Direct message',
-              ChatKind.saved => 'Only you can see these',
-            }, style: const TextStyle(fontSize: 12, color: Colors.white70)),
-          ],
+        title: InkWell(
+          onTap: _chat.kind == ChatKind.group
+              ? () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) =>
+                        GroupInfoScreen(state: widget.state, chat: _chat),
+                  ),
+                )
+              : null,
+          child: Row(
+            children: [
+              if (_chat.kind == ChatKind.group) ...[
+                GroupAvatar(name: _chat.title, logo: _chat.logo, radius: 20),
+                const SizedBox(width: 10),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(_chat.title, overflow: TextOverflow.ellipsis),
+                    Text(
+                      switch (_chat.kind) {
+                        ChatKind.group =>
+                          _chat.left
+                              ? 'You left this group'
+                              : _chat.joinState == 'waiting'
+                              ? 'Waiting for approval'
+                              : _memberCount > 0
+                              ? '$_memberCount members'
+                              : 'Group',
+                        ChatKind.dm =>
+                          _chat.username != null
+                              ? '@${_chat.username}'
+                              : 'Direct message',
+                        ChatKind.saved => 'Only you can see these',
+                      },
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Colors.white70,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (_chat.kind == ChatKind.group && _chat.disappearMs > 0)
+                const Icon(Icons.timer, size: 18, color: Colors.white70),
+            ],
+          ),
         ),
       ),
       body: Column(
         children: [
-          if (widget.chat.kind == ChatKind.dm)
+          if (_chat.left)
+            const MaterialBanner(
+              content: Text(
+                'You left this group. You will not receive new '
+                'messages. Delete it from group info to remove '
+                'it from this phone.',
+              ),
+              actions: [SizedBox.shrink()],
+            )
+          else if (_chat.joinState == 'waiting' ||
+              _chat.joinState == 'declined')
+            MaterialBanner(
+              content: Text(
+                _chat.joinState == 'declined'
+                    ? 'An admin declined your request to join. '
+                          'You can ask again after 24 hours.'
+                    : 'Waiting for an admin to approve you. You '
+                          'can read and send messages once approved.',
+              ),
+              actions: const [SizedBox.shrink()],
+            )
+          else if (widget.chat.kind == ChatKind.dm)
             const MaterialBanner(
               content: Text(
                 'Direct messages are end-to-end encrypted '
@@ -263,96 +394,117 @@ class _ChatScreenState extends State<ChatScreen> {
                         alignment: m.mine
                             ? Alignment.centerRight
                             : Alignment.centerLeft,
-                        child: Container(
-                          margin: const EdgeInsets.symmetric(vertical: 3),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 10,
-                          ),
-                          constraints: BoxConstraints(
-                            maxWidth: MediaQuery.sizeOf(context).width * 0.78,
-                          ),
-                          decoration: BoxDecoration(
-                            color: m.mine
-                                ? (dark
-                                      ? XColors.darkSurface
-                                      : XColors.bubbleMine)
-                                : (dark
-                                      ? const Color(0xFF311A47)
-                                      : XColors.bubbleTheirs),
-                            borderRadius: BorderRadius.circular(18),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (!m.mine && widget.chat.kind == ChatKind.group)
-                                Text(
-                                  m.sender,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
+                        child: GestureDetector(
+                          onLongPress: () => _messageActions(m),
+                          child: Container(
+                            margin: const EdgeInsets.symmetric(vertical: 3),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                            constraints: BoxConstraints(
+                              maxWidth: MediaQuery.sizeOf(context).width * 0.78,
+                            ),
+                            decoration: BoxDecoration(
+                              color: m.mine
+                                  ? (dark
+                                        ? XColors.darkSurface
+                                        : XColors.bubbleMine)
+                                  : (dark
+                                        ? const Color(0xFF311A47)
+                                        : XColors.bubbleTheirs),
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (!m.mine &&
+                                    widget.chat.kind == ChatKind.group)
+                                  Text(
+                                    m.sender,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
                                   ),
-                                ),
-                              _mediaBubble(m),
-                              if (m.body.isNotEmpty)
-                                Text(
-                                  m.body,
-                                  style: m.locked
-                                      ? const TextStyle(
-                                          fontStyle: FontStyle.italic,
-                                        )
-                                      : null,
-                                ),
-                              if (m.mine) ...[
-                                const SizedBox(height: 2),
-                                Icon(
-                                  m.status == MessageStatus.sent
-                                      ? Icons.done_all
-                                      : Icons.schedule,
-                                  size: 14,
-                                  semanticLabel: m.status.name,
-                                ),
+                                if (m.deleted)
+                                  Text(
+                                    m.deletedBy != null &&
+                                            m.deletedBy!.isNotEmpty &&
+                                            !m.mine
+                                        ? '🚫 This message was deleted by '
+                                              '${m.deletedBy}'
+                                        : '🚫 This message was deleted',
+                                    style: const TextStyle(
+                                      fontStyle: FontStyle.italic,
+                                    ),
+                                  )
+                                else ...[
+                                  _mediaBubble(m),
+                                  if (m.body.isNotEmpty)
+                                    Text(
+                                      m.body,
+                                      style: m.locked
+                                          ? const TextStyle(
+                                              fontStyle: FontStyle.italic,
+                                            )
+                                          : null,
+                                    ),
+                                ],
+                                if (m.mine && !m.deleted) ...[
+                                  const SizedBox(height: 2),
+                                  Icon(
+                                    m.status == MessageStatus.sent
+                                        ? Icons.done_all
+                                        : Icons.schedule,
+                                    size: 14,
+                                    semanticLabel: m.status.name,
+                                  ),
+                                ],
                               ],
-                            ],
+                            ),
                           ),
                         ),
                       );
                     },
                   ),
           ),
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
-              child: Row(
-                children: [
-                  IconButton(
-                    onPressed: _attachSheet,
-                    icon: const Icon(Icons.attach_file),
-                    tooltip: 'Attach photo, file, camera, location',
-                  ),
-                  Expanded(
-                    child: TextField(
-                      controller: _composer,
-                      minLines: 1,
-                      maxLines: 5,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _send(),
-                      decoration: const InputDecoration(
-                        hintText: 'Message',
-                        isDense: true,
+          if (!_chat.left &&
+              _chat.joinState != 'waiting' &&
+              _chat.joinState != 'declined')
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
+                child: Row(
+                  children: [
+                    IconButton(
+                      onPressed: _attachSheet,
+                      icon: const Icon(Icons.attach_file),
+                      tooltip: 'Attach photo, file, camera, location',
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: _composer,
+                        minLines: 1,
+                        maxLines: 5,
+                        textInputAction: TextInputAction.send,
+                        onSubmitted: (_) => _send(),
+                        decoration: const InputDecoration(
+                          hintText: 'Message',
+                          isDense: true,
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.filled(
-                    onPressed: _send,
-                    icon: const Icon(Icons.send),
-                    tooltip: 'Send',
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    IconButton.filled(
+                      onPressed: _send,
+                      icon: const Icon(Icons.send),
+                      tooltip: 'Send',
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
         ],
       ),
     );

@@ -58,6 +58,7 @@ class FakeMqtt implements MqttTransport {
   final controller =
       StreamController<(String, String, Map<String, dynamic>)>.broadcast();
   final published = <(String, String, Map<String, dynamic>)>[];
+  final publishedChannels = <(String, String, Map<String, dynamic>, bool)>[];
   bool ack = true;
   @override
   Stream<(String, String, Map<String, dynamic>)> get inbound =>
@@ -69,18 +70,24 @@ class FakeMqtt implements MqttTransport {
   @override
   Future<void> subscribeRooms(List<String> rooms) async {}
   @override
-  Future<bool> publish(String room, Map<String, dynamic> object) =>
-      publishChannel(room, 'messages', object);
+  Future<bool> publish(
+    String room,
+    Map<String, dynamic> object, {
+    String channel = 'messages',
+    bool retain = false,
+  }) async {
+    published.add((room, channel, object));
+    publishedChannels.add((room, channel, object, retain));
+    if (ack) bus?.deliver(this, room, channel, object);
+    return ack;
+  }
+
   @override
   Future<bool> publishChannel(
     String room,
     String channel,
     Map<String, dynamic> object,
-  ) async {
-    published.add((room, channel, object));
-    if (ack) bus?.deliver(this, room, channel, object);
-    return ack;
-  }
+  ) => publish(room, object, channel: channel);
 
   @override
   Future<void> dispose() => controller.close();
