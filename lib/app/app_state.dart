@@ -734,6 +734,8 @@ class AppState extends ChangeNotifier {
         await db.setThumbPath(message.id, thumb.path);
         notifyListeners();
       }
+    } catch (_) {
+      // Thumbnail is best-effort (DB may close during shutdown).
     } finally {
       _thumbInFlight.remove(message.id);
     }

@@ -138,7 +138,7 @@ void main() {
     controller.dispose();
   });
 
-  testWidgets('ticks: blue double when sent, clock while pending', (
+  testWidgets('ticks: ladder sent/delivered/read, clock while pending', (
     tester,
   ) async {
     await tester.pumpWidget(
@@ -146,6 +146,8 @@ void main() {
         const Row(
           children: [
             MessageTicks(status: MessageStatus.sent),
+            MessageTicks(status: MessageStatus.delivered),
+            MessageTicks(status: MessageStatus.read),
             MessageTicks(status: MessageStatus.pending),
             MessageTicks(status: MessageStatus.failed),
           ],
@@ -153,8 +155,16 @@ void main() {
       ),
     );
     final sent = tester.widget<Icon>(find.byKey(const ValueKey('ticks-sent')));
-    expect(sent.icon, Icons.done_all);
-    expect(sent.color, XColors.tickBlue);
+    expect(sent.icon, Icons.done);
+    expect(sent.color, isNot(XColors.tickBlue));
+    final delivered = tester.widget<Icon>(
+      find.byKey(const ValueKey('ticks-delivered')),
+    );
+    expect(delivered.icon, Icons.done_all);
+    expect(delivered.color, isNot(XColors.tickBlue));
+    final read = tester.widget<Icon>(find.byKey(const ValueKey('ticks-read')));
+    expect(read.icon, Icons.done_all);
+    expect(read.color, XColors.tickBlue);
     expect(find.byKey(const ValueKey('ticks-pending')), findsOneWidget);
     expect(find.byKey(const ValueKey('ticks-failed')), findsOneWidget);
   });
@@ -209,7 +219,7 @@ void main() {
     expect(picked, AttachAction.stickers);
   });
 
-  testWidgets('chat screen: composer, attach sheet, stickers hook', (
+  testWidgets('chat screen: composer, attach sheet, real sticker picker', (
     tester,
   ) async {
     late AppState state;
@@ -262,7 +272,10 @@ void main() {
     expect(find.text('Stickers'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('attach-stickers')));
     await tester.pumpAndSettle();
-    expect(find.text('Stickers will open here.'), findsOneWidget);
+    // Real picker (no placeholder): Recent/Favourites/My stickers.
+    expect(find.text('Recent'), findsOneWidget);
+    expect(find.text('Favourites'), findsOneWidget);
+    expect(find.text('My stickers'), findsOneWidget);
   });
 
   testWidgets('home: search pill, rows, unread badge', (tester) async {

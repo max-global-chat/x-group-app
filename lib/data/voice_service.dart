@@ -205,7 +205,8 @@ class VoicePlayer {
     _doneSub = player.onPlayerComplete.listen((_) {
       isPlaying = false;
       position = Duration.zero;
-      playingId = null;
+      // Keep playingId/duration so the note can be scrubbed and
+      // replayed from the waveform without re-tapping play first.
       onChanged?.call();
     });
     return player;
@@ -222,24 +223,6 @@ class VoicePlayer {
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<Duration>? _durSub;
   StreamSubscription<void>? _doneSub;
-
-  VoicePlayer() {
-    _posSub = _player.onPositionChanged.listen((d) {
-      position = d;
-      onChanged?.call();
-    });
-    _durSub = _player.onDurationChanged.listen((d) {
-      duration = d;
-      onChanged?.call();
-    });
-    _doneSub = _player.onPlayerComplete.listen((_) {
-      isPlaying = false;
-      position = Duration.zero;
-      // Keep playingId/duration so the note can be scrubbed and
-      // replayed from the waveform without re-tapping play first.
-      onChanged?.call();
-    });
-  }
 
   double get progress => duration.inMilliseconds == 0
       ? 0

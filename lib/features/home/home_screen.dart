@@ -7,6 +7,7 @@ import '../chat/chat_screen.dart';
 import '../group/group_avatar.dart';
 import '../privacy/lock_screen.dart';
 import '../privacy/report_dialog.dart';
+import '../search/search_screen.dart';
 import '../status/status_screen.dart';
 import '../../core/theme.dart';
 
@@ -214,6 +215,35 @@ class _HomeScreenState extends State<HomeScreen> {
     };
     return Column(
       children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
+          child: InkWell(
+            key: const ValueKey('home-search'),
+            borderRadius: BorderRadius.circular(24),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => SearchScreen(state: state),
+              ),
+            ),
+            child: Container(
+              height: 42,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              decoration: BoxDecoration(
+                color: Theme.of(context).brightness == Brightness.dark
+                    ? const Color(0xFF1F2C34)
+                    : const Color(0xFFF0F2F5),
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.search, size: 20),
+                  const SizedBox(width: 12),
+                  Text(strings.searchChats),
+                ],
+              ),
+            ),
+          ),
+        ),
         ListTile(
           dense: true,
           leading: const CircleAvatar(

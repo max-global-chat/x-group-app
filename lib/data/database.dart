@@ -1799,16 +1799,21 @@ extension AppDatabaseMediaSync on AppDatabase {
     if (msg == null || !msg.mine) return null;
     if (target.rank <= msg.status.rank) {
       // Tick already there; still stamp first delivered/read time.
-      await _db.update(
-        'messages',
-        {
-          if (r.kind == 'delivered' && msg.deliveredAt == null)
-            'delivered_at': r.ts,
-          if (r.kind != 'delivered' && msg.readAt == null) 'read_at': r.ts,
-        },
-        where: 'id = ?',
-        whereArgs: [r.messageId],
-      );
+      final stamps = <String, Object?>{
+        if (r.kind == 'delivered' && msg.deliveredAt == null)
+          'delivered_at': r.ts,
+        if (r.kind != 'delivered' && msg.readAt == null) 'read_at': r.ts,
+        if (r.kind != 'delivered' && msg.deliveredAt == null)
+          'delivered_at': r.ts,
+      };
+      if (stamps.isNotEmpty) {
+        await _db.update(
+          'messages',
+          stamps,
+          where: 'id = ?',
+          whereArgs: [r.messageId],
+        );
+      }
       return null;
     }
     await _db.update(
