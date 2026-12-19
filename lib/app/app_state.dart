@@ -16,10 +16,16 @@ import '../data/media_store.dart';
 import '../data/models.dart';
 import '../data/permission_service.dart';
 import '../data/notification_service.dart';
+import '../data/privacy/app_lock_service.dart';
+import '../data/privacy/privacy_database.dart';
+import '../data/privacy/privacy_models.dart';
+import '../data/privacy/two_step_service.dart';
 import '../data/fcm_service.dart';
 import '../data/transport/mqtt_transport.dart';
 import '../data/transport/nostr_transport.dart';
 import '../data/transport/transports_config.dart';
+import '../data/transport/blossom_client.dart';
+import '../data/transport/media_crypto.dart';
 import '../data/transport/nostr_event.dart';
 import '../data/transport/sync_engine.dart';
 
@@ -36,10 +42,14 @@ class AppState extends ChangeNotifier {
     PermissionService? permissions,
     MediaStore? mediaStore,
     MqttTransport? mqtt,
+    AppLockService? appLock,
+    TwoStepService? twoStep,
     this.enableSync = true,
   }) : _mqttOverride = mqtt,
        permissions = permissions ?? PermissionService(),
-       mediaStore = mediaStore ?? MediaStore() {
+       mediaStore = mediaStore ?? MediaStore(),
+       appLock = appLock ?? AppLockService(),
+       twoStep = twoStep ?? TwoStepService() {
     groups = GroupService(
       db: db,
       api: api,
@@ -56,6 +66,11 @@ class AppState extends ChangeNotifier {
   final NotificationService notifications;
   final PermissionService permissions;
   final MediaStore mediaStore;
+
+  /// App lock (PIN + biometric) and two-step verification for
+  /// account actions. Secrets live in the platform keystore.
+  final AppLockService appLock;
+  final TwoStepService twoStep;
   final MqttTransport? _mqttOverride;
 
   /// Tests construct AppState without network timers.
@@ -91,6 +106,30 @@ class AppState extends ChangeNotifier {
   bool notifVibrate = true;
   bool directoryFindable = false;
   bool hideOnline = false;
+
+  /// Privacy (worker6): ghost mode hides online + typing + read
+  /// receipts together; each can also be set on its own.
+  bool ghostMode = false;
+  bool hideTyping = false;
+  bool readReceipts = true;
+  int defaultDisappearMs = 0;
+  StatusAudience statusAudience = const StatusAudience(
+    kind: StatusAudienceKind.contacts,
+  );
+  List<StatusUpdate> statusUpdates = const [];
+  List<BlockedPerson> blocked = const [];
+
+  PrivacyGate get privacyGate => PrivacyGate(
+    hidePresence: ghostMode || hideOnline,
+    hideTyping: ghostMode || hideTyping,
+    sendReadReceipts: readReceipts && !ghostMode,
+  );
+
+  /// Locked chats never appear in the main list.
+  List<Chat> get visibleChats =>
+      chats.where((c) => !c.lockedChat).toList(growable: false);
+  List<Chat> get lockedChats =>
+      chats.where((c) => c.lockedChat).toList(growable: false);
   bool enterSend = true;
   bool? hasRecoveryCode;
   String? lastBackupAt;
@@ -118,6 +157,8 @@ class AppState extends ChangeNotifier {
   FcmPushService? push;
 
   List<String> typingNames(String room) {
+    // Reciprocal: hide my typing, don't see theirs.
+    if (ghostMode || hideTyping) return const [];
     final now = DateTime.now().millisecondsSinceEpoch;
     final map = _typers[room] ?? const {};
     return map.values
@@ -128,6 +169,7 @@ class AppState extends ChangeNotifier {
   }
 
   int onlineCount(String room) {
+    if (ghostMode || hideOnline) return 0;
     final now = DateTime.now().millisecondsSinceEpoch;
     return (_online[room] ?? const {}).values
         .where((t) => now - t < 90000)
@@ -162,6 +204,23 @@ class AppState extends ChangeNotifier {
     notifVibrate = (await db.setting('notif_vibrate')) != '0';
     directoryFindable = (await db.setting('directory_findable')) == '1';
     hideOnline = (await db.setting('hide_online')) == '1';
+    ghostMode = (await db.setting('ghost_mode')) == '1';
+    hideTyping = (await db.setting('hide_typing')) == '1';
+    readReceipts = (await db.setting('read_receipts')) != '0';
+    defaultDisappearMs =
+        int.tryParse(await db.setting('default_disappear_ms') ?? '') ?? 0;
+    statusAudience = StatusAudience.decode(
+      await db.setting('status_audience'),
+    );
+    await appLock.load();
+    await twoStep.load();
+    await SecureWindow.setSecure(appLock.enabled);
+    // Status expiry cleanup on every open (24h life).
+    for (final path in await db.deleteExpiredStatus()) {
+      try {
+        await mediaStore.deleteFile(path);
+      } catch (_) {}
+    }
     enterSend = (await db.setting('enter_send')) != '0';
     lastBackupAt = await db.setting('last_backup_at');
     accountUsername = await db.setting('account_username');
@@ -198,6 +257,7 @@ class AppState extends ChangeNotifier {
         autoDownloadMedia: autoDownloadMedia,
         groupService: groups,
         crypto: crypto,
+        privacyGate: () => privacyGate,
       );
       sync!.onTyping = (room, id, name) {
         (_typers[room] ??= {})[id] = (
@@ -259,6 +319,8 @@ class AppState extends ChangeNotifier {
 
   Future<void> reloadChats() async {
     chats = await db.chats();
+    statusUpdates = await db.activeStatus();
+    blocked = await db.blockedPeople();
     notifyListeners();
     // Room interest may have changed (join/leave/mute): refresh
     // the FCM registration — deduped inside, no-op when unchanged
@@ -335,8 +397,14 @@ class AppState extends ChangeNotifier {
     Message? replyTo,
     int durationMs = 0,
     List<int> peaks = const [],
+    bool viewOnce = false,
   }) async {
     await _requireCanSend(chat);
+    if (viewOnce &&
+        !(mimeType?.startsWith('image/') == true ||
+            mimeType?.startsWith('video/') == true)) {
+      throw ArgumentError('View once works for photos and videos.');
+    }
     final id = Ids.newId('msg');
     final saved = await mediaStore.importFile(
       chatId: chat.id,
@@ -364,6 +432,7 @@ class AppState extends ChangeNotifier {
       mediaSize: size,
       durationMs: durationMs,
       peaks: peaks,
+      viewOnce: viewOnce && chat.kind != ChatKind.saved,
       replyToId: replyTo?.id,
       replyToSender: replyTo?.sender,
       replyToSnippet: replyTo == null ? null : snippetOf(replyTo),
@@ -394,6 +463,7 @@ class AppState extends ChangeNotifier {
       lastAt: now,
       createdBy: profile.displayName,
       createdAt: now,
+      disappearMs: defaultDisappearMs,
     );
     await db.upsertChat(chat);
     // Creator is first admin; meta publishes retained so joiners
@@ -546,7 +616,23 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setMediaVisibility(Chat chat, String value) async {
-    await db.upsertChat(chat.copyWith(mediaVisibility: value));
+    final fresh = await db.chat(chat.id) ?? chat;
+    await db.upsertChat(fresh.copyWith(mediaVisibility: value));
+    await reloadChats();
+  }
+
+  /// Per-chat gallery + auto-download overrides (this device).
+  Future<void> setChatAutoDownload(Chat chat, String value) async {
+    if (!const {'default', 'always', 'never'}.contains(value)) return;
+    final fresh = await db.chat(chat.id) ?? chat;
+    await db.upsertChat(fresh.copyWith(autoDownload: value));
+    await reloadChats();
+  }
+
+  Future<int> pendingForChat(String chatId) => db.pendingOutboxFor(chatId);
+
+  Future<void> retryOutbox() async {
+    await sync?.flushOutbox();
     await reloadChats();
   }
 
@@ -574,6 +660,8 @@ class AppState extends ChangeNotifier {
       code: person.code,
       peerPubkey: person.pubkey,
       lastAt: DateTime.now().millisecondsSinceEpoch,
+      disappearMs: defaultDisappearMs,
+      blocked: await db.isBlocked(pubkey: person.pubkey),
     );
     await db.upsertChat(chat);
     await reloadChats();
@@ -584,6 +672,10 @@ class AppState extends ChangeNotifier {
   Future<List<Message>> messages(String chatId) => db.messages(chatId);
 
   Future<void> _requireCanSend(Chat chat) async {
+    final fresh = await db.chat(chat.id) ?? chat;
+    if (fresh.blocked) {
+      throw StateError('You blocked this person. Unblock to message them.');
+    }
     if (chat.kind != ChatKind.group) return;
     final meta = await groups.metaFor(chat.id);
     final safety = GroupSafety.fromMeta(meta['safety']);
@@ -636,6 +728,7 @@ class AppState extends ChangeNotifier {
     // Opening a chat heals E2EE: bundle announce + keyreq for any
     // locked messages + pull (PWA onRoomSwitch parity).
     unawaited(sync?.healRoom(chatId) ?? Future.value());
+    unawaited(sync?.sendReadReceipts(chatId) ?? Future.value());
   }
 
   void closedChat(String chatId) {
@@ -677,8 +770,13 @@ class AppState extends ChangeNotifier {
   Future<List<Message>> pinned(String chatId) => db.pinnedMessages(chatId);
   Future<List<Message>> starred() => db.starredMessages();
 
-  void notifyTyping(String chatId) =>
-      unawaited(sync?.publishTyping(chatId) ?? Future.value());
+  /// Lock screen unlocked: rebuild root (overlay above routes).
+  void appUnlocked() => notifyListeners();
+
+  void notifyTyping(String chatId) {
+    if (privacyGate.hideTyping) return; // ghost mode
+    unawaited(sync?.publishTyping(chatId) ?? Future.value());
+  }
 
   /// Toggle my reaction (PWA toggleReaction semantics).
   Future<void> toggleReaction(Chat chat, Message message, String emoji) async {
@@ -802,7 +900,13 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setPrivacy({bool? findable, bool? hideOnlineValue}) async {
+  Future<void> setPrivacy({
+    bool? findable,
+    bool? hideOnlineValue,
+    bool? ghost,
+    bool? hideTypingValue,
+    bool? readReceiptsValue,
+  }) async {
     if (findable != null) {
       directoryFindable = findable;
       await db.setSetting('directory_findable', findable ? '1' : '0');
@@ -811,7 +915,341 @@ class AppState extends ChangeNotifier {
       hideOnline = hideOnlineValue;
       await db.setSetting('hide_online', hideOnlineValue ? '1' : '0');
     }
+    if (ghost != null) {
+      ghostMode = ghost;
+      await db.setSetting('ghost_mode', ghost ? '1' : '0');
+    }
+    if (hideTypingValue != null) {
+      hideTyping = hideTypingValue;
+      await db.setSetting('hide_typing', hideTypingValue ? '1' : '0');
+    }
+    if (readReceiptsValue != null) {
+      readReceipts = readReceiptsValue;
+      await db.setSetting('read_receipts', readReceiptsValue ? '1' : '0');
+    }
     notifyListeners();
+  }
+
+  Future<void> setDefaultDisappear(int ms) async {
+    if (!const {0, 86400000, 604800000, 7776000000}.contains(ms)) return;
+    defaultDisappearMs = ms;
+    await db.setSetting('default_disappear_ms', '$ms');
+    notifyListeners();
+  }
+
+  // ---- locked chats / block / report ----
+  Future<void> setChatLocked(Chat chat, bool locked) async {
+    if (locked && !appLock.hasPin) {
+      throw StateError('Set an app PIN first (Settings > Privacy).');
+    }
+    await db.setChatLocked(chat.id, locked);
+    if (locked && lastChatId == chat.id) {
+      lastChatId = null;
+      await db.setSetting('last_chat_id', null);
+    }
+    await reloadChats();
+  }
+
+  Future<void> blockChat(Chat chat) async {
+    await db.blockPerson(
+      BlockedPerson(
+        pubkey: chat.peerPubkey ?? '',
+        name: chat.title,
+        username: chat.username,
+        blockedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    await reloadChats();
+  }
+
+  Future<void> blockPerson({
+    String? pubkey,
+    String? deviceId,
+    String name = '',
+    String? username,
+  }) async {
+    await db.blockPerson(
+      BlockedPerson(
+        pubkey: pubkey ?? '',
+        deviceId: deviceId,
+        name: name,
+        username: username,
+        blockedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    await reloadChats();
+  }
+
+  Future<void> unblock(BlockedPerson person) async {
+    await db.unblockPerson(person);
+    await reloadChats();
+  }
+
+  bool isBlockedChat(Chat chat) =>
+      chat.blocked ||
+      blocked.any(
+        (b) => b.pubkey.isNotEmpty && b.pubkey == chat.peerPubkey,
+      );
+
+  /// File a report: stored on this device, optional block, and
+  /// for a group also sent E2EE into the group so admins see it.
+  /// There is no central moderation server to send it to.
+  Future<ReportRecord> report({
+    required Chat chat,
+    required String reason,
+    String details = '',
+    Message? message,
+    bool alsoBlock = false,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final record = ReportRecord(
+      id: Ids.newId('report'),
+      chatId: chat.id,
+      targetPubkey: message?.senderPubkey ?? chat.peerPubkey,
+      targetName: message?.sender ?? chat.title,
+      messageId: message?.id,
+      snippet: message == null ? '' : snippetOf(message),
+      reason: ReportRecord.reasons.contains(reason) ? reason : 'Other',
+      details: details.trim(),
+      createdAt: now,
+    );
+    await db.saveReport(record);
+    if (chat.kind == ChatKind.group && sync != null) {
+      await sync!.sendSideEvent(chat.id, 'reports', {
+        'kind': 'report',
+        'v': 1,
+        'id': 'rp_${record.id}',
+        'reportId': record.id,
+        'targetPub': record.targetPubkey ?? '',
+        'targetName': record.targetName,
+        'messageId': record.messageId ?? '',
+        'snippet': record.snippet,
+        'reason': record.reason,
+        'details': record.details,
+        'byId': identity.deviceId ?? '',
+        'byName': profile.displayName,
+        'ts': now,
+      });
+    }
+    if (alsoBlock) {
+      await blockPerson(
+        pubkey: record.targetPubkey,
+        deviceId: message?.senderId,
+        name: record.targetName,
+        username: chat.kind == ChatKind.dm ? chat.username : null,
+      );
+    }
+    notifyListeners();
+    return record;
+  }
+
+  Future<List<ReportRecord>> reports() => db.reports();
+
+  /// Disappearing timer for a DM (groups use group meta/admin).
+  /// Applied locally at once and sent E2EE so the peer's phone
+  /// applies the same timer to new messages.
+  Future<void> setDmDisappear(Chat chat, int ms) async {
+    if (!const {0, 86400000, 604800000, 7776000000}.contains(ms)) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await db.setSetting('disappear_ts:${chat.id}', '$now');
+    final fresh = await db.chat(chat.id) ?? chat;
+    await db.upsertChat(fresh.copyWith(disappearMs: ms));
+    if (sync != null && chat.kind == ChatKind.dm) {
+      await sync!.sendSideEvent(chat.id, 'privacy', {
+        'kind': 'disappear',
+        'v': 1,
+        'id': 'dp_${chat.id}_$now',
+        'ms': ms,
+        'byId': identity.deviceId ?? '',
+        'byName': profile.displayName,
+        'ts': now,
+      });
+    }
+    await reloadChats();
+  }
+
+  /// Receiver opened a view-once item: scrub this copy, tell the
+  /// sender (opened receipt), delete the file.
+  Future<void> consumeViewOnce(Message message) async {
+    final path = await db.scrubViewOnce(message.id);
+    if (path != null) {
+      try {
+        await mediaStore.deleteFile(path);
+      } catch (_) {}
+    }
+    unawaited(
+      sync?.sendViewOnceOpened(message.chatId, message.id) ?? Future.value(),
+    );
+    notifyListeners();
+  }
+
+  // ---- status ----
+  List<String> resolveStatusRooms(StatusAudience audience) {
+    final joined = chats.where(
+      (c) => !c.left && c.joinState == 'joined' && !c.blocked,
+    );
+    return switch (audience.kind) {
+      StatusAudienceKind.contacts =>
+        joined
+            .where((c) => c.kind == ChatKind.dm)
+            .map((c) => c.id)
+            .toList(),
+      StatusAudienceKind.groups =>
+        joined
+            .where((c) => c.kind == ChatKind.group)
+            .map((c) => c.id)
+            .toList(),
+      StatusAudienceKind.custom =>
+        audience.roomIds
+            .where((id) => joined.any((c) => c.id == id))
+            .toList(),
+    };
+  }
+
+  Future<void> setStatusAudience(StatusAudience audience) async {
+    statusAudience = audience;
+    await db.setSetting('status_audience', jsonEncode(audience.toJson()));
+    notifyListeners();
+  }
+
+  /// Post a 24h status. [mediaData] is a compressed image data
+  /// URL; it travels only inside each room's Signal envelope.
+  Future<StatusUpdate> postStatus({
+    String text = '',
+    int bgColor = 0xFF075E54,
+    int theme = 0,
+    String kind = 'text',
+    String? mediaData,
+    String? mediaPath,
+    List<int>? mediaBytes,
+    int durationMs = 0,
+    StatusAudience? audience,
+  }) async {
+    final aud = audience ?? statusAudience;
+    final rooms = resolveStatusRooms(aud);
+    if (rooms.isEmpty) {
+      throw StateError(
+        aud.kind == StatusAudienceKind.groups
+            ? 'Join a group first, or pick another audience.'
+            : 'No chats to share with yet. Message someone first, '
+                  'or pick another audience.',
+      );
+    }
+    if (kind == 'text' && text.trim().isEmpty) {
+      throw ArgumentError('Write something or add a photo.');
+    }
+    if (mediaData != null && mediaData.length > 900000) {
+      throw ArgumentError('That file is too large for Status.');
+    }
+    // Video: AES-GCM encrypt, upload ciphertext to Blossom; the
+    // key travels only inside each room's Signal envelope.
+    String? mediaUrl;
+    EncryptedMedia? enc;
+    if (kind == 'video') {
+      if (mediaBytes == null || mediaBytes.isEmpty) {
+        throw ArgumentError('Pick a video first.');
+      }
+      if (mediaBytes.length > 25 * 1024 * 1024) {
+        throw ArgumentError('Video status is limited to 25 MB.');
+      }
+      enc = await MediaCrypto.encrypt(mediaBytes);
+      mediaUrl = await BlossomClient().uploadBytes(
+        bytes: enc.bytes,
+        secret: identity.secret,
+        contentType: 'application/octet-stream',
+      );
+      if (mediaUrl == null) {
+        throw StateError(
+          'Video upload failed. Check your connection and retry.',
+        );
+      }
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final status = StatusUpdate(
+      id: Ids.newId('status'),
+      authorPubkey: identity.publicKeyHex ?? '',
+      authorId: identity.deviceId ?? '',
+      authorName: profile.displayName,
+      kind: kind,
+      body: text.trim().length > 700
+          ? text.trim().substring(0, 700)
+          : text.trim(),
+      bgColor: bgColor,
+      theme: theme.clamp(0, 7),
+      mediaPath: mediaPath,
+      mediaData: mediaData,
+      mediaUrl: mediaUrl,
+      mediaKey: enc?.keyB64,
+      mediaIv: enc?.ivB64,
+      mediaTag: enc?.tagB64,
+      mediaHash: enc?.hashHex,
+      durationMs: durationMs,
+      createdAt: now,
+      expiresAt: now + StatusUpdate.lifetimeMs,
+      mine: true,
+      audience: StatusAudience(kind: aud.kind, roomIds: rooms),
+      roomId: rooms.first,
+    );
+    await db.saveStatus(status);
+    await setStatusAudience(aud);
+    if (sync != null) {
+      for (final room in rooms) {
+        await sync!.sendSideEvent(
+          room,
+          'status',
+          sync!.statusEventFor(status, room),
+        );
+      }
+    }
+    await reloadChats();
+    return status;
+  }
+
+  Future<void> deleteStatus(StatusUpdate status) async {
+    await db.deleteStatus(status.id);
+    if (status.mediaPath != null) {
+      try {
+        await mediaStore.deleteFile(status.mediaPath!);
+      } catch (_) {}
+    }
+    await reloadChats();
+  }
+
+  /// Mark viewed + (unless ghost/receipts off) tell the author.
+  Future<void> viewStatus(StatusUpdate status) async {
+    if (status.mine || status.viewed) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await db.markStatusViewed(status.id, now);
+    if (sync != null && privacyGate.sendReadReceipts) {
+      await sync!.sendSideEvent(status.roomId, 'status', {
+        'kind': 'status-view',
+        'v': 1,
+        'id': 'sv_${status.id}',
+        'statusId': status.id,
+        'viewerPub': identity.publicKeyHex ?? '',
+        'byId': identity.deviceId ?? '',
+        'byName': profile.displayName,
+        'ts': now,
+      });
+    }
+    await reloadChats();
+  }
+
+  Future<List<StatusView>> statusViews(StatusUpdate status) =>
+      db.statusViews(status.id);
+
+  /// Reply to a status: a normal E2EE DM to its author quoting it.
+  Future<Chat> replyToStatus(StatusUpdate status, String text) async {
+    final chat = await openDm(
+      Person(pubkey: status.authorPubkey, name: status.authorName),
+    );
+    final quote = status.body.isNotEmpty
+        ? status.body
+        : status.isImage
+        ? '📷 Photo status'
+        : 'Status';
+    await sendText(chat, '↩ Status: $quote\n${text.trim()}');
+    return chat;
   }
 
   Future<void> setEnterSend(bool v) async {

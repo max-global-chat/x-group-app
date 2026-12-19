@@ -138,6 +138,7 @@ abstract final class Envelope {
         'snippet': message.replyToSnippet ?? '',
       },
     'expiresAt': ?message.expiresAt,
+    if (message.viewOnce) 'viewOnce': 1,
   };
 
   /// Poll object, PWA createPoll shape.
@@ -322,6 +323,7 @@ abstract final class Envelope {
         replyToSender: _replyField(raw, 'sender'),
         replyToSnippet: _replyField(raw, 'snippet'),
         expiresAt: _validExpiresAt(raw['expiresAt'], ts),
+        viewOnce: raw['viewOnce'] == 1 && isMedia,
         poll: type == 'poll' ? PollData.fromWire(raw) : null,
       ),
       ownEcho: own,

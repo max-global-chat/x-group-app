@@ -10,6 +10,8 @@ import '../media_store.dart';
 import '../notification_service.dart';
 import '../crypto/signal_crypto.dart';
 import '../group_service.dart';
+import '../privacy/privacy_database.dart';
+import '../privacy/privacy_models.dart';
 import 'blossom_client.dart';
 import 'envelope.dart';
 import 'media_crypto.dart';
@@ -54,6 +56,7 @@ class SyncEngine {
     this.autoDownloadMedia = true,
     CryptoService? crypto,
     GroupService? groupService,
+    this.privacyGate,
   }) : mediaStore = mediaStore ?? MediaStore(),
        blossom = blossom ?? BlossomClient(),
        crypto = crypto ?? SignalCrypto(db: db, identity: identity) {
@@ -91,6 +94,11 @@ class SyncEngine {
   final String? Function()? openChatId;
   bool showPreview;
   bool autoDownloadMedia;
+
+  /// Ghost mode / hide-online / receipts toggles, read live from
+  /// AppState on every publish so a toggle takes effect at once.
+  final PrivacyGate Function()? privacyGate;
+  PrivacyGate get gate => privacyGate?.call() ?? PrivacyGate.open;
 
   /// Ephemeral awareness (slice 6): typing/presence/profile are
   /// public metadata like the PWA — never message content.
@@ -244,9 +252,11 @@ class SyncEngine {
       await nostr?.subscribeRooms(rooms);
       await flushSideEvents();
       for (final room in rooms) {
-        await groups.publishPresence(room);
+        // Ghost mode / hide-online: no presence publish at all.
+        if (!gate.hidePresence) await groups.publishPresence(room);
         await publishProfile(room);
       }
+      await _republishOwnStatus();
       for (final room in rooms.where(Rooms.isGroup)) {
         final chat = await db.chat(room);
         if (chat?.joinState == 'waiting') {
@@ -269,6 +279,7 @@ class SyncEngine {
   /// time by the sender; pre-timer messages never expire).
   Future<void> sweepExpired() async {
     final paths = await db.deleteExpired();
+    paths.addAll(await db.deleteExpiredStatus());
     for (final path in paths) {
       try {
         await File(path).delete();
@@ -305,6 +316,19 @@ class SyncEngine {
       final ok = await _publish(message);
       if (ok) {
         await db.completeOutbox(messageId);
+        if (message.viewOnce) {
+          // Sender copy burns once delivered (WhatsApp parity):
+          // placeholder + opened state remain, media is gone.
+          final path = await db.scrubViewOnce(
+            messageId,
+            markOpened: false,
+          );
+          if (path != null) {
+            try {
+              await File(path).delete();
+            } catch (_) {}
+          }
+        }
         changed = true;
       } else {
         await db.failOutbox(messageId, now);
@@ -528,12 +552,19 @@ class SyncEngine {
       case 'deletes':
         if (Rooms.isGroup(room)) await _ingestDelete(room, object);
       case 'presence':
+        if (await db.isBlocked(
+          pubkey: object['pub'] as String?,
+          deviceId: object['id'] as String?,
+        )) {
+          return;
+        }
         await groups.ingestPresence(room, object);
         final pid = object['id'];
         if (pid is String && pid != _deviceId) {
           onPresence?.call(room, pid, (object['name'] as String?) ?? '');
         }
       case 'typing':
+        if (await db.isBlocked(deviceId: object['id'] as String?)) return;
         final tid = object['id'];
         if (tid is String && tid.isNotEmpty && tid != _deviceId) {
           onTyping?.call(room, tid, (object['name'] as String?) ?? 'Someone');
@@ -544,6 +575,10 @@ class SyncEngine {
       case 'edits':
       case 'pins':
       case 'votes':
+      case 'receipts':
+      case 'status':
+      case 'privacy':
+      case 'reports':
         await _ingestSideEvent(room, channel, object);
       case 'messages':
         final chat = await db.chat(room);
@@ -762,6 +797,12 @@ class SyncEngine {
     if (ts is! num) return;
     final age = DateTime.now().millisecondsSinceEpoch - ts.toInt();
     if (age < -3600000 || age >= 86400000) return;
+    if (await db.isBlocked(
+      pubkey: from,
+      deviceId: hello['fromId'] as String?,
+    )) {
+      return; // blocked: no room, no hello reply, nothing
+    }
     final existing = await db.chat(room);
     if (existing == null) {
       final name = (hello['name'] as String?)?.trim();
@@ -878,6 +919,7 @@ class SyncEngine {
           replyToId: inbound.message.replyToId,
           replyToSender: inbound.message.replyToSender,
           replyToSnippet: inbound.message.replyToSnippet,
+          viewOnce: inbound.message.viewOnce,
         ),
       );
       changed = true;
@@ -915,6 +957,14 @@ class SyncEngine {
     }
     final existingChat = await db.chat(room);
     if (existingChat != null && existingChat.left) return false;
+    // Blocked sender: drop silently (no row, no unread, no
+    // notification, no receipt) in DMs and groups alike.
+    if (await db.isBlocked(
+      pubkey: message.senderPubkey,
+      deviceId: message.senderId,
+    )) {
+      return false;
+    }
     final isOpen = openChatId?.call() == room;
     final inserted = await db.insertIncoming(message, countUnread: !isOpen);
     if (!inserted) return false;
@@ -931,20 +981,36 @@ class SyncEngine {
       );
     }
     await groups.applyPendingDelete(room, message.id);
-    if (message.hasMedia && autoDownloadMedia) {
+    final autoDl = switch (existingChat?.autoDownload) {
+      'always' => true,
+      'never' => false,
+      _ => autoDownloadMedia,
+    };
+    if (message.hasMedia && autoDl && !message.viewOnce) {
+      unawaited(_saveInboundMedia(message));
+    } else if (message.hasMedia && message.viewOnce) {
+      // View-once always downloads to app-private storage so it
+      // can be opened once; scrubbed right after viewing.
       unawaited(_saveInboundMedia(message));
     }
     final chat = await db.chat(room);
     if (!isOpen && chat != null && !chat.muted) {
+      // Locked chats + view-once never preview content.
+      final generic = chat.lockedChat || message.viewOnce;
       await notifications.showMessage(
         chatId: room,
-        title: chat.kind == ChatKind.dm
+        title: generic
+            ? 'X Group'
+            : chat.kind == ChatKind.dm
             ? message.sender
             : '${chat.title} · ${message.sender}',
-        body: message.locked ? 'New message' : message.body,
-        showPreview: showPreview && !message.locked,
+        body: message.locked || generic ? 'New message' : message.body,
+        showPreview: showPreview && !message.locked && !generic,
         badgeCount: await db.totalUnread(),
       );
+    }
+    if (!message.locked && gate.sendDeliveredReceipts) {
+      unawaited(_sendReceipt(room, message.id, 'delivered'));
     }
     return true;
   }
@@ -956,6 +1022,7 @@ class SyncEngine {
 
   /// Typing indicator (PWA {id,name,ts}, throttled 2s, QoS0).
   Future<void> publishTyping(String room) async {
+    if (gate.hideTyping) return; // ghost mode
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastTypingAt < 2000) return;
     _lastTypingAt = now;
@@ -1078,6 +1145,12 @@ class SyncEngine {
       if (decrypted['id'] != object['id']) return;
       inner = decrypted;
     } else {
+      // Privacy/Status side events are E2EE-only, always: a
+      // plaintext receipt/status/report is never accepted.
+      if (const {'receipts', 'status', 'privacy', 'reports'}
+          .contains(channel)) {
+        return;
+      }
       // Plaintext side event: only in non-E2EE rooms (legacy PWA).
       final meta = await db.groupMetaJson(room);
       if (meta?['e2ee'] == true) return;
@@ -1094,6 +1167,11 @@ class SyncEngine {
   }) async {
     if (channel == 'votes') {
       await _applyVote(room, e, mine: mine);
+      return;
+    }
+    if (const {'receipts', 'status', 'privacy', 'reports'}
+        .contains(channel)) {
+      await _applyPrivacyEvent(room, channel, e, mine: mine);
       return;
     }
     final targetId = e['targetId'];
@@ -1151,6 +1229,307 @@ class SyncEngine {
         final kind = e['kind'];
         if (kind != 'pin' && kind != 'unpin') return;
         await db.applyPin(targetId, kind == 'pin', ts);
+    }
+  }
+
+
+  // ---- privacy/status side events (worker6) ----
+  // Wire shapes (all inside the Signal envelope):
+  //  receipts: {kind:delivered|read|viewonce-opened, targetId,
+  //             byId, byName, ts}
+  //  status:   {kind:status, statusId, statusKind:text|image,
+  //             text, bg, data?(dataUrl), authorPub, byId,
+  //             byName, ts, expiresAt}
+  //           {kind:status-view, statusId, byId, byName,
+  //             viewerPub, ts}
+  //  privacy:  {kind:disappear, ms, byId, ts}
+  //  reports:  {kind:report, reportId, targetPub, targetName,
+  //             messageId?, snippet, reason, details, byId, ts}
+
+  Future<void> _sendReceipt(String room, String targetId, String kind) async {
+    if (!Rooms.isValid(room)) return;
+    await sendSideEvent(room, 'receipts', {
+      'kind': kind,
+      'v': 1,
+      'id': 'rc_${targetId}_$kind',
+      'targetId': targetId,
+      'byId': _deviceId,
+      'byName': profile().displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  /// Read receipts for everything inbound in [room] (chat opened).
+  /// No-op in ghost mode / receipts off — the sender keeps the
+  /// delivered tick only, exactly like WhatsApp.
+  Future<void> sendReadReceipts(String room) async {
+    if (!gate.sendReadReceipts || !Rooms.isValid(room)) return;
+    final chat = await db.chat(room);
+    if (chat == null || chat.blocked) return;
+    for (final m in await db.unreadInbound(room)) {
+      await _sendReceipt(room, m.id, 'read');
+    }
+  }
+
+  Future<void> sendViewOnceOpened(String room, String targetId) =>
+      _sendReceipt(room, targetId, 'viewonce-opened');
+
+  int _lastStatusRepublishAt = 0;
+
+  /// Own unexpired status is re-sent to its audience rooms every
+  /// ~10 min while syncing: side events have no server store, so
+  /// a contact who was offline at post time still receives it
+  /// within its 24h life. Receivers dedupe by status id.
+  Future<void> _republishOwnStatus() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastStatusRepublishAt < 10 * 60 * 1000) return;
+    final own = (await db.activeStatus(nowMs: now))
+        .where((s) => s.mine)
+        .toList();
+    if (own.isEmpty) return;
+    _lastStatusRepublishAt = now;
+    for (final status in own) {
+      for (final room in status.audience.roomIds) {
+        if (!Rooms.isValid(room)) continue;
+        final chat = await db.chat(room);
+        if (chat == null || chat.left || chat.blocked) continue;
+        await sendSideEvent(room, 'status', statusEventFor(status, room));
+      }
+    }
+  }
+
+  /// Wire object for one status update into one room. The event
+  /// id is per-room (side_outbox PK) while statusId dedupes.
+  Map<String, dynamic> statusEventFor(StatusUpdate status, String room) => {
+    'kind': 'status',
+    'v': 1,
+    'id': 'st_${status.id}_$room',
+    'statusId': status.id,
+    'statusKind': status.kind,
+    'text': status.body,
+    'bg': status.bgColor,
+    'theme': status.theme,
+    if (status.mediaData != null) 'data': status.mediaData,
+    if (status.mediaUrl != null) 'url': status.mediaUrl,
+    if (status.mediaKey != null) 'mediaKey': status.mediaKey,
+    if (status.mediaIv != null) 'mediaIv': status.mediaIv,
+    if (status.mediaTag != null) 'mediaTag': status.mediaTag,
+    if (status.mediaHash != null) 'mediaHash': status.mediaHash,
+    if (status.durationMs > 0) 'durationMs': status.durationMs,
+    'authorPub': _pubkey,
+    'byId': _deviceId,
+    'byName': profile().displayName,
+    'ts': status.createdAt,
+    'expiresAt': status.expiresAt,
+  };
+
+  Future<void> _applyPrivacyEvent(
+    String room,
+    String channel,
+    Map<String, dynamic> e, {
+    required bool mine,
+  }) async {
+    final byId = e['byId'];
+    if (byId is! String || byId.isEmpty || byId.length > 128) return;
+    final ts = e['ts'] is num
+        ? (e['ts'] as num).toInt()
+        : DateTime.now().millisecondsSinceEpoch;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    // Hostile clock guard for every privacy event.
+    if (ts > now + 3600000 || ts < now - 8 * 24 * 3600000) return;
+    switch (channel) {
+      case 'receipts':
+        if (mine) return;
+        final targetId = e['targetId'];
+        if (targetId is! String || targetId.length > 128) return;
+        switch (e['kind']) {
+          case 'delivered':
+          case 'read':
+            await db.applyReceipt(
+              chatId: room,
+              messageId: targetId,
+              byId: byId,
+              kind: e['kind'] as String,
+              ts: ts,
+            );
+          case 'viewonce-opened':
+            final target = await db.messageById(targetId);
+            if (target != null && target.mine && target.viewOnce) {
+              await db.markViewOnceOpened(targetId);
+            }
+        }
+      case 'status':
+        if (e['kind'] == 'status-view') {
+          if (mine) return;
+          final statusId = e['statusId'];
+          final viewerPub = e['viewerPub'];
+          if (statusId is! String || viewerPub is! String) return;
+          final own = await db.statusById(statusId);
+          if (own == null || !own.mine) return;
+          await db.recordStatusView(
+            StatusView(
+              statusId: statusId,
+              viewerPubkey: viewerPub,
+              viewerName: ((e['byName'] as String?) ?? 'Someone'),
+              viewedAt: ts,
+            ),
+          );
+          return;
+        }
+        if (mine || e['kind'] != 'status') return;
+        final statusId = e['statusId'];
+        final authorPub = e['authorPub'];
+        if (statusId is! String || statusId.isEmpty || statusId.length > 128) {
+          return;
+        }
+        if (authorPub is! String ||
+            !RegExp(r'^[0-9a-f]{64}$').hasMatch(authorPub) ||
+            authorPub == _pubkey) {
+          return;
+        }
+        final expiresAt = e['expiresAt'] is num
+            ? (e['expiresAt'] as num).toInt()
+            : ts + StatusUpdate.lifetimeMs;
+        // 24h life, enforced on receipt whatever the sender claims.
+        if (expiresAt <= now || expiresAt > ts + StatusUpdate.lifetimeMs + 3600000) {
+          return;
+        }
+        if (await db.isBlocked(pubkey: authorPub, deviceId: byId)) return;
+        if (await db.statusById(statusId) != null) return; // dedupe
+        final kind = const {'image', 'video', 'audio'}.contains(
+              e['statusKind'],
+            )
+            ? e['statusKind'] as String
+            : 'text';
+        var text = (e['text'] as String?) ?? '';
+        if (text.length > 700) text = text.substring(0, 700);
+        if (kind == 'text' && text.trim().isEmpty) return;
+        final data = e['data'];
+        String? mediaData;
+        String? mediaUrl;
+        if (kind == 'image' || kind == 'audio') {
+          // Inline photo/voice inside the E2EE envelope, capped.
+          final prefix = kind == 'image' ? 'data:image/' : 'data:audio/';
+          if (data is! String ||
+              !data.startsWith(prefix) ||
+              data.length > 900000) {
+            return;
+          }
+          mediaData = data;
+        } else if (kind == 'video') {
+          // Hosted ciphertext (Blossom) + key inside envelope.
+          final url = e['url'];
+          if (url is! String ||
+              !url.startsWith('https://') ||
+              url.length > 500 ||
+              e['mediaKey'] is! String) {
+            return;
+          }
+          mediaUrl = url;
+        }
+        var status = StatusUpdate(
+          id: statusId,
+          authorPubkey: authorPub,
+          authorId: byId,
+          authorName: ((e['byName'] as String?) ?? 'X Group user'),
+          kind: kind,
+          body: text,
+          bgColor: e['bg'] is num ? (e['bg'] as num).toInt() : 0xFF075E54,
+          theme: e['theme'] is num
+              ? (e['theme'] as num).toInt().clamp(0, 7)
+              : 0,
+          mediaData: mediaData,
+          mediaUrl: mediaUrl,
+          mediaKey: e['mediaKey'] as String?,
+          mediaIv: e['mediaIv'] as String?,
+          mediaTag: e['mediaTag'] as String?,
+          mediaHash: e['mediaHash'] as String?,
+          durationMs: e['durationMs'] is num
+              ? (e['durationMs'] as num).toInt().clamp(0, 3600000)
+              : 0,
+          createdAt: ts,
+          expiresAt: expiresAt,
+          roomId: room,
+        );
+        await db.saveStatus(status);
+        try {
+          File? saved;
+          if (mediaData != null) {
+            saved = await mediaStore.saveDataUrl(
+              chatId: 'status',
+              messageId: statusId,
+              fileName: kind == 'audio' ? 'status.m4a' : 'status.jpg',
+              dataUrl: mediaData,
+            );
+          } else if (mediaUrl != null) {
+            var bytes = await blossom.download(mediaUrl);
+            if (bytes != null && status.mediaKey != null) {
+              bytes = await MediaCrypto.decrypt(
+                bytes,
+                keyB64: status.mediaKey!,
+                ivB64: status.mediaIv ?? '',
+                hashHex: status.mediaHash,
+              );
+            }
+            if (bytes != null) {
+              saved = await mediaStore.saveBytes(
+                chatId: 'status',
+                messageId: statusId,
+                fileName: 'status.mp4',
+                bytes: bytes,
+              );
+            }
+          }
+          if (saved != null) {
+            status = status.copyWith(
+              mediaPath: saved.path,
+              clearMediaData: true,
+            );
+            await db.updateStatusMedia(status);
+          }
+        } catch (_) {
+          // Delivery copy kept; viewer offers retry via re-open.
+        }
+      case 'privacy':
+        if (mine || e['kind'] != 'disappear') return;
+        final ms = e['ms'] is num ? (e['ms'] as num).toInt() : -1;
+        if (!const {0, 86400000, 604800000, 7776000000}.contains(ms)) return;
+        final lastTs =
+            int.tryParse(await db.setting('disappear_ts:$room') ?? '') ?? 0;
+        if (ts <= lastTs) return;
+        final chat = await db.chat(room);
+        if (chat == null || chat.kind != ChatKind.dm) return;
+        await db.setSetting('disappear_ts:$room', '$ts');
+        await db.upsertChat(chat.copyWith(disappearMs: ms));
+      case 'reports':
+        if (mine || e['kind'] != 'report') return;
+        final reportId = e['reportId'];
+        if (reportId is! String || reportId.length > 128) return;
+        String clean(Object? v, int max) {
+          final t = (v as String?) ?? '';
+          return t.length > max ? t.substring(0, max) : t;
+        }
+
+        await db.saveReport(
+          ReportRecord(
+            id: reportId,
+            chatId: room,
+            targetPubkey: clean(e['targetPub'], 64).isEmpty
+                ? null
+                : clean(e['targetPub'], 64),
+            targetName: clean(e['targetName'], 60),
+            messageId: clean(e['messageId'], 128).isEmpty
+                ? null
+                : clean(e['messageId'], 128),
+            snippet: clean(e['snippet'], 240),
+            reason: ReportRecord.reasons.contains(e['reason'])
+                ? e['reason'] as String
+                : 'Other',
+            details: clean(e['details'], 500),
+            createdAt: ts,
+            incoming: true,
+          ),
+        );
     }
   }
 

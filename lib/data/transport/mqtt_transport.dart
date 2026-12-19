@@ -56,6 +56,11 @@ const mqttChannels = [
   'keydist',
   'keyreq',
   'hello',
+  // Privacy/Status (worker6): all E2EE side events.
+  'receipts',
+  'status',
+  'privacy',
+  'reports',
 ];
 
 class MqttClientTransport implements MqttTransport {

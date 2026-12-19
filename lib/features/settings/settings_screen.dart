@@ -9,6 +9,7 @@ import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/permission_service.dart';
 import '../auth/sign_in_screen.dart';
+import '../privacy/privacy_settings_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key, required this.state});
@@ -686,33 +687,24 @@ class _PrivacySection extends StatelessWidget {
   const _PrivacySection({required this.state});
   final AppState state;
   @override
-  Widget build(BuildContext context) => ExpansionTile(
+  Widget build(BuildContext context) => ListTile(
     leading: const Icon(Icons.privacy_tip),
     title: Text(state.strings.privacy),
-    subtitle: const Text('You choose who can find and message you'),
-    children: [
-      SwitchListTile(
-        title: const Text('Findable in people search'),
-        subtitle: const Text(
-          'Off by default. People with your @username or invite '
-          'link can still message you.',
-        ),
-        value: state.directoryFindable,
-        onChanged: (v) => state.setPrivacy(findable: v),
+    subtitle: Text(
+      [
+        if (state.appLock.enabled) 'App lock on',
+        if (state.ghostMode) 'Ghost mode on',
+        if (state.lockedChats.isNotEmpty)
+          '${state.lockedChats.length} locked chats',
+        if (!state.appLock.enabled && !state.ghostMode)
+          'App lock, ghost mode, blocked, two-step',
+      ].join(' · '),
+    ),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: () => Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PrivacySettingsScreen(state: state),
       ),
-      SwitchListTile(
-        title: const Text('Hide online status'),
-        value: state.hideOnline,
-        onChanged: (v) => state.setPrivacy(hideOnlineValue: v),
-      ),
-      const ListTile(
-        leading: Icon(Icons.lock),
-        title: Text('End-to-end encrypted'),
-        subtitle: Text(
-          'Messages and media are encrypted on this phone. '
-          'The server cannot read them.',
-        ),
-      ),
-    ],
+    ),
   );
 }

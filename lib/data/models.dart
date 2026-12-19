@@ -25,6 +25,9 @@ class Chat {
     this.mediaVisibility = 'default',
     this.left = false,
     this.joinState = 'joined',
+    this.lockedChat = false,
+    this.blocked = false,
+    this.autoDownload = 'default',
   });
 
   final String id;
@@ -53,6 +56,17 @@ class Chat {
   final bool left;
   final String joinState;
 
+  /// Locked-chats folder (this device only): hidden from the
+  /// main list + search, generic notifications, PIN/biometric
+  /// to open the folder. [blocked] mirrors blocked_people for a
+  /// DM peer so send/receive gates are one row read.
+  final bool lockedChat;
+  final bool blocked;
+
+  /// Per-chat media auto-download override:
+  /// default (app setting) | always | never.
+  final String autoDownload;
+
   Map<String, Object?> toMap() => {
     'id': id,
     'kind': kind.name,
@@ -73,6 +87,9 @@ class Chat {
     'media_visibility': mediaVisibility,
     'left_group': left ? 1 : 0,
     'join_state': joinState,
+    'locked_chat': lockedChat ? 1 : 0,
+    'blocked': blocked ? 1 : 0,
+    'auto_download': autoDownload,
   };
 
   factory Chat.fromMap(Map<String, Object?> m) => Chat(
@@ -95,6 +112,9 @@ class Chat {
     mediaVisibility: (m['media_visibility'] as String?) ?? 'default',
     left: ((m['left_group'] as int?) ?? 0) == 1,
     joinState: (m['join_state'] as String?) ?? 'joined',
+    lockedChat: ((m['locked_chat'] as int?) ?? 0) == 1,
+    blocked: ((m['blocked'] as int?) ?? 0) == 1,
+    autoDownload: (m['auto_download'] as String?) ?? 'default',
   );
 
   Chat copyWith({
@@ -114,6 +134,9 @@ class Chat {
     String? mediaVisibility,
     bool? left,
     String? joinState,
+    bool? lockedChat,
+    bool? blocked,
+    String? autoDownload,
   }) => Chat(
     id: id,
     kind: kind,
@@ -134,6 +157,9 @@ class Chat {
     mediaVisibility: mediaVisibility ?? this.mediaVisibility,
     left: left ?? this.left,
     joinState: joinState ?? this.joinState,
+    lockedChat: lockedChat ?? this.lockedChat,
+    blocked: blocked ?? this.blocked,
+    autoDownload: autoDownload ?? this.autoDownload,
   );
 }
 
@@ -174,6 +200,10 @@ class Message {
     this.mediaTag,
     this.mediaHash,
     this.poll,
+    this.viewOnce = false,
+    this.viewOnceOpened = false,
+    this.deliveredAt,
+    this.readAt,
   });
 
   final String id; // client UUID = idempotency key
@@ -237,6 +267,20 @@ class Message {
   final String? mediaTag;
   final String? mediaHash;
   final PollData? poll;
+
+  /// View-once media: receiver may open it once, then the copy
+  /// on their phone is scrubbed; the sender's copy is scrubbed
+  /// once delivery is confirmed and [viewOnceOpened] flips when
+  /// the receiver's opened-receipt arrives. Honest limit: a
+  /// modified client / another camera can still capture it.
+  final bool viewOnce;
+  final bool viewOnceOpened;
+
+  /// Receipts for MY messages (null = not yet / receipts off on
+  /// the other side). Group receipts keep the latest reporter;
+  /// per-person detail lives in message_receipts.
+  final int? deliveredAt;
+  final int? readAt;
   bool get isPoll => poll != null;
   bool get isVoice =>
       (mediaType?.startsWith('audio/') ?? false) || durationMs > 0;
@@ -286,6 +330,10 @@ class Message {
     'media_tag': mediaTag,
     'media_hash': mediaHash,
     'poll_json': poll == null ? null : jsonEncode(poll!.toJson()),
+    'view_once': viewOnce ? 1 : 0,
+    'view_once_opened': viewOnceOpened ? 1 : 0,
+    'delivered_at': deliveredAt,
+    'read_at': readAt,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -328,6 +376,10 @@ class Message {
     mediaTag: m['media_tag'] as String?,
     mediaHash: m['media_hash'] as String?,
     poll: PollData.fromStored(m['poll_json'] as String?),
+    viewOnce: ((m['view_once'] as int?) ?? 0) == 1,
+    viewOnceOpened: ((m['view_once_opened'] as int?) ?? 0) == 1,
+    deliveredAt: m['delivered_at'] as int?,
+    readAt: m['read_at'] as int?,
   );
 
   Message copyWith({
@@ -342,6 +394,9 @@ class Message {
     int? editedTs,
     PollData? poll,
     String? sender,
+    bool? viewOnceOpened,
+    int? deliveredAt,
+    int? readAt,
   }) => Message(
     id: id,
     chatId: chatId,
@@ -378,6 +433,10 @@ class Message {
     mediaTag: clearDelivery ? null : mediaTag,
     mediaHash: clearDelivery ? null : mediaHash,
     poll: poll ?? this.poll,
+    viewOnce: viewOnce,
+    viewOnceOpened: viewOnceOpened ?? this.viewOnceOpened,
+    deliveredAt: deliveredAt ?? this.deliveredAt,
+    readAt: readAt ?? this.readAt,
   );
 }
 

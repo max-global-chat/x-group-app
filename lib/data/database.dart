@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import 'group_meta.dart';
+import 'privacy/privacy_database.dart';
 import 'models.dart';
 
 /// Local-first SQLite store. Chats/messages live on the phone until the
@@ -12,7 +13,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 7;
+  static const _version = 8;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -111,6 +112,25 @@ class AppDatabase {
           await addColumn('messages', 'poll_json TEXT');
           await _createPollTables(db);
         }
+        if (oldVersion < 8) {
+          // Privacy/Status (worker6): locked/blocked chats,
+          // view-once + receipts on messages, own tables.
+          await addColumn('chats', 'locked_chat INTEGER NOT NULL DEFAULT 0');
+          await addColumn('chats', 'blocked INTEGER NOT NULL DEFAULT 0');
+          await addColumn(
+            'chats',
+            "auto_download TEXT NOT NULL DEFAULT 'default'",
+          );
+          for (final col in [
+            'view_once INTEGER NOT NULL DEFAULT 0',
+            'view_once_opened INTEGER NOT NULL DEFAULT 0',
+            'delivered_at INTEGER',
+            'read_at INTEGER',
+          ]) {
+            await addColumn('messages', col);
+          }
+          await createPrivacyTables(db);
+        }
         if (oldVersion < 6) {
           for (final col in [
             'reply_to_id TEXT',
@@ -147,7 +167,10 @@ class AppDatabase {
             favorite INTEGER NOT NULL DEFAULT 0,
             media_visibility TEXT NOT NULL DEFAULT 'default',
             left_group INTEGER NOT NULL DEFAULT 0,
-            join_state TEXT NOT NULL DEFAULT 'joined')''');
+            join_state TEXT NOT NULL DEFAULT 'joined',
+            locked_chat INTEGER NOT NULL DEFAULT 0,
+            blocked INTEGER NOT NULL DEFAULT 0,
+            auto_download TEXT NOT NULL DEFAULT 'default')''');
         batch.execute('''
           CREATE TABLE messages(
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -164,7 +187,9 @@ class AppDatabase {
             pinned_ts INTEGER NOT NULL DEFAULT 0,
             duration_ms INTEGER NOT NULL DEFAULT 0, peaks TEXT,
             media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT,
-            poll_json TEXT)''');
+            poll_json TEXT, view_once INTEGER NOT NULL DEFAULT 0,
+            view_once_opened INTEGER NOT NULL DEFAULT 0,
+            delivered_at INTEGER, read_at INTEGER)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -185,6 +210,7 @@ class AppDatabase {
         await _createGroupTables(db);
         await _createSlice6Tables(db);
         await _createPollTables(db);
+        await createPrivacyTables(db);
       },
     );
     return AppDatabase(db);
@@ -598,6 +624,7 @@ class AppDatabase {
           'media_hash': null,
           'pinned': 0,
           'starred': 0,
+          'view_once_opened': 1,
         },
         where: 'id = ?',
         whereArgs: [messageId],
@@ -642,6 +669,8 @@ class AppDatabase {
         'reactions',
         'side_outbox',
         'poll_votes',
+        'reports',
+        'message_receipts',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -1013,6 +1042,7 @@ extension AppDatabaseE2ee on AppDatabase {
           'reply_to_sender': message.replyToSender,
           'reply_to_snippet': message.replyToSnippet,
           'duration_ms': message.durationMs,
+          'view_once': message.viewOnce ? 1 : 0,
           'poll_json': message.poll == null
               ? null
               : jsonEncode(message.poll!.toJson()),

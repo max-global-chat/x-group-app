@@ -65,6 +65,10 @@ const nostrChannelFor = {
   'keydist': 'keydist',
   'keyreq': 'keyreq',
   'dmhello': 'dmhello',
+  'receipts': 'receipts',
+  'status': 'status',
+  'privacy': 'privacy',
+  'reports': 'reports',
 };
 final nativeChannelFor = {
   for (final e in nostrChannelFor.entries) e.value: e.key,
