@@ -70,8 +70,7 @@ class _Root extends StatefulWidget {
   State<_Root> createState() => _RootState();
 }
 
-class _RootState extends State<_Root>
-    with WidgetsBindingObserver {
+class _RootState extends State<_Root> with WidgetsBindingObserver {
   bool _splashDone = false;
   bool _restored = false;
   bool? _needsPermissions;
@@ -350,7 +349,7 @@ class _RootState extends State<_Root>
             : FloatingActionButton(
                 onPressed: _newChatSheet,
                 tooltip: widget.state.strings.newGroupOrJoin,
-                child: const Icon(Icons.add),
+                child: const Icon(Icons.chat, size: 26),
               ),
       ),
     );

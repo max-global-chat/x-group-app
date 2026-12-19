@@ -59,6 +59,31 @@ class AppStrings {
       ? 'फ़ोन की सेटिंग के साथ मिलकर काम करता है'
       : 'Works together with your phone setting';
 
+  // Chat UI (composer / attach sheet / wallpaper).
+  String get message => hindi ? 'संदेश' : 'Message';
+  String get searchChats => hindi ? 'चैट खोजें' : 'Search chats';
+  String get attach => hindi ? 'संलग्न करें' : 'Attach';
+  String get emoji => hindi ? 'इमोजी' : 'Emoji';
+  String get gallery => hindi ? 'गैलरी' : 'Gallery';
+  String get camera => hindi ? 'कैमरा' : 'Camera';
+  String get location => hindi ? 'स्थान' : 'Location';
+  String get contact => hindi ? 'संपर्क' : 'Contact';
+  String get document => hindi ? 'दस्तावेज़' : 'Document';
+  String get poll => hindi ? 'पोल' : 'Poll';
+  String get event => hindi ? 'इवेंट' : 'Event';
+  String get stickers => hindi ? 'स्टिकर' : 'Stickers';
+  String get recentMedia => hindi ? 'हाल का मीडिया' : 'Recent media';
+  String get wallpaper => hindi ? 'वॉलपेपर' : 'Wallpaper';
+  String get wallpaperDoodle => hindi ? 'डूडल' : 'Doodle';
+  String get wallpaperPlain => hindi ? 'सादा' : 'Plain';
+  String get wallpaperMarigold => hindi ? 'गेंदा' : 'Marigold';
+  String get today => hindi ? 'आज' : 'Today';
+  String get yesterday => hindi ? 'कल' : 'Yesterday';
+  String get members => hindi ? 'सदस्य' : 'Members';
+  String get media => hindi ? 'मीडिया' : 'Media';
+  String attachPlaceholderBody(String label) =>
+      hindi ? '$label यहीं खुलेगा।' : '$label will open here.';
+
   // Account / password clarity (19 Dec user confusion: OTP?).
   String get accountOptional => hindi
       ? 'खाता वैकल्पिक है। बिना खाते के भी X Group चलता है।'

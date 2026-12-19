@@ -16,6 +16,8 @@ import '../group/avatar_crop.dart';
 import '../group/group_avatar.dart';
 import '../privacy/privacy_settings_screen.dart';
 import '../help/help_screen.dart';
+import '../../core/theme.dart';
+import '../chat/chat_ui.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key, required this.state});
@@ -742,6 +744,58 @@ class _AppearanceSection extends StatelessWidget {
               ('dark', state.strings.dark),
             ])
               RadioListTile<String>(value: value, title: Text(label)),
+          ],
+        ),
+      ),
+      ListTile(
+        leading: const Icon(Icons.wallpaper),
+        title: Text(state.strings.wallpaper),
+      ),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        child: Row(
+          children: [
+            for (final option in ChatWallpaper.values) ...[
+              Expanded(
+                child: InkWell(
+                  key: ValueKey('settings-wallpaper-${option.name}'),
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => state.setChatWallpaper(option.name),
+                  child: Column(
+                    children: [
+                      Container(
+                        height: 72,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: state.chatWallpaper == option.name
+                                ? XColors.chatGreen
+                                : Theme.of(context).colorScheme.outlineVariant,
+                            width: state.chatWallpaper == option.name ? 2.4 : 1,
+                          ),
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(11),
+                          child: ChatWallpaperBackground(
+                            wallpaper: option,
+                            child: const SizedBox.expand(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(switch (option) {
+                        ChatWallpaper.doodle => state.strings.wallpaperDoodle,
+                        ChatWallpaper.plain => state.strings.wallpaperPlain,
+                        ChatWallpaper.marigold =>
+                          state.strings.wallpaperMarigold,
+                      }, style: const TextStyle(fontSize: 13)),
+                    ],
+                  ),
+                ),
+              ),
+              if (option != ChatWallpaper.values.last)
+                const SizedBox(width: 10),
+            ],
           ],
         ),
       ),

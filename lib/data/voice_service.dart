@@ -35,7 +35,10 @@ abstract final class VoiceQuality {
 enum RecorderState { idle, recording, paused }
 
 class VoiceRecorder {
-  final _recorder = AudioRecorder();
+  // Lazy: opening a chat must not init audio platform channels;
+  // the recorder is created on first record.
+  AudioRecorder? _recorderInstance;
+  AudioRecorder get _recorder => _recorderInstance ??= AudioRecorder();
   final List<double> _amps = [];
   StreamSubscription<Amplitude>? _ampSub;
   String? _path;
@@ -159,7 +162,7 @@ class VoiceRecorder {
   Future<void> cancel() async {
     await _ampSub?.cancel();
     try {
-      await _recorder.cancel();
+      await _recorderInstance?.cancel();
     } catch (_) {}
     state = RecorderState.idle;
     locked = false;
@@ -175,7 +178,7 @@ class VoiceRecorder {
 
   Future<void> dispose() async {
     await _ampSub?.cancel();
-    await _recorder.dispose();
+    await _recorderInstance?.dispose();
   }
 }
 
@@ -183,7 +186,31 @@ class VoiceRecorder {
 /// scrub. [onPlayed] fires once per note when playback first
 /// starts (drives the played receipt + audio reactions UI).
 class VoicePlayer {
-  final _player = AudioPlayer();
+  // Lazy for the same reason as VoiceRecorder: created (and its
+  // streams subscribed) on first play, not on chat open.
+  AudioPlayer? _playerInstance;
+  AudioPlayer get _player {
+    final existing = _playerInstance;
+    if (existing != null) return existing;
+    final player = AudioPlayer();
+    _playerInstance = player;
+    _posSub = player.onPositionChanged.listen((d) {
+      position = d;
+      onChanged?.call();
+    });
+    _durSub = player.onDurationChanged.listen((d) {
+      duration = d;
+      onChanged?.call();
+    });
+    _doneSub = player.onPlayerComplete.listen((_) {
+      isPlaying = false;
+      position = Duration.zero;
+      playingId = null;
+      onChanged?.call();
+    });
+    return player;
+  }
+
   String? playingId;
   Duration position = Duration.zero;
   Duration duration = Duration.zero;
@@ -291,6 +318,6 @@ class VoicePlayer {
     await _posSub?.cancel();
     await _durSub?.cancel();
     await _doneSub?.cancel();
-    await _player.dispose();
+    await _playerInstance?.dispose();
   }
 }

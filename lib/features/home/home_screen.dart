@@ -8,6 +8,7 @@ import '../group/group_avatar.dart';
 import '../privacy/lock_screen.dart';
 import '../privacy/report_dialog.dart';
 import '../status/status_screen.dart';
+import '../../core/theme.dart';
 
 String _timeLabel(int ms) {
   if (ms == 0) return '';
@@ -18,7 +19,14 @@ String _timeLabel(int ms) {
   final ampm = t.hour < 12 ? 'am' : 'pm';
   final sameDay =
       t.year == now.year && t.month == now.month && t.day == now.day;
-  return sameDay ? '$hh:$mm $ampm' : '${t.day}/${t.month}';
+  final yesterday = now.subtract(const Duration(days: 1));
+  final isYesterday =
+      t.year == yesterday.year &&
+      t.month == yesterday.month &&
+      t.day == yesterday.day;
+  if (sameDay) return '$hh:$mm $ampm';
+  if (isYesterday) return 'Yesterday';
+  return '${t.day}/${t.month}/${t.year % 100}';
 }
 
 /// Home chat list with local organization: filter chips
@@ -327,6 +335,12 @@ class _HomeScreenState extends State<HomeScreen> {
                                 chat.title,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 16.5,
+                                  fontWeight: chat.unread > 0
+                                      ? FontWeight.w700
+                                      : FontWeight.w600,
+                                ),
                               ),
                             ),
                             if (chat.kind == ChatKind.group &&
@@ -369,7 +383,15 @@ class _HomeScreenState extends State<HomeScreen> {
                           children: [
                             Text(
                               _timeLabel(chat.lastAt),
-                              style: Theme.of(context).textTheme.bodySmall,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: chat.unread > 0
+                                    ? FontWeight.w700
+                                    : FontWeight.w400,
+                                color: chat.unread > 0
+                                    ? XColors.sendGreen
+                                    : null,
+                              ),
                             ),
                             Row(
                               mainAxisSize: MainAxisSize.min,

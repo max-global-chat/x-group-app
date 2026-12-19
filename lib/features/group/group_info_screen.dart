@@ -122,7 +122,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       body: NestedScrollView(
         headerSliverBuilder: (context, innerBoxIsScrolled) => [
           SliverAppBar(
-            expandedHeight: 330,
+            expandedHeight: 340,
             pinned: true,
             forceElevated: innerBoxIsScrolled,
             title: innerBoxIsScrolled ? Text(chat.title) : null,
@@ -141,7 +141,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     const SizedBox(height: 12),
                     Text(
                       chat.title,
-                      style: Theme.of(context).textTheme.headlineSmall,
+                      style: const TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w600,
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -149,7 +152,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     Text(
                       'Group · ${data.memberCount} '
                       '${data.memberCount == 1 ? 'member' : 'members'}',
-                      style: Theme.of(context).textTheme.bodyMedium,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     InkWell(
@@ -160,7 +165,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                           data.description?.text ?? 'Add group description',
                           style: TextStyle(
                             color: data.description == null
-                                ? XColors.burntOrange
+                                ? XColors.chatGreen
                                 : null,
                           ),
                           textAlign: TextAlign.center,
@@ -174,12 +179,30 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 22,
+                              vertical: 12,
+                            ),
+                          ),
                           onPressed: _shareInvite,
                           icon: const Icon(Icons.share),
                           label: const Text('Share'),
                         ),
                         const SizedBox(width: 12),
                         FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 22,
+                              vertical: 12,
+                            ),
+                          ),
                           onPressed: () {
                             _tabs.animateTo(0);
                             _memberSearchFocus.requestFocus();
@@ -405,7 +428,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           ? Chip(
               label: Text(GroupRoleX.parse(member.role).label),
               visualDensity: VisualDensity.compact,
-              backgroundColor: XColors.marigold.withValues(alpha: 0.25),
+              backgroundColor: XColors.sendGreen.withValues(alpha: 0.22),
             )
           : null,
       onTap: () => _memberSheet(data, member),
@@ -1956,7 +1979,7 @@ class _MediaTabState extends State<_MediaTab> {
           GridView.builder(
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
-            padding: const EdgeInsets.all(4),
+            padding: const EdgeInsets.all(6),
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: 3,
               crossAxisSpacing: 4,
@@ -1977,12 +2000,15 @@ class _MediaTabState extends State<_MediaTab> {
                     await _loadMedia();
                   }
                 },
-                child: message.mediaOnDevice
-                    ? Image.file(File(message.mediaPath!), fit: BoxFit.cover)
-                    : const ColoredBox(
-                        color: Colors.black12,
-                        child: Icon(Icons.download),
-                      ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: message.mediaOnDevice
+                      ? Image.file(File(message.mediaPath!), fit: BoxFit.cover)
+                      : const ColoredBox(
+                          color: Colors.black12,
+                          child: Icon(Icons.download),
+                        ),
+                ),
               );
             },
           ),

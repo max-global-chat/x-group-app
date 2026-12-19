@@ -130,6 +130,7 @@ class AppState extends ChangeNotifier {
 
   /// Settings parity (slice 7), persisted on-device.
   String themeMode = 'system'; // system|light|dark
+  String chatWallpaper = 'doodle'; // doodle|plain|marigold
   String language = 'en'; // en|hi
   double textScale = 1.0; // accessibility, 0.85–1.4
   AppStrings get strings => AppStrings(language);
@@ -290,6 +291,7 @@ class AppState extends ChangeNotifier {
             ? 'pending'
             : 'none');
     themeMode = await db.setting('theme_mode') ?? 'system';
+    chatWallpaper = await db.setting('chat_wallpaper') ?? 'doodle';
     language = await db.setting('language') ?? 'en';
     textScale = double.tryParse(await db.setting('text_scale') ?? '') ?? 1.0;
     notifSound = (await db.setting('notif_sound')) != '0';
@@ -1476,6 +1478,15 @@ class AppState extends ChangeNotifier {
   Future<void> setThemeMode(String value) async {
     themeMode = value;
     await db.setSetting('theme_mode', value);
+    notifyListeners();
+  }
+
+  Future<void> setChatWallpaper(String value) async {
+    chatWallpaper = switch (value) {
+      'plain' || 'marigold' => value,
+      _ => 'doodle',
+    };
+    await db.setSetting('chat_wallpaper', chatWallpaper);
     notifyListeners();
   }
 
