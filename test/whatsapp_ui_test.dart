@@ -276,6 +276,8 @@ void main() {
     expect(find.text('Recent'), findsOneWidget);
     expect(find.text('Favourites'), findsOneWidget);
     expect(find.text('My stickers'), findsOneWidget);
+    // Flush sqflite's lock timer (fake-async) before teardown.
+    await tester.pump(const Duration(seconds: 11));
   });
 
   testWidgets('home: search pill, rows, unread badge', (tester) async {
