@@ -9,18 +9,6 @@ jobs:
         with: {distribution: temurin, java-version: '17'}
       - uses: subosito/flutter-action@v2
         with: {flutter-version: '3.38.5', channel: stable}
-      - name: Generate launcher icons (temporary)
-        run: |
-          python3 - <<'PYEOF'
-          import struct,zlib,os
-          def png(size,path):
-              raw=b''.join(b'\x00'+bytes([232,93,4,255])*size for _ in range(size))
-              def chunk(t,d): return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
-              data=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',size,size,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b'')
-              os.makedirs(os.path.dirname(path),exist_ok=True);open(path,'wb').write(data)
-          for d,s in [('mdpi',48),('hdpi',72),('xhdpi',96),('xxhdpi',144),('xxxhdpi',192)]:
-              png(s,f'android/app/src/main/res/mipmap-{d}/ic_launcher.png')
-          PYEOF
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test

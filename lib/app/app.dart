@@ -103,6 +103,14 @@ class _RootState extends State<_Root> {
 
   @override
   Widget build(BuildContext context) {
+    // Rebuild when bootstrap finishes behind the splash.
+    return AnimatedBuilder(
+      animation: widget.state,
+      builder: (context, _) => _buildRoot(context),
+    );
+  }
+
+  Widget _buildRoot(BuildContext context) {
     if (!_splashDone || !widget.state.ready) {
       return Scaffold(
         body: Center(
