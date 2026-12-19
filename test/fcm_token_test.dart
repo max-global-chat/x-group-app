@@ -7,9 +7,12 @@ import 'package:x_group_app/data/fcm_service.dart';
 
 class _FakeApi extends ApiClient {
   List<String>? lastRooms;
+  List<String>? lastMuted;
   String? lastToken;
+  bool pubStored = true;
+  int registerCalls = 0;
   @override
-  Future<bool> registerPushToken(
+  Future<PushRegistrationResult> registerPushToken(
     String token,
     String deviceId, {
     List<String> rooms = const [],
@@ -20,6 +23,21 @@ class _FakeApi extends ApiClient {
   }) async {
     lastToken = token;
     lastRooms = rooms;
+    lastMuted = muted;
+    registerCalls++;
+    return PushRegistrationResult(
+      ok: true,
+      rooms: rooms.length,
+      proofVerified: pubStored,
+      pubStored: pubStored,
+      fcmConfigured: true,
+    );
+  }
+
+  final unregistered = <String>[];
+  @override
+  Future<bool> unregisterPushToken(String token) async {
+    unregistered.add(token);
     return true;
   }
 }
@@ -63,7 +81,9 @@ class _FakeGateway implements MessagingGateway {
   @override
   Stream<String> get onTokenRefresh => const Stream.empty();
   @override
-  Stream<String?> get onWakeRoom => const Stream.empty();
+  Stream<WakeEvent> get onWakeRoom => const Stream.empty();
+  @override
+  Future<WakeEvent?> initialWake() async => null;
 }
 
 FcmPushService _service(_FakeApi api, _FakeGateway gw) => FcmPushService(
@@ -85,9 +105,11 @@ void main() {
     expect(svc.tokenPresent, isTrue);
     expect(svc.lastTokenError, isNull);
     expect(gw.backgroundSet, isTrue);
-    // Registers even with 0 chats: saved interest included.
+    // Registers even with 0 chats (proof-bound pubkey is the
+    // first-contact inbox interest; no fake 'saved' room —
+    // it broke the signed proof server-side).
     expect(api.lastToken, 'tok-1');
-    expect(api.lastRooms, ['saved']);
+    expect(api.lastRooms, isEmpty);
     expect(svc.lastRegistrationOk, isTrue);
   });
 

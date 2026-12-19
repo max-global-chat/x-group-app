@@ -1,25 +1,42 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
 import '../core/ids.dart';
 import '../core/strings.dart';
 import '../data/account_service.dart';
+import '../data/auth/google_auth.dart';
+import '../data/auth/profile_photo.dart';
+import '../data/auth/session_store.dart';
 import '../data/api_client.dart';
 import '../data/crypto/signal_crypto.dart';
 import '../data/database.dart';
+import '../data/feature_gaps.dart';
+import '../data/translator.dart';
+import '../data/device_first.dart';
 import '../data/identity_service.dart';
 import '../data/group_meta.dart';
+import '../data/group_roles.dart';
 import '../data/group_service.dart';
+import '../data/hardening.dart';
+import '../data/image_compressor.dart';
 import '../data/media_store.dart';
+import '../data/sticker_service.dart';
 import '../data/models.dart';
 import '../data/permission_service.dart';
 import '../data/notification_service.dart';
+import '../data/privacy/app_lock_service.dart';
+import '../data/privacy/privacy_database.dart';
+import '../data/privacy/privacy_models.dart';
+import '../data/privacy/two_step_service.dart';
 import '../data/fcm_service.dart';
 import '../data/transport/mqtt_transport.dart';
 import '../data/transport/nostr_transport.dart';
 import '../data/transport/transports_config.dart';
+import '../data/transport/blossom_client.dart';
+import '../data/transport/media_crypto.dart';
 import '../data/transport/nostr_event.dart';
 import '../data/transport/sync_engine.dart';
 
@@ -35,11 +52,19 @@ class AppState extends ChangeNotifier {
     required this.notifications,
     PermissionService? permissions,
     MediaStore? mediaStore,
+    SessionStore? sessionStore,
+    GoogleSignInGateway? googleGateway,
     MqttTransport? mqtt,
+    AppLockService? appLock,
+    TwoStepService? twoStep,
     this.enableSync = true,
   }) : _mqttOverride = mqtt,
        permissions = permissions ?? PermissionService(),
-       mediaStore = mediaStore ?? MediaStore() {
+       mediaStore = mediaStore ?? MediaStore(),
+       appLock = appLock ?? AppLockService(),
+       twoStep = twoStep ?? TwoStepService(),
+       sessionStore = sessionStore ?? SessionStore(),
+       googleGateway = googleGateway ?? const UnconfiguredGoogleGateway() {
     groups = GroupService(
       db: db,
       api: api,
@@ -56,6 +81,13 @@ class AppState extends ChangeNotifier {
   final NotificationService notifications;
   final PermissionService permissions;
   final MediaStore mediaStore;
+
+  /// App lock (PIN + biometric) and two-step verification for
+  /// account actions. Secrets live in the platform keystore.
+  final AppLockService appLock;
+  final TwoStepService twoStep;
+  final SessionStore sessionStore;
+  final GoogleSignInGateway googleGateway;
   final MqttTransport? _mqttOverride;
 
   /// Tests construct AppState without network timers.
@@ -80,10 +112,25 @@ class AppState extends ChangeNotifier {
   String? lastChatId;
   String? openChatId;
   bool showPreview = true;
+  bool smartLargeGroups = true;
   bool autoDownloadMedia = true;
+  bool lowRamMode = false;
+
+  /// Notification digest mode (batch bursts per chat).
+  bool digestNotifications = false;
+
+  /// Auto-download/download failures by chat for banners.
+  final Map<String, List<({Message message, String reason})>> downloadFailures =
+      {};
+
+  /// Device-first settings: auto-download per network/type
+  /// (photos+audio ON on Wi-Fi and mobile by default) and
+  /// Save-to-Gallery (ON by default, album "X Group").
+  DeviceFirstSettings deviceFirst = DeviceFirstSettings.defaults;
 
   /// Settings parity (slice 7), persisted on-device.
   String themeMode = 'system'; // system|light|dark
+  String chatWallpaper = 'doodle'; // doodle|plain|marigold
   String language = 'en'; // en|hi
   double textScale = 1.0; // accessibility, 0.85–1.4
   AppStrings get strings => AppStrings(language);
@@ -91,7 +138,32 @@ class AppState extends ChangeNotifier {
   bool notifVibrate = true;
   bool directoryFindable = false;
   bool hideOnline = false;
+
+  /// Privacy (worker6): ghost mode hides online + typing + read
+  /// receipts together; each can also be set on its own.
+  bool ghostMode = false;
+  bool hideTyping = false;
+  bool readReceipts = true;
+  int defaultDisappearMs = 0;
+  StatusAudience statusAudience = const StatusAudience(
+    kind: StatusAudienceKind.contacts,
+  );
+  List<StatusUpdate> statusUpdates = const [];
+  List<BlockedPerson> blocked = const [];
+
+  PrivacyGate get privacyGate => PrivacyGate(
+    hidePresence: ghostMode || hideOnline,
+    hideTyping: ghostMode || hideTyping,
+    sendReadReceipts: readReceipts && !ghostMode,
+  );
+
+  /// Locked chats never appear in the main list.
+  List<Chat> get visibleChats =>
+      chats.where((c) => !c.lockedChat).toList(growable: false);
+  List<Chat> get lockedChats =>
+      chats.where((c) => c.lockedChat).toList(growable: false);
   bool enterSend = true;
+  bool mentionsOnlyLargeGroups = true;
   bool? hasRecoveryCode;
   String? lastBackupAt;
   SignalCrypto? _crypto;
@@ -109,15 +181,32 @@ class AppState extends ChangeNotifier {
   String? _accountPassword; // session memory only
   List<int>? _bundleKey;
   Map<String, dynamic>? _recoveryWrap;
+  Map<String, dynamic>? _googleWrap;
+  bool googleWrapEnabled = false;
+  String? accountEmail;
+  bool? emailVerified;
+  String? accountStatus;
+  String? deleteAfter;
+  bool? hasPassword;
+  bool photoUpdating = false;
   bool _recoveryBlocked = false;
   bool ready = false;
 
   /// Slice 6 awareness: room -> (id -> (name, expiryMs)).
   final Map<String, Map<String, (String, int)>> _typers = {};
   final Map<String, Map<String, int>> _online = {};
+  final Map<String, int> _lastSeenAt = {}; // room -> last presence ts
+
+  /// Chunked transfer progress by message id (UI progress bars).
+  final Map<String, MediaTransfer> transfers = {};
+  Timer? _backupTimer;
+  Timer? _backupDebounce;
   FcmPushService? push;
+  String? lastWakeResult;
 
   List<String> typingNames(String room) {
+    // Reciprocal: hide my typing, don't see theirs.
+    if (ghostMode || hideTyping) return const [];
     final now = DateTime.now().millisecondsSinceEpoch;
     final map = _typers[room] ?? const {};
     return map.values
@@ -127,11 +216,53 @@ class AppState extends ChangeNotifier {
         .toList();
   }
 
+  /// Presence badge data for Home: online count in a group,
+  /// peer-online for a DM (presence seen in last 90s). Data
+  /// only — rendering is Home's job; stale presence expires
+  /// by the same 90s window everywhere.
+  ({int online, bool peerOnline}) presenceBadge(Chat chat) {
+    final count = onlineCount(chat.id);
+    return (online: count, peerOnline: chat.kind == ChatKind.dm && count > 0);
+  }
+
   int onlineCount(String room) {
+    if (ghostMode || hideOnline) return 0;
     final now = DateTime.now().millisecondsSinceEpoch;
     return (_online[room] ?? const {}).values
         .where((t) => now - t < 90000)
         .length;
+  }
+
+  bool isMemberOnline(String room, String memberId) {
+    final at = _online[room]?[memberId];
+    return at != null && DateTime.now().millisecondsSinceEpoch - at < 90000;
+  }
+
+  /// Presence badge for home/header: DM = peer seen recently in
+  /// the DM room; group = anyone online. Hidden when the user
+  /// hides their own online status (reciprocity, WhatsApp rule).
+  bool chatOnline(Chat chat) {
+    if (hideOnline || chat.kind == ChatKind.saved) return false;
+    return onlineCount(chat.id) > 0;
+  }
+
+  String? presenceLabel(Chat chat) {
+    if (hideOnline || chat.kind == ChatKind.saved) return null;
+    final typing = typingNames(chat.id);
+    if (typing.isNotEmpty) return '${typing.join(', ')} typing…';
+    if (chat.kind == ChatKind.group) {
+      final n = onlineCount(chat.id);
+      return n > 0 ? '$n online' : null;
+    }
+    if (chatOnline(chat)) return 'online';
+    final seen = _lastSeenAt[chat.id];
+    if (seen == null) return null;
+    final mins = (DateTime.now().millisecondsSinceEpoch - seen) ~/ 60000;
+    if (mins < 1) return 'last seen just now';
+    if (mins < 60) return 'last seen $mins min ago';
+    final hours = mins ~/ 60;
+    if (hours < 24) return 'last seen $hours h ago';
+    return 'last seen ${hours ~/ 24} d ago';
   }
 
   bool get pushConfigured => push?.configured ?? false;
@@ -140,12 +271,16 @@ class AppState extends ChangeNotifier {
       'Local only — closed-app push needs the Firebase project';
 
   Future<void> bootstrap() async {
+    notifications.onAction = (actionId, chatId, input) {
+      unawaited(handleNotificationActionForeground(actionId, chatId, input));
+    };
     await identity.ensureIdentity();
     profile = Profile(
       displayName: await db.setting('display_name') ?? 'You',
       username: await db.setting('username'),
       code: await db.setting('code'),
       photo: await db.setting('profile_photo'),
+      bio: await db.setting('profile_bio'),
     );
     usernamePending = await db.setting('username_pending');
     usernameStatus =
@@ -156,18 +291,47 @@ class AppState extends ChangeNotifier {
             ? 'pending'
             : 'none');
     themeMode = await db.setting('theme_mode') ?? 'system';
+    chatWallpaper = await db.setting('chat_wallpaper') ?? 'doodle';
     language = await db.setting('language') ?? 'en';
     textScale = double.tryParse(await db.setting('text_scale') ?? '') ?? 1.0;
     notifSound = (await db.setting('notif_sound')) != '0';
     notifVibrate = (await db.setting('notif_vibrate')) != '0';
     directoryFindable = (await db.setting('directory_findable')) == '1';
     hideOnline = (await db.setting('hide_online')) == '1';
+    ghostMode = (await db.setting('ghost_mode')) == '1';
+    hideTyping = (await db.setting('hide_typing')) == '1';
+    readReceipts = (await db.setting('read_receipts')) != '0';
+    defaultDisappearMs =
+        int.tryParse(await db.setting('default_disappear_ms') ?? '') ?? 0;
+    statusAudience = StatusAudience.decode(await db.setting('status_audience'));
+    await appLock.load();
+    await twoStep.load();
+    await SecureWindow.setSecure(appLock.enabled);
+    // Status expiry cleanup on every open (24h life).
+    for (final path in await db.deleteExpiredStatus()) {
+      try {
+        await mediaStore.deleteFile(path);
+      } catch (_) {}
+    }
     enterSend = (await db.setting('enter_send')) != '0';
+    mentionsOnlyLargeGroups =
+        (await db.setting('mentions_only_large_groups')) != '0';
     lastBackupAt = await db.setting('last_backup_at');
     accountUsername = await db.setting('account_username');
     lastChatId = await db.setting('last_chat_id');
     showPreview = (await db.setting('show_preview')) != '0';
+    smartLargeGroups = (await db.setting('smart_large_groups')) != '0';
     autoDownloadMedia = (await db.setting('auto_download_media')) != '0';
+    lowRamMode = (await db.setting('low_ram_mode')) == '1';
+    digestNotifications = (await db.setting('digest_notifications')) == '1';
+    try {
+      final raw = await db.setting('device_first_settings');
+      deviceFirst = DeviceFirstSettings.fromJson(
+        raw == null ? null : jsonDecode(raw) as Map<String, dynamic>,
+      );
+    } catch (_) {
+      deviceFirst = DeviceFirstSettings.defaults;
+    }
     if (await db.chat('saved') == null) {
       await db.upsertChat(
         const Chat(id: 'saved', kind: ChatKind.saved, title: 'Saved messages'),
@@ -176,11 +340,18 @@ class AppState extends ChangeNotifier {
     await reloadChats();
     ready = true;
     notifyListeners();
+    // Ticker only in the real app: tests (enableSync: false)
+    // drive processDueFeatureGaps manually, and a periodic
+    // timer would hang widget-test pumpAndSettle.
+    if (enableSync) startFeatureGapTicker();
     // Claim a saved-but-pending username in the background.
     if (usernamePending != null && usernameStatus == 'pending') {
       unawaited(claimUsername(usernamePending!).then((_) {}, onError: (_) {}));
     }
     if (enableSync) {
+      // Persistent session: rotate the stored refresh token.
+      // Failure (offline/expired) never blocks chat or identity.
+      unawaited(restoreSession().then((_) {}, onError: (_) {}));
       sync = SyncEngine(
         db: db,
         api: api,
@@ -196,8 +367,30 @@ class AppState extends ChangeNotifier {
         showPreview: showPreview,
         mediaStore: mediaStore,
         autoDownloadMedia: autoDownloadMedia,
+        mentionsOnlyLargeGroups: mentionsOnlyLargeGroups,
+        deviceFirst: deviceFirst,
         groupService: groups,
         crypto: crypto,
+        privacyGate: () => privacyGate,
+      );
+      sync!.digestNotifications = digestNotifications;
+      sync!.onDownloadFailed = (message, reason) {
+        final list = downloadFailures[message.chatId] ??= [];
+        list.removeWhere((f) => f.message.id == message.id);
+        list.add((message: message, reason: reason));
+        notifyListeners();
+      };
+      sync!.onTransfer = (t) {
+        transfers[t.messageId] = t;
+        notifyListeners();
+      };
+      unawaited(
+        db.transfers().then((rows) {
+          for (final t in rows) {
+            transfers[t.messageId] = t;
+          }
+          notifyListeners();
+        }),
       );
       sync!.onTyping = (room, id, name) {
         (_typers[room] ??= {})[id] = (
@@ -207,7 +400,9 @@ class AppState extends ChangeNotifier {
         notifyListeners();
       };
       sync!.onPresence = (room, id, name) {
-        (_online[room] ??= {})[id] = DateTime.now().millisecondsSinceEpoch;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        (_online[room] ??= {})[id] = now;
+        _lastSeenAt[room] = now;
         notifyListeners();
       };
       // transports.json: broker list for the NEXT MQTT connect
@@ -223,6 +418,7 @@ class AppState extends ChangeNotifier {
           }
         }),
       );
+      sync!.lowRam = LowRamPolicy(enabled: lowRamMode);
       unawaited(sync!.start());
       // FCM scaffold: live only when google-services.json exists;
       // wake = pull ciphertext, decrypt on-device, notify locally.
@@ -231,20 +427,47 @@ class AppState extends ChangeNotifier {
         deviceId: () => identity.deviceId ?? '',
         // Room interest for wake targeting: joined chats wake,
         // muted chats are excluded server-side too.
+        // ALL joined groups + DMs wake; 'checking' groups too
+        // (user just joined — messages before meta resolves
+        // must still alert). Waiting/declined/left never wake.
+        // Muted chats stay in rooms + muted list: the server
+        // excludes them, and unmuting is one re-register.
         rooms: () => (
           rooms: chats
-              .where((c) => !c.left && c.joinState == 'joined')
+              .where(
+                (c) =>
+                    !c.left &&
+                    (c.joinState == 'joined' || c.joinState == 'checking'),
+              )
               .map((c) => c.id)
-              .where((id) => id.startsWith('gc-') || id.startsWith('dm-'))
+              .where(Rooms.isValid)
               .toList(),
-          muted: chats.where((c) => c.muted).map((c) => c.id).toList(),
+          muted: chats
+              .where((c) => c.muted && !c.left)
+              .map((c) => c.id)
+              .where(Rooms.isValid)
+              .toList(),
         ),
         secret: () => identity.secret,
         pubkey: () => identity.publicKeyHex ?? '',
-        onWake: (room) async {
-          if (room != null) await sync?.healRoom(room);
+        onWake: (wake) async {
+          final room = wake.room;
+          var filed = 0;
+          if (room != null && Rooms.isValid(room)) {
+            filed = await sync?.wakeRoom(room) ?? 0;
+          }
           await sync?.syncNow();
           await reloadChats();
+          await db.setSetting(
+            'last_wake_result',
+            '${DateTime.now().toLocal().hour.toString().padLeft(2, '0')}:'
+                '${DateTime.now().toLocal().minute.toString().padLeft(2, '0')} '
+                '${filed > 0 ? 'notified' : 'already-read'}'
+                '${room == null ? '' : ' ($room)'}'
+                '${filed > 0 ? ', $filed new' : ''} (foreground)',
+          );
+          lastWakeResult = await db.setting('last_wake_result');
+          notifyListeners();
         },
       );
       unawaited(push!.tryInit().then((_) => notifyListeners()));
@@ -253,12 +476,18 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _backupTimer?.cancel();
+    _backupDebounce?.cancel();
+    _gapTimer?.cancel();
     unawaited(sync?.dispose() ?? Future.value());
     super.dispose();
   }
 
   Future<void> reloadChats() async {
     chats = await db.chats();
+    lastWakeResult = await db.setting('last_wake_result');
+    statusUpdates = await db.activeStatus();
+    blocked = await db.blockedPeople();
     notifyListeners();
     // Room interest may have changed (join/leave/mute): refresh
     // the FCM registration — deduped inside, no-op when unchanged
@@ -266,6 +495,7 @@ class AppState extends ChangeNotifier {
     unawaited(push?.refreshRegistration() ?? Future.value());
     // Launcher badge always mirrors total unread.
     await notifications.setBadge(await db.totalUnread());
+    scheduleBackupSync();
   }
 
   Future<bool> get needsPermissionFlow async =>
@@ -293,7 +523,14 @@ class AppState extends ChangeNotifier {
           'Messages sent to a different @username/identity will '
           'not wake this phone.';
     }
-    return 'Firebase configured: ${p.configured ? 'yes' : 'no'}\n'
+    final groups = chats
+        .where((c) => c.kind == ChatKind.group && !c.left)
+        .length;
+    final dms = chats.where((c) => c.kind == ChatKind.dm && !c.left).length;
+    final mutedCount = chats.where((c) => c.muted && !c.left).length;
+    return 'Chain: token → server registration → wake → '
+        'pull/decrypt → alert\n'
+        'Firebase configured: ${p.configured ? 'yes' : 'no'}\n'
         'FCM token on this phone: ${p.tokenPresent ? 'yes' : 'no'}'
         '${p.lastTokenError != null ? '\nToken error: ${p.lastTokenError}' : ''}\n'
         'Push supported: ${p.supported ?? 'unknown'}, '
@@ -306,8 +543,24 @@ class AppState extends ChangeNotifier {
             ? 'yes'
             : 'no — retrying automatically'}'
         '${p.lastRegistrationError != null ? ' (${p.lastRegistrationError})' : ''}\n'
-        'Rooms registered: ${p.registeredRooms.length}'
-        '${p.registeredRooms.isEmpty ? '' : ' (${p.registeredRooms.join(', ')})'}\n'
+        'Server Firebase configured: '
+        '${p.serverFcmConfigured == null
+            ? 'unknown'
+            : p.serverFcmConfigured!
+            ? 'yes'
+            : 'NO — server cannot send wakes'}\n'
+        'Identity proof stored (first-contact DM wake): '
+        '${p.pubStored == null
+            ? 'unknown'
+            : p.pubStored!
+            ? 'yes'
+            : 'NO — new DMs cannot wake this phone'}\n'
+        'Rooms registered: ${p.registeredRooms.length} '
+        '($groups groups, $dms DMs on this phone; '
+        '${p.registeredMuted.length} muted excluded, '
+        '$mutedCount muted here)'
+        '${p.registeredRooms.isEmpty ? '' : '\n${p.registeredRooms.join(', ')}'}\n'
+        'Last wake: ${lastWakeResult ?? 'none yet — close the app and have someone message you'}\n'
         'This phone identity: ${profile.displayName}, $who, '
         'ID ${identity.fingerprint}\n'
         '${sync?.cryptoDiagnostics ?? 'E2EE: sync not started'}\n'
@@ -316,12 +569,85 @@ class AppState extends ChangeNotifier {
         'to restore that identity here.';
   }
 
+  /// Notification actions while the app process is alive.
+  /// Background actions use the same semantics via
+  /// wake_service.handleNotificationAction.
+  Future<void> handleNotificationActionForeground(
+    String actionId,
+    String chatId,
+    String? input,
+  ) async {
+    final chat = await db.chat(chatId);
+    if (chat == null) return;
+    switch (actionId) {
+      case NotificationService.actionMarkRead:
+        await db.markRead(chatId);
+        await notifications.cancelForChat(chatId);
+        await reloadChats();
+      case NotificationService.actionMute:
+        await setChatMuted(chat, true);
+        await notifications.cancelForChat(chatId);
+      case NotificationService.actionReply:
+        final text = input?.trim() ?? '';
+        if (text.isEmpty) return;
+        await db.markRead(chatId);
+        await notifications.cancelForChat(chatId);
+        await sendText(chat, text);
+        await reloadChats();
+    }
+    await notifications.setBadge(await db.totalUnread());
+  }
+
+  Future<void> setDigestNotifications(bool value) async {
+    digestNotifications = value;
+    sync?.digestNotifications = value;
+    await db.setSetting('digest_notifications', value ? '1' : '0');
+    notifyListeners();
+  }
+
+  /// Per-chat auto-download override: default|always|never.
+  void dismissDownloadFailures(String chatId) {
+    downloadFailures.remove(chatId);
+    notifyListeners();
+  }
+
+  Future<void> retryDownloadFailures(String chatId) async {
+    final failures = [...(downloadFailures[chatId] ?? const [])];
+    downloadFailures.remove(chatId);
+    notifyListeners();
+    for (final f in failures) {
+      final fresh = await db.messageById(f.message.id) ?? f.message;
+      await downloadMedia(fresh);
+    }
+  }
+
+  /// Per-chat gallery media (newest first).
+  Future<List<Message>> chatGallery(String chatId) => db.mediaMessages(chatId);
+
   Future<void> setAutoDownloadMedia(bool value) async {
     autoDownloadMedia = value;
     sync?.autoDownloadMedia = value;
     await db.setSetting('auto_download_media', value ? '1' : '0');
     notifyListeners();
   }
+
+  Future<void> setDeviceFirst(DeviceFirstSettings value) async {
+    deviceFirst = value;
+    sync?.deviceFirst = value;
+    await db.setSetting('device_first_settings', jsonEncode(value.toJson()));
+    notifyListeners();
+  }
+
+  Future<void> setSaveToGallery(bool value) =>
+      setDeviceFirst(deviceFirst.copyWith(saveToGallery: value));
+
+  Future<void> setAutoDownloadCell(
+    NetworkKind network,
+    MediaKind kind,
+    bool value,
+  ) => setDeviceFirst(
+    deviceFirst.copyWith(network: network, kind: kind, value: value),
+  );
 
   /// Attach a file: copy onto THIS phone first (user storage),
   /// then queue delivery. Server/Blossom carry only a copy.
@@ -335,8 +661,15 @@ class AppState extends ChangeNotifier {
     Message? replyTo,
     int durationMs = 0,
     List<int> peaks = const [],
+    bool isSticker = false,
+    bool viewOnce = false,
   }) async {
     await _requireCanSend(chat);
+    if (viewOnce &&
+        !(mimeType?.startsWith('image/') == true ||
+            mimeType?.startsWith('video/') == true)) {
+      throw ArgumentError('View once works for photos and videos.');
+    }
     final id = Ids.newId('msg');
     final saved = await mediaStore.importFile(
       chatId: chat.id,
@@ -364,6 +697,8 @@ class AppState extends ChangeNotifier {
       mediaSize: size,
       durationMs: durationMs,
       peaks: peaks,
+      isSticker: isSticker,
+      viewOnce: viewOnce && chat.kind != ChatKind.saved,
       replyToId: replyTo?.id,
       replyToSender: replyTo?.sender,
       replyToSnippet: replyTo == null ? null : snippetOf(replyTo),
@@ -374,12 +709,45 @@ class AppState extends ChangeNotifier {
       await db.insertOutgoing(message);
     }
     await reloadChats();
+    unawaited(ensureThumbnail(message));
     unawaited(sync?.flushOutbox() ?? Future.value());
+    scheduleBackupSync();
     return message;
+  }
+
+  /// Lazy thumbnail generation (once, cached on disk + DB).
+  final Set<String> _thumbInFlight = {};
+  Future<void> ensureThumbnail(Message message) async {
+    if (!message.isImage ||
+        message.mediaPath == null ||
+        message.thumbPath != null ||
+        !_thumbInFlight.add(message.id)) {
+      return;
+    }
+    try {
+      final thumb = await mediaStore.thumbnailFor(
+        chatId: message.chatId,
+        messageId: message.id,
+        sourcePath: message.mediaPath!,
+      );
+      if (thumb != null) {
+        await db.setThumbPath(message.id, thumb.path);
+        notifyListeners();
+      }
+    } catch (_) {
+      // Thumbnail is best-effort (DB may close during shutdown).
+    } finally {
+      _thumbInFlight.remove(message.id);
+    }
   }
 
   Future<bool> downloadMedia(Message message) async {
     final ok = await sync?.downloadMedia(message) ?? false;
+    if (ok) {
+      downloadFailures[message.chatId]?.removeWhere(
+        (f) => f.message.id == message.id,
+      );
+    }
     await reloadChats();
     return ok;
   }
@@ -394,6 +762,7 @@ class AppState extends ChangeNotifier {
       lastAt: now,
       createdBy: profile.displayName,
       createdAt: now,
+      disappearMs: defaultDisappearMs,
     );
     await db.upsertChat(chat);
     // Creator is first admin; meta publishes retained so joiners
@@ -421,6 +790,34 @@ class AppState extends ChangeNotifier {
       'memberCount': 1,
       'memberCountTs': now,
       'memberCountBy': identity.deviceId ?? '',
+      'roles': [
+        {
+          'id': identity.deviceId ?? '',
+          'name': profile.displayName,
+          'role': 'owner',
+          'by': identity.deviceId ?? '',
+          'at': now,
+        },
+      ],
+      'rolesTs': now,
+      'rolesBy': identity.deviceId ?? '',
+      'audit': [
+        {
+          'id': 'a_create_$now',
+          'at': now,
+          'actor': identity.deviceId ?? '',
+          'actorName': profile.displayName,
+          'action': 'role',
+          'target': identity.deviceId ?? '',
+          'targetName': profile.displayName,
+          'detail': 'Owner',
+        },
+      ],
+      'auditTs': now,
+      'auditBy': identity.deviceId ?? '',
+      'topics': <dynamic>[],
+      'topicsTs': now,
+      'topicsBy': identity.deviceId ?? '',
       'e2ee': false,
       'e2eeTs': now,
     });
@@ -453,6 +850,32 @@ class AppState extends ChangeNotifier {
     }
     final existing = await db.chat(roomId);
     if (existing != null && !existing.left) return existing;
+    // Strict cap + ban, when this phone already knows the meta
+    // (rejoin / previously seen). Unknown groups resolve via
+    // retained meta after joining ('full'/'banned' states).
+    final knownMeta = await db.groupMetaJson(roomId);
+    if (knownMeta != null) {
+      final safety = GroupSafety.fromMeta(knownMeta['safety']);
+      if (safety.isBanned(identity.deviceId ?? '')) {
+        throw StateError('You were banned from this group.');
+      }
+      final alreadyMember = existing != null && existing.joinState == 'joined';
+      if (!GroupRoles.canJoin(
+        memberCount: groups.memberCountOf(knownMeta),
+        alreadyMember: alreadyMember,
+      )) {
+        throw StateError(
+          'This group is full '
+          '(${GroupRoles.maxMembers} members).',
+        );
+      }
+      // Rejoining after removal clears the local removed state;
+      // the signed removal still blocks messages sent before
+      // this rejoin on other phones until approval/meta update.
+      if (safety.stateFor(identity.deviceId ?? '') == 'removed') {
+        // fall through: joinState checking resolves from meta
+      }
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final chat =
         (existing ??
@@ -489,6 +912,15 @@ class AppState extends ChangeNotifier {
   Future<void> resolveJoinCheck(String roomId) async {
     final chat = await db.chat(roomId);
     if (chat == null || chat.joinState != 'checking') return;
+    // Strict cap: known-full group refuses the new join even if
+    // no approval meta ever arrived.
+    final meta = await groups.metaFor(roomId);
+    final count = GroupCap.clampCount(meta['memberCount'] as num?);
+    if (!GroupCap.canJoin(count, alreadyMember: false)) {
+      await db.upsertChat(chat.copyWith(joinState: 'full'));
+      await reloadChats();
+      return;
+    }
     await db.upsertChat(chat.copyWith(joinState: 'joined'));
     await reloadChats();
     unawaited(sync?.syncNow() ?? Future.value());
@@ -546,7 +978,23 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setMediaVisibility(Chat chat, String value) async {
-    await db.upsertChat(chat.copyWith(mediaVisibility: value));
+    final fresh = await db.chat(chat.id) ?? chat;
+    await db.upsertChat(fresh.copyWith(mediaVisibility: value));
+    await reloadChats();
+  }
+
+  /// Per-chat gallery + auto-download overrides (this device).
+  Future<void> setChatAutoDownload(Chat chat, String value) async {
+    if (!const {'default', 'always', 'never'}.contains(value)) return;
+    final fresh = await db.chat(chat.id) ?? chat;
+    await db.upsertChat(fresh.copyWith(autoDownload: value));
+    await reloadChats();
+  }
+
+  Future<int> pendingForChat(String chatId) => db.pendingOutboxFor(chatId);
+
+  Future<void> retryOutbox() async {
+    await sync?.flushOutbox();
     await reloadChats();
   }
 
@@ -574,6 +1022,8 @@ class AppState extends ChangeNotifier {
       code: person.code,
       peerPubkey: person.pubkey,
       lastAt: DateTime.now().millisecondsSinceEpoch,
+      disappearMs: defaultDisappearMs,
+      blocked: await db.isBlocked(pubkey: person.pubkey),
     );
     await db.upsertChat(chat);
     await reloadChats();
@@ -583,18 +1033,56 @@ class AppState extends ChangeNotifier {
 
   Future<List<Message>> messages(String chatId) => db.messages(chatId);
 
-  Future<void> _requireCanSend(Chat chat) async {
-    if (chat.kind != ChatKind.group) return;
-    final meta = await groups.metaFor(chat.id);
-    final safety = GroupSafety.fromMeta(meta['safety']);
-    if (safety.raw['announcement'] == true &&
-        !groups.isAdmin(meta, identity.deviceId ?? '')) {
-      throw StateError('Only group admins can send messages here.');
+  /// Chat history page (30-50): newest first call, then pass
+  /// the oldest loaded message as cursor for older pages.
+  Future<({List<Message> messages, bool hasMore})> messagesPage(
+    String chatId, {
+    int limit = 40,
+    Message? before,
+  }) => db.messagesPage(
+    chatId,
+    limit: limit.clamp(30, 50),
+    beforeCreatedAt: before?.createdAt,
+    beforeId: before?.id,
+  );
+
+  /// Tap a clock/failed tick: retry the durable outbox now.
+  Future<void> retryMessage(Message message) async {
+    await db.retryOutbox(message.id);
+    await reloadChats();
+    unawaited(sync?.flushOutbox() ?? Future.value());
+  }
+
+  Future<void> pauseTransfer(Message message) async {
+    await sync?.pauseTransfer(message.id);
+    notifyListeners();
+  }
+
+  Future<void> resumeTransfer(Message message) async {
+    unawaited(sync?.resumeTransfer(message) ?? Future.value());
+  }
+
+  /// Voice note played on this phone -> played receipt (blue
+  /// ticks + 'played' for the sender). Idempotent server-side
+  /// by receipt primary key; local guard in VoicePlayer.
+  void noteVoicePlayed(Message message) {
+    if (message.mine) return;
+    unawaited(
+      sync?.sendReceipt(message.chatId, message.id, 'played') ?? Future.value(),
+    );
+  }
+
+  Future<void> _requireCanSend(Chat chat, {String text = ''}) async {
+    final fresh = await db.chat(chat.id) ?? chat;
+    if (fresh.blocked) {
+      throw StateError('You blocked this person. Unblock to message them.');
     }
+    if (chat.kind != ChatKind.group) return;
+    await groups.requireCanSend(chat.id, text: text);
   }
 
   Future<Message> sendText(Chat chat, String text, {Message? replyTo}) async {
-    await _requireCanSend(chat);
+    await _requireCanSend(chat, text: text);
     final message = Message(
       id: Ids.newId('msg'),
       chatId: chat.id,
@@ -636,6 +1124,9 @@ class AppState extends ChangeNotifier {
     // Opening a chat heals E2EE: bundle announce + keyreq for any
     // locked messages + pull (PWA onRoomSwitch parity).
     unawaited(sync?.healRoom(chatId) ?? Future.value());
+    unawaited(sync?.markChatReadReceipts(chatId) ?? Future.value());
+    sync?.cancelDigest(chatId);
+    scheduleBackupSync();
   }
 
   void closedChat(String chatId) {
@@ -648,8 +1139,15 @@ class AppState extends ChangeNotifier {
       username: profile.username,
       code: profile.code,
       photo: profile.photo,
+      bio: profile.bio,
     );
     await db.setSetting('display_name', profile.displayName);
+    notifyListeners();
+  }
+
+  Future<void> setSmartLargeGroups(bool value) async {
+    smartLargeGroups = value;
+    await db.setSetting('smart_large_groups', value ? '1' : '0');
     notifyListeners();
   }
 
@@ -663,8 +1161,14 @@ class AppState extends ChangeNotifier {
   static String snippetOf(Message m) {
     final text = m.deleted
         ? 'This message was deleted'
+        : m.isSticker
+        ? '🧩 Sticker'
+        : m.isContact
+        ? m.contact!.fallbackText
+        : m.isEvent
+        ? '📅 ${m.event!.title}'
         : m.body.isNotEmpty
-        ? m.body
+        ? spoilerSafeText(m.body)
         : m.isVoice
         ? '🎤 Voice note'
         : m.hasMedia
@@ -677,8 +1181,211 @@ class AppState extends ChangeNotifier {
   Future<List<Message>> pinned(String chatId) => db.pinnedMessages(chatId);
   Future<List<Message>> starred() => db.starredMessages();
 
-  void notifyTyping(String chatId) =>
-      unawaited(sync?.publishTyping(chatId) ?? Future.value());
+  /// Lock screen unlocked: rebuild root (overlay above routes).
+  void appUnlocked() => notifyListeners();
+
+  void notifyTyping(String chatId) {
+    if (privacyGate.hideTyping) return; // ghost mode
+    unawaited(sync?.publishTyping(chatId) ?? Future.value());
+  }
+
+  // ---- feature gaps: organization, scheduled, reminders,
+  // forward, local search (docs/FEATURE-GAPS.md) ----
+
+  Timer? _gapTimer;
+
+  /// Start the 30s on-device ticker that sends due scheduled
+  /// messages and fires due reminders. Also runs once immediately
+  /// so anything that came due while the app was closed goes out
+  /// on open — the honest local-first limit: nothing is held on a
+  /// server, so a phone that is off cannot send (by design).
+  void startFeatureGapTicker() {
+    _gapTimer?.cancel();
+    unawaited(processDueFeatureGaps());
+    _gapTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => unawaited(processDueFeatureGaps()),
+    );
+  }
+
+  Future<void> setChatPinned(Chat chat, bool pinned) async {
+    await db.updateChatOrganization(
+      chat.id,
+      pinnedAt: pinned ? DateTime.now().millisecondsSinceEpoch : 0,
+    );
+    await reloadChats();
+  }
+
+  Future<void> setChatArchived(Chat chat, bool archived) async {
+    await db.updateChatOrganization(chat.id, archived: archived);
+    await reloadChats();
+  }
+
+  Future<void> setChatFolder(Chat chat, String? folder) async {
+    final name = folder?.trim();
+    await db.updateChatOrganization(
+      chat.id,
+      folder: (name == null || name.isEmpty) ? null : name,
+      clearFolder: name == null || name.isEmpty,
+    );
+    await reloadChats();
+  }
+
+  Future<ScheduledMessage> scheduleMessage(
+    Chat chat,
+    String text,
+    int sendAtMs,
+  ) async {
+    final body = text.trim();
+    if (body.isEmpty) throw StateError('Write a message first.');
+    final error = validateSchedule(
+      sendAtMs,
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    if (error != null) throw StateError(error);
+    final item = ScheduledMessage(
+      id: Ids.newId('sched'),
+      chatId: chat.id,
+      body: body,
+      sendAt: sendAtMs,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await db.insertScheduled(item);
+    notifyListeners();
+    return item;
+  }
+
+  Future<List<ScheduledMessage>> scheduledFor(String chatId) =>
+      db.scheduledFor(chatId);
+
+  Future<void> cancelScheduled(String id) async {
+    await db.deleteScheduled(id);
+    notifyListeners();
+  }
+
+  Future<MessageReminder> remindAbout(Message message, int remindAtMs) async {
+    if (remindAtMs <= DateTime.now().millisecondsSinceEpoch) {
+      throw StateError('Pick a future time for the reminder.');
+    }
+    final item = MessageReminder(
+      id: Ids.newId('rem'),
+      chatId: message.chatId,
+      messageId: message.id,
+      snippet: snippetOf(message),
+      remindAt: remindAtMs,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await db.insertReminder(item);
+    notifyListeners();
+    return item;
+  }
+
+  Future<List<MessageReminder>> pendingReminders() => db.pendingReminders();
+
+  Future<void> cancelReminder(String id) async {
+    await db.deleteReminder(id);
+    notifyListeners();
+  }
+
+  bool _processingGaps = false;
+
+  /// Send due scheduled messages through the normal E2EE path and
+  /// fire due reminders into Saved messages + a local notification.
+  /// Claim-then-send (delete first) so a crash cannot double-send;
+  /// on a send refusal the item is re-queued 15 minutes later.
+  Future<void> processDueFeatureGaps({int? nowMs}) async {
+    // A call during a run (bootstrap tick vs a just-due item)
+    // must not be dropped or double-claim: wait, then run.
+    while (_processingGaps) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    _processingGaps = true;
+    try {
+      final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+      for (final item in await db.dueScheduled(now)) {
+        await db.deleteScheduled(item.id);
+        final chat = await db.chat(item.chatId);
+        if (chat == null || chat.left) continue;
+        try {
+          await sendText(chat, item.body);
+        } catch (_) {
+          await db.insertScheduled(
+            ScheduledMessage(
+              id: item.id,
+              chatId: item.chatId,
+              body: item.body,
+              sendAt: now + 15 * 60 * 1000,
+              createdAt: item.createdAt,
+            ),
+          );
+        }
+      }
+      for (final item in await db.dueReminders(now)) {
+        await db.completeReminder(item.id);
+        final saved = await db.chat('saved');
+        if (saved != null) {
+          await sendText(saved, '⏰ Reminder: ${item.snippet}');
+        }
+        try {
+          await notifications.showMessage(
+            chatId: 'saved',
+            title: 'Reminder',
+            body: item.snippet,
+            showPreview: showPreview,
+          );
+        } catch (_) {
+          // Notification permission off: the Saved note still lands.
+        }
+      }
+    } finally {
+      _processingGaps = false;
+    }
+  }
+
+  /// Forward [messages] to each chat in [targets] through the
+  /// normal encrypted send path. Media already on this phone is
+  /// re-sent as a fresh encrypted attachment; media not downloaded
+  /// forwards as caption/filename text (keys never leave the
+  /// original chat). Returns how many messages were forwarded.
+  Future<int> forwardMessages(
+    List<Message> messages,
+    List<Chat> targets,
+  ) async {
+    final forwardable = messages.where(isForwardable).toList()
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    var sent = 0;
+    for (final target in targets) {
+      for (final m in forwardable) {
+        if (m.mediaPath != null && m.mediaName != null) {
+          await sendAttachment(
+            target,
+            sourcePath: m.mediaPath!,
+            fileName: m.mediaName!,
+            mimeType: m.mediaType,
+            size: m.mediaSize,
+            caption: m.body,
+            durationMs: m.durationMs,
+            peaks: m.peaks,
+          );
+          sent++;
+        } else {
+          final text = forwardFallbackText(m);
+          if (text.isEmpty) continue;
+          await sendText(target, text);
+          sent++;
+        }
+      }
+    }
+    await reloadChats();
+    return sent;
+  }
+
+  /// Local-only message search (query never leaves the phone).
+  Future<List<({Message message, String chatTitle})>> searchMessages(
+    String query, {
+    MessageSearchKind kind = MessageSearchKind.all,
+    String? chatId,
+  }) => db.searchMessages(query, kind: kind, chatId: chatId);
 
   /// Toggle my reaction (PWA toggleReaction semantics).
   Future<void> toggleReaction(Chat chat, Message message, String emoji) async {
@@ -776,6 +1483,15 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setChatWallpaper(String value) async {
+    chatWallpaper = switch (value) {
+      'plain' || 'marigold' => value,
+      _ => 'doodle',
+    };
+    await db.setSetting('chat_wallpaper', chatWallpaper);
+    notifyListeners();
+  }
+
   Future<void> setLanguage(String value) async {
     language = value == 'hi' ? 'hi' : 'en';
     await db.setSetting('language', language);
@@ -802,7 +1518,13 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setPrivacy({bool? findable, bool? hideOnlineValue}) async {
+  Future<void> setPrivacy({
+    bool? findable,
+    bool? hideOnlineValue,
+    bool? ghost,
+    bool? hideTypingValue,
+    bool? readReceiptsValue,
+  }) async {
     if (findable != null) {
       directoryFindable = findable;
       await db.setSetting('directory_findable', findable ? '1' : '0');
@@ -811,8 +1533,347 @@ class AppState extends ChangeNotifier {
       hideOnline = hideOnlineValue;
       await db.setSetting('hide_online', hideOnlineValue ? '1' : '0');
     }
+    if (ghost != null) {
+      ghostMode = ghost;
+      await db.setSetting('ghost_mode', ghost ? '1' : '0');
+    }
+    if (hideTypingValue != null) {
+      hideTyping = hideTypingValue;
+      await db.setSetting('hide_typing', hideTypingValue ? '1' : '0');
+    }
+    if (readReceiptsValue != null) {
+      readReceipts = readReceiptsValue;
+      await db.setSetting('read_receipts', readReceiptsValue ? '1' : '0');
+    }
     notifyListeners();
   }
+
+  Future<void> setMentionsOnlyLargeGroups(bool v) async {
+    mentionsOnlyLargeGroups = v;
+    sync?.mentionsOnlyLargeGroups = v;
+    await db.setSetting('mentions_only_large_groups', v ? '1' : '0');
+    notifyListeners();
+  }
+
+  Future<void> setDefaultDisappear(int ms) async {
+    if (!const {0, 86400000, 604800000, 7776000000}.contains(ms)) return;
+    defaultDisappearMs = ms;
+    await db.setSetting('default_disappear_ms', '$ms');
+    notifyListeners();
+  }
+
+  // ---- locked chats / block / report ----
+  Future<void> setChatLocked(Chat chat, bool locked) async {
+    if (locked && !appLock.hasPin) {
+      throw StateError('Set an app PIN first (Settings > Privacy).');
+    }
+    await db.setChatLocked(chat.id, locked);
+    if (locked && lastChatId == chat.id) {
+      lastChatId = null;
+      await db.setSetting('last_chat_id', null);
+    }
+    await reloadChats();
+  }
+
+  Future<void> blockChat(Chat chat) async {
+    await db.blockPerson(
+      BlockedPerson(
+        pubkey: chat.peerPubkey ?? '',
+        name: chat.title,
+        username: chat.username,
+        blockedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    await reloadChats();
+  }
+
+  Future<void> blockPerson({
+    String? pubkey,
+    String? deviceId,
+    String name = '',
+    String? username,
+  }) async {
+    await db.blockPerson(
+      BlockedPerson(
+        pubkey: pubkey ?? '',
+        deviceId: deviceId,
+        name: name,
+        username: username,
+        blockedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    await reloadChats();
+  }
+
+  Future<void> unblock(BlockedPerson person) async {
+    await db.unblockPerson(person);
+    await reloadChats();
+  }
+
+  bool isBlockedChat(Chat chat) =>
+      chat.blocked ||
+      blocked.any((b) => b.pubkey.isNotEmpty && b.pubkey == chat.peerPubkey);
+
+  /// File a report: stored on this device, optional block, and
+  /// for a group also sent E2EE into the group so admins see it.
+  /// There is no central moderation server to send it to.
+  Future<ReportRecord> report({
+    required Chat chat,
+    required String reason,
+    String details = '',
+    Message? message,
+    bool alsoBlock = false,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final record = ReportRecord(
+      id: Ids.newId('report'),
+      chatId: chat.id,
+      targetPubkey: message?.senderPubkey ?? chat.peerPubkey,
+      targetName: message?.sender ?? chat.title,
+      messageId: message?.id,
+      snippet: message == null ? '' : snippetOf(message),
+      reason: ReportRecord.reasons.contains(reason) ? reason : 'Other',
+      details: details.trim(),
+      createdAt: now,
+    );
+    await db.saveReport(record);
+    if (chat.kind == ChatKind.group && sync != null) {
+      await sync!.sendSideEvent(chat.id, 'reports', {
+        'kind': 'report',
+        'v': 1,
+        'id': 'rp_${record.id}',
+        'reportId': record.id,
+        'targetPub': record.targetPubkey ?? '',
+        'targetName': record.targetName,
+        'messageId': record.messageId ?? '',
+        'snippet': record.snippet,
+        'reason': record.reason,
+        'details': record.details,
+        'byId': identity.deviceId ?? '',
+        'byName': profile.displayName,
+        'ts': now,
+      });
+    }
+    if (alsoBlock) {
+      await blockPerson(
+        pubkey: record.targetPubkey,
+        deviceId: message?.senderId,
+        name: record.targetName,
+        username: chat.kind == ChatKind.dm ? chat.username : null,
+      );
+    }
+    notifyListeners();
+    return record;
+  }
+
+  Future<List<ReportRecord>> reports() => db.reports();
+
+  /// Disappearing timer for a DM (groups use group meta/admin).
+  /// Applied locally at once and sent E2EE so the peer's phone
+  /// applies the same timer to new messages.
+  Future<void> setDmDisappear(Chat chat, int ms) async {
+    if (!const {0, 86400000, 604800000, 7776000000}.contains(ms)) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await db.setSetting('disappear_ts:${chat.id}', '$now');
+    final fresh = await db.chat(chat.id) ?? chat;
+    await db.upsertChat(fresh.copyWith(disappearMs: ms));
+    if (sync != null && chat.kind == ChatKind.dm) {
+      await sync!.sendSideEvent(chat.id, 'privacy', {
+        'kind': 'disappear',
+        'v': 1,
+        'id': 'dp_${chat.id}_$now',
+        'ms': ms,
+        'byId': identity.deviceId ?? '',
+        'byName': profile.displayName,
+        'ts': now,
+      });
+    }
+    await reloadChats();
+  }
+
+  /// Receiver opened a view-once item: scrub this copy, tell the
+  /// sender (opened receipt), delete the file.
+  Future<void> consumeViewOnce(Message message) async {
+    final path = await db.scrubViewOnce(message.id);
+    if (path != null) {
+      try {
+        await mediaStore.deleteFile(path);
+      } catch (_) {}
+    }
+    unawaited(
+      sync?.sendViewOnceOpened(message.chatId, message.id) ?? Future.value(),
+    );
+    notifyListeners();
+  }
+
+  // ---- status ----
+  List<String> resolveStatusRooms(StatusAudience audience) {
+    final joined = chats.where(
+      (c) => !c.left && c.joinState == 'joined' && !c.blocked,
+    );
+    return switch (audience.kind) {
+      StatusAudienceKind.contacts =>
+        joined.where((c) => c.kind == ChatKind.dm).map((c) => c.id).toList(),
+      StatusAudienceKind.groups =>
+        joined.where((c) => c.kind == ChatKind.group).map((c) => c.id).toList(),
+      StatusAudienceKind.custom =>
+        audience.roomIds.where((id) => joined.any((c) => c.id == id)).toList(),
+    };
+  }
+
+  Future<void> setStatusAudience(StatusAudience audience) async {
+    statusAudience = audience;
+    await db.setSetting('status_audience', jsonEncode(audience.toJson()));
+    notifyListeners();
+  }
+
+  /// Post a 24h status. [mediaData] is a compressed image data
+  /// URL; it travels only inside each room's Signal envelope.
+  Future<StatusUpdate> postStatus({
+    String text = '',
+    int bgColor = 0xFF075E54,
+    int theme = 0,
+    String kind = 'text',
+    String? mediaData,
+    String? mediaPath,
+    List<int>? mediaBytes,
+    int durationMs = 0,
+    StatusAudience? audience,
+  }) async {
+    final aud = audience ?? statusAudience;
+    final rooms = resolveStatusRooms(aud);
+    if (rooms.isEmpty) {
+      throw StateError(
+        aud.kind == StatusAudienceKind.groups
+            ? 'Join a group first, or pick another audience.'
+            : 'No chats to share with yet. Message someone first, '
+                  'or pick another audience.',
+      );
+    }
+    if (kind == 'text' && text.trim().isEmpty) {
+      throw ArgumentError('Write something or add a photo.');
+    }
+    if (mediaData != null && mediaData.length > 900000) {
+      throw ArgumentError('That file is too large for Status.');
+    }
+    // Video: AES-GCM encrypt, upload ciphertext to Blossom; the
+    // key travels only inside each room's Signal envelope.
+    String? mediaUrl;
+    EncryptedMedia? enc;
+    if (kind == 'video') {
+      if (mediaBytes == null || mediaBytes.isEmpty) {
+        throw ArgumentError('Pick a video first.');
+      }
+      if (mediaBytes.length > 25 * 1024 * 1024) {
+        throw ArgumentError('Video status is limited to 25 MB.');
+      }
+      enc = await MediaCrypto.encrypt(mediaBytes);
+      mediaUrl = await BlossomClient().uploadBytes(
+        bytes: enc.bytes,
+        secret: identity.secret,
+        contentType: 'application/octet-stream',
+      );
+      if (mediaUrl == null) {
+        throw StateError(
+          'Video upload failed. Check your connection and retry.',
+        );
+      }
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final status = StatusUpdate(
+      id: Ids.newId('status'),
+      authorPubkey: identity.publicKeyHex ?? '',
+      authorId: identity.deviceId ?? '',
+      authorName: profile.displayName,
+      kind: kind,
+      body: text.trim().length > 700
+          ? text.trim().substring(0, 700)
+          : text.trim(),
+      bgColor: bgColor,
+      theme: theme.clamp(0, 7),
+      mediaPath: mediaPath,
+      mediaData: mediaData,
+      mediaUrl: mediaUrl,
+      mediaKey: enc?.keyB64,
+      mediaIv: enc?.ivB64,
+      mediaTag: enc?.tagB64,
+      mediaHash: enc?.hashHex,
+      durationMs: durationMs,
+      createdAt: now,
+      expiresAt: now + StatusUpdate.lifetimeMs,
+      mine: true,
+      audience: StatusAudience(kind: aud.kind, roomIds: rooms),
+      roomId: rooms.first,
+    );
+    await db.saveStatus(status);
+    await setStatusAudience(aud);
+    if (sync != null) {
+      for (final room in rooms) {
+        await sync!.sendSideEvent(
+          room,
+          'status',
+          sync!.statusEventFor(status, room),
+        );
+      }
+    }
+    await reloadChats();
+    return status;
+  }
+
+  Future<void> deleteStatus(StatusUpdate status) async {
+    await db.deleteStatus(status.id);
+    if (status.mediaPath != null) {
+      try {
+        await mediaStore.deleteFile(status.mediaPath!);
+      } catch (_) {}
+    }
+    await reloadChats();
+  }
+
+  /// Mark viewed + (unless ghost/receipts off) tell the author.
+  Future<void> viewStatus(StatusUpdate status) async {
+    if (status.mine || status.viewed) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await db.markStatusViewed(status.id, now);
+    if (sync != null && privacyGate.sendReadReceipts) {
+      await sync!.sendSideEvent(status.roomId, 'status', {
+        'kind': 'status-view',
+        'v': 1,
+        'id': 'sv_${status.id}',
+        'statusId': status.id,
+        'viewerPub': identity.publicKeyHex ?? '',
+        'byId': identity.deviceId ?? '',
+        'byName': profile.displayName,
+        'ts': now,
+      });
+    }
+    await reloadChats();
+  }
+
+  Future<List<StatusView>> statusViews(StatusUpdate status) =>
+      db.statusViews(status.id);
+
+  /// Reply to a status: a normal E2EE DM to its author quoting it.
+  Future<Chat> replyToStatus(StatusUpdate status, String text) async {
+    final chat = await openDm(
+      Person(pubkey: status.authorPubkey, name: status.authorName),
+    );
+    final quote = status.body.isNotEmpty
+        ? status.body
+        : status.isImage
+        ? '📷 Photo status'
+        : 'Status';
+    await sendText(chat, '↩ Status: $quote\n${text.trim()}');
+    return chat;
+  }
+
+  /// Ghost mode (privacy gate): no presence/typing/read receipts.
+  Future<void> setGhostMode(bool v) =>
+      setPrivacy(ghost: v, hideOnlineValue: v ? true : null);
+
+  /// On-device translation (never a server — see translator.dart).
+  TranslationResult translateMessage(String text) =>
+      OnDeviceTranslator.translate(text);
 
   Future<void> setEnterSend(bool v) async {
     enterSend = v;
@@ -820,19 +1881,79 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setProfilePhoto(String? dataUrl) async {
+  /// Avatar scopes with a change currently publishing
+  /// (optimistic UI spinner over initials/photo).
+  final Set<String> pendingAvatars = {};
+
+  Future<List<int>> _avatarStamps(String scope) async {
+    final raw = await db.setting('avatar_changes:$scope') ?? '';
+    return raw.split(',').map(int.tryParse).whereType<int>().toList();
+  }
+
+  /// Throws StateError with wait time when over 5/hour.
+  Future<void> _checkAvatarRate(String scope) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final stamps = await _avatarStamps(scope);
+    if (!AvatarRateLimit.canChange(stamps, now)) {
+      final wait = AvatarRateLimit.retryAfterMinutes(stamps, now);
+      throw StateError(
+        'Photo can be changed ${AvatarRateLimit.maxPerHour} times '
+        'an hour. Try again in $wait min.',
+      );
+    }
+  }
+
+  Future<void> _recordAvatarChange(String scope) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final stamps = AvatarRateLimit.prune(await _avatarStamps(scope), now)
+      ..add(now);
+    await db.setSetting('avatar_changes:$scope', stamps.join(','));
+  }
+
+  Future<void> setProfilePhoto(String? dataUrl, {bool checkRate = true}) async {
     if (dataUrl != null &&
-        (dataUrl.length > 30000 || !dataUrl.startsWith('data:image/'))) {
+        (dataUrl.length > 400000 || !dataUrl.startsWith('data:image/'))) {
       throw ArgumentError('That photo is too large.');
     }
-    profile = Profile(
-      displayName: profile.displayName,
-      username: profile.username,
-      code: profile.code,
-      photo: dataUrl,
-    );
-    await db.setSetting('profile_photo', dataUrl);
+    if (dataUrl != null && checkRate) await _checkAvatarRate('profile');
+    // Optimistic: local profile updates immediately; initials
+    // show until the WebP decodes (GroupAvatar).
+    pendingAvatars.add('profile');
     notifyListeners();
+    try {
+      if (dataUrl != null && checkRate) {
+        await _recordAvatarChange('profile');
+      }
+      profile = Profile(
+        displayName: profile.displayName,
+        username: profile.username,
+        code: profile.code,
+        photo: dataUrl,
+        bio: profile.bio,
+      );
+      await db.setSetting('profile_photo', dataUrl);
+      scheduleBackupSync();
+    } finally {
+      pendingAvatars.remove('profile');
+      notifyListeners();
+    }
+  }
+
+  /// Group logo: rate-limited 5/hr, optimistic local meta,
+  /// silent update — retained meta + share preview only, never
+  /// a chat notice or push (no push spam).
+  Future<void> setGroupLogo(Chat chat, String dataUrl) async {
+    if (dataUrl.isNotEmpty) await _checkAvatarRate('group:${chat.id}');
+    pendingAvatars.add(chat.id);
+    notifyListeners();
+    try {
+      await groups.setLogo(chat.id, dataUrl);
+      if (dataUrl.isNotEmpty) await _recordAvatarChange('group:${chat.id}');
+      await reloadChats();
+    } finally {
+      pendingAvatars.remove(chat.id);
+      notifyListeners();
+    }
   }
 
   Future<void> _persistUsername(String? pending, String status) async {
@@ -904,6 +2025,7 @@ class AppState extends ChangeNotifier {
       username: username,
       code: profile.code,
       photo: profile.photo,
+      bio: profile.bio,
     );
     await db.setSetting('username', username);
     await _persistUsername(null, 'saved');
@@ -918,6 +2040,8 @@ class AppState extends ChangeNotifier {
     bool allowMultiple = true,
     String voterVis = 'everyone',
     int endAt = 0,
+    int quizCorrect = -1,
+    String? quizExplanation,
   }) async {
     await _requireCanSend(chat);
     final poll = PollData.fromWire({
@@ -926,6 +2050,9 @@ class AppState extends ChangeNotifier {
       'allowMultiple': allowMultiple,
       'voterVis': voterVis,
       'endAt': endAt,
+      if (quizCorrect >= 0) 'quizCorrect': quizCorrect,
+      if (quizExplanation != null && quizExplanation.trim().isNotEmpty)
+        'quizExplanation': quizExplanation.trim(),
     });
     if (poll == null) {
       throw ArgumentError('A poll needs a question and 2–12 options.');
@@ -963,6 +2090,95 @@ class AppState extends ChangeNotifier {
 
   Future<List<PollVote>> pollVotes(Message poll) =>
       db.pollVotes(poll.chatId, poll.id);
+
+  /// All poll votes in a chat, one query (chat load N+1 fix).
+  Future<Map<String, List<PollVote>>> pollVotesForChat(String chatId) =>
+      db.pollVotesForChat(chatId);
+
+  Future<void> setLowRamMode(bool value) async {
+    lowRamMode = value;
+    sync?.lowRam = LowRamPolicy(enabled: value);
+    await db.setSetting('low_ram_mode', value ? '1' : '0');
+    notifyListeners();
+  }
+
+  /// Forward with guardrails + watermark. Media forwards as a
+  /// fresh attachment from the on-device copy; text carries the
+  /// watermark note. Locked/deleted/disappearing/poll refused.
+  Future<Message> forwardMessage(Chat target, Message source) async {
+    final guard = forwardGuard(source);
+    if (!guard.allowed) throw StateError(guard.reason);
+    if (source.hasMedia && source.mediaPath != null) {
+      return sendAttachment(
+        target,
+        sourcePath: source.mediaPath!,
+        fileName: source.mediaName ?? 'file',
+        mimeType: source.mediaType,
+        size: source.mediaSize,
+      );
+    }
+    return sendText(
+      target,
+      forwardedBody(source, nameSender: target.kind == ChatKind.group),
+    );
+  }
+
+  /// Send a checklist/task message (markdown task lines).
+  Future<Message> sendChecklist(Chat chat, List<String> tasks) async {
+    final items = [
+      for (final t in tasks.map((e) => e.trim()).where((e) => e.isNotEmpty))
+        ChecklistItem(text: t, done: false),
+    ];
+    if (items.isEmpty) throw ArgumentError('Add at least one task.');
+    return sendText(chat, renderChecklist(items));
+  }
+
+  /// Tick/untick a checklist task (any member; side event).
+  Future<void> toggleChecklist(Chat chat, Message message, int index) async {
+    final next = toggleChecklistItem(message.body, index);
+    if (next == null) return;
+    final event = {
+      'kind': 'checklist-toggle',
+      'v': 1,
+      'id': 'c_${Ids.newId('x').substring(2)}',
+      'targetId': message.id,
+      'index': index,
+      'body': next,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'checklists', event);
+    } else {
+      await db.applyChecklistBody(message.id, next, event['ts'] as int);
+    }
+    notifyListeners();
+  }
+
+  /// Catch-up digest for a chat since [sinceMs].
+  Future<CatchUpDigest> catchUp(String chatId, int sinceMs) async {
+    final msgs = await db.messages(chatId, limit: 500);
+    return catchUpDigest(
+      msgs,
+      sinceMs: sinceMs,
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+      myUsername: profile.username,
+      myName: profile.displayName,
+    );
+  }
+
+  /// On-device smart search (filters: from:/has:/is:/before:/after:).
+  Future<List<Message>> smartSearchMessages(String query) async {
+    final recent = await db.recentMessages(limit: lowRamMode ? 500 : 2000);
+    return smartSearch(recent, query);
+  }
+
+  /// Reply chain for a message (oldest first), one batch query.
+  Future<List<Message>> replyChainFor(Message message) async {
+    final msgs = await db.messages(message.chatId, limit: 500);
+    return replyChain(message, {for (final m in msgs) m.id: m});
+  }
 
   Future<String> _myVoteKey(Message poll) async {
     if (!(poll.poll?.anonymous ?? false)) return identity.deviceId ?? '';
@@ -1049,6 +2265,176 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---- stickers / contact / event cards ----
+
+  StickerService? _stickers;
+  StickerService get stickers => _stickers ??= StickerService(db);
+
+  /// Send a library sticker through the existing encrypted media
+  /// pipeline (inline data URL, type:'sticker' — web renders it
+  /// as a sticker, older native as an image).
+  Future<Message> sendSticker(Chat chat, Sticker sticker) async {
+    final size = await File(sticker.path).length();
+    final message = await sendAttachment(
+      chat,
+      sourcePath: sticker.path,
+      fileName: 'sticker.webp',
+      mimeType: 'image/webp',
+      size: size,
+      isSticker: true,
+      caption: '🧩 Sticker',
+    );
+    await db.touchSticker(sticker.id, DateTime.now().millisecondsSinceEpoch);
+    notifyListeners();
+    return message;
+  }
+
+  Future<Message> _sendCard(
+    Chat chat, {
+    required String body,
+    ContactCard? contact,
+    EventData? event,
+  }) async {
+    await _requireCanSend(chat);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final message = Message(
+      id: Ids.newId('msg'),
+      chatId: chat.id,
+      sender: profile.displayName,
+      senderId: identity.deviceId,
+      senderPubkey: identity.publicKeyHex,
+      body: body,
+      createdAt: now,
+      expiresAt: chat.disappearMs > 0 ? now + chat.disappearMs : null,
+      status: chat.kind == ChatKind.saved
+          ? MessageStatus.sent
+          : MessageStatus.pending,
+      contact: contact,
+      event: event,
+    );
+    if (chat.kind == ChatKind.saved) {
+      await db.insertIncoming(message, countUnread: false);
+    } else {
+      await db.insertOutgoing(message);
+    }
+    await reloadChats();
+    unawaited(sync?.flushOutbox() ?? Future.value());
+    return message;
+  }
+
+  Future<Message> sendContact(Chat chat, ContactCard card) async {
+    final clean = ContactCard.fromWire(card.toJson());
+    if (clean == null) {
+      throw ArgumentError('Add a name for the contact card.');
+    }
+    return _sendCard(chat, body: clean.fallbackText, contact: clean);
+  }
+
+  Future<Message> sendEvent(Chat chat, EventData event) async {
+    final clean = EventData.fromWire(event.toJson());
+    if (clean == null || clean.when <= DateTime.now().millisecondsSinceEpoch) {
+      throw ArgumentError('Add an event title and a future date/time.');
+    }
+    return _sendCard(chat, body: '📅 ${clean.title}', event: clean);
+  }
+
+  /// Tap a contact card: open the DM. Pubkey cards open directly;
+  /// manual cards resolve by exact @username/code search.
+  Future<Chat> openContact(ContactCard card) async {
+    if (card.pubkey != null) {
+      return openDm(
+        Person(
+          pubkey: card.pubkey!,
+          name: card.name,
+          username: card.username,
+          code: card.code,
+          country: card.country,
+        ),
+      );
+    }
+    final query = card.username != null ? '@${card.username}' : card.code ?? '';
+    if (query.isEmpty) {
+      throw StateError(
+        'This card has no @username or code, so there is nobody to message.',
+      );
+    }
+    final results = await api.searchPeople(query);
+    final match = results.where((person) {
+      if (card.username != null) return person.username == card.username;
+      return person.code?.toUpperCase() == card.code;
+    }).firstOrNull;
+    if (match == null || match.pubkey.isEmpty) {
+      throw StateError('Could not find $query on X Group.');
+    }
+    return openDm(match);
+  }
+
+  Future<List<EventRsvp>> eventRsvps(Message event) =>
+      db.eventRsvps(event.chatId, event.id);
+
+  /// Toggle my RSVP (tap same response again removes it — web
+  /// semantics), E2EE side-event on the rsvps channel.
+  Future<void> toggleRsvp(Chat chat, Message event, String response) async {
+    if (event.event == null ||
+        event.event!.closedAt(DateTime.now().millisecondsSinceEpoch)) {
+      return;
+    }
+    final mine = await db.eventRsvp(chat.id, event.id, identity.deviceId ?? '');
+    final sideEvent = {
+      'kind': 'rsvp',
+      'v': 1,
+      'id': 'r_${Ids.newId('x').substring(2)}',
+      'eventId': event.id,
+      'response': response,
+      'remove': mine?.response == response,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'rsvps', sideEvent);
+    } else if (sideEvent['remove'] == true) {
+      await db.deleteEventRsvp(chat.id, event.id, identity.deviceId ?? '');
+    } else {
+      await db.saveEventRsvp(
+        EventRsvp(
+          chatId: chat.id,
+          eventId: event.id,
+          byId: identity.deviceId ?? '',
+          byName: profile.displayName,
+          response: response,
+          ts: sideEvent['ts'] as int,
+        ),
+      );
+    }
+    notifyListeners();
+  }
+
+  Future<void> cancelEvent(Chat chat, Message event) async {
+    if (!event.mine || event.event == null || event.event!.cancelled) return;
+    final sideEvent = {
+      'kind': 'event-cancel',
+      'v': 1,
+      'id': 'ec_${Ids.newId('x').substring(2)}',
+      'eventId': event.id,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'rsvps', sideEvent);
+    } else {
+      await db.updateEvent(
+        event.id,
+        event.event!.copyWith(
+          cancelled: true,
+          cancelledTs: sideEvent['ts'] as int,
+        ),
+      );
+    }
+    notifyListeners();
+  }
+
   // ---- safety numbers / identity change ----
   Future<String?> safetyNumber(Chat chat) async {
     final peer = chat.peerPubkey;
@@ -1101,6 +2487,11 @@ class AppState extends ChangeNotifier {
     return {
       'kind': 'x-group-recovery',
       'v': 1,
+      // Multi-device sync section: inside this password-wrapped
+      // E2EE bundle ONLY. The server stores opaque ciphertext;
+      // there is no plaintext server history. See
+      // _buildSyncSection/_applySyncSection.
+      'sync': await _buildSyncSection(),
       'exportedAt': DateTime.now().millisecondsSinceEpoch,
       'identity': {
         'v': 2,
@@ -1113,6 +2504,7 @@ class AppState extends ChangeNotifier {
           if (profile.username != null) 'username': profile.username,
           'deviceId': identity.deviceId,
           if (profile.photo != null) 'photo': profile.photo,
+          if (profile.bio != null) 'bio': profile.bio,
           if (profile.code != null)
             'code': {'code': profile.code, 'seq': 1, 'provisional': false},
         },
@@ -1130,6 +2522,314 @@ class AppState extends ChangeNotifier {
     };
   }
 
+  /// Budgeted sync payload: newest messages across chats
+  /// (union-merged on the other device), chat metadata, read
+  /// cursors, reactions for synced messages. Media BYTES never
+  /// sync here — hosted ciphertext refs + keys (inside the
+  /// encrypted bundle) let the other device fetch+decrypt;
+  /// inline media data is excluded. Cap keeps the whole bundle
+  /// under the client decrypt cap (~1.2MB ciphertext).
+  static const _syncBudgetChars = 520000;
+
+  Future<Map<String, dynamic>> _buildSyncSection() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final chats = <Map<String, dynamic>>[];
+    final readCursors = <String, int>{};
+    for (final c in await db.chats()) {
+      if (c.kind == ChatKind.saved || c.left) continue;
+      chats.add({
+        'id': c.id,
+        'kind': c.kind.name,
+        'title': c.title,
+        'username': ?c.username,
+        'code': ?c.code,
+        'peerPubkey': ?c.peerPubkey,
+        'muted': c.muted,
+        'favorite': c.favorite,
+        'disappearMs': c.disappearMs,
+        'lastAt': c.lastAt,
+      });
+      final cursor =
+          int.tryParse(await db.setting('read_cursor:${c.id}') ?? '') ?? 0;
+      if (cursor > 0) readCursors[c.id] = cursor;
+    }
+    final messages = <Map<String, dynamic>>[];
+    var used = 0;
+    for (final m in await db.recentMessages(limit: 600)) {
+      if (m.chatId == 'saved') continue;
+      final entry = <String, dynamic>{
+        'id': m.id,
+        'chatId': m.chatId,
+        'sender': m.sender,
+        'senderId': ?m.senderId,
+        'senderPubkey': ?m.senderPubkey,
+        'body': m.body,
+        'createdAt': m.createdAt,
+        'mine': m.mine,
+        'status': m.status.name,
+        'mediaName': ?m.mediaName,
+        'mediaType': ?m.mediaType,
+        'mediaSize': m.mediaSize,
+        'mediaUrl': ?m.mediaUrl,
+        'mediaKey': ?m.mediaKey,
+        'mediaIv': ?m.mediaIv,
+        'mediaTag': ?m.mediaTag,
+        'mediaHash': ?m.mediaHash,
+        'mediaChunks': ?m.mediaChunks,
+        'durationMs': m.durationMs,
+        'peaks': m.peaks,
+        'replyToId': ?m.replyToId,
+        'replyToSender': ?m.replyToSender,
+        'replyToSnippet': ?m.replyToSnippet,
+        'edited': m.edited,
+        'starred': m.starred,
+        'pinned': m.pinned,
+        'expiresAt': ?m.expiresAt,
+        'poll': ?m.poll?.toJson(),
+      };
+      final cost = jsonEncode(entry).length;
+      if (used + cost > _syncBudgetChars) continue;
+      used += cost;
+      messages.add(entry);
+    }
+    messages.sort(
+      (a, b) => (a['createdAt'] as int).compareTo(b['createdAt'] as int),
+    );
+    final syncedIds = messages.map((m) => m['id'] as String).toSet();
+    final reactions = <Map<String, dynamic>>[];
+    for (final c in await db.chats()) {
+      for (final r in await db.reactionsFor(c.id)) {
+        if (!syncedIds.contains(r.targetId)) continue;
+        reactions.add({
+          'chatId': r.chatId,
+          'targetId': r.targetId,
+          'byId': r.byId,
+          'byName': r.byName,
+          'emoji': r.emoji,
+          'ts': r.ts,
+        });
+        if (reactions.length >= 500) break;
+      }
+    }
+    return {
+      'v': 1,
+      'rev': now,
+      'deviceId': identity.deviceId ?? '',
+      'chats': chats.take(300).toList(),
+      'messages': messages,
+      'reactions': reactions,
+      'readCursors': readCursors,
+    };
+  }
+
+  /// Union-merge a sync section from another device: chats by
+  /// id (never wipe local), messages by id (tick/star/pin only
+  /// advance), reactions by primary key, read cursors by max.
+  /// Returns true when anything changed.
+  Future<bool> _applySyncSection(Object? raw) async {
+    if (raw is! Map || raw['v'] != 1) return false;
+    final rev = raw['rev'] is num ? (raw['rev'] as num).toInt() : 0;
+    final localRev = int.tryParse(await db.setting('sync_rev') ?? '') ?? 0;
+    var changed = false;
+    final chats = raw['chats'];
+    if (chats is List) {
+      for (final entry in chats.take(300)) {
+        if (entry is! Map) continue;
+        final id = entry['id'];
+        if (id is! String || !Rooms.isValid(id)) continue;
+        final kind = entry['kind'] == 'dm' ? ChatKind.dm : ChatKind.group;
+        await db.insertChatIfAbsent(
+          Chat(
+            id: id,
+            kind: kind,
+            title: (entry['title'] as String?) ?? 'Chat',
+            username: entry['username'] as String?,
+            code: entry['code'] as String?,
+            peerPubkey: entry['peerPubkey'] as String?,
+            lastAt: (entry['lastAt'] as num?)?.toInt() ?? 0,
+            muted: entry['muted'] == true,
+            favorite: entry['favorite'] == true,
+            disappearMs: (entry['disappearMs'] as num?)?.toInt() ?? 0,
+          ),
+        );
+      }
+    }
+    final messages = raw['messages'];
+    if (messages is List) {
+      for (final entry in messages.take(1000)) {
+        if (entry is! Map) continue;
+        final id = entry['id'];
+        final chatId = entry['chatId'];
+        if (id is! String || id.isEmpty || id.length > 128) continue;
+        if (chatId is! String || !Rooms.isValid(chatId)) continue;
+        if (await db.chat(chatId) == null) continue;
+        final status = MessageStatus.values.firstWhere(
+          (v) => v.name == entry['status'],
+          orElse: () => MessageStatus.sent,
+        );
+        final existing = await db.messageById(id);
+        if (existing != null) {
+          await db.setMessageStatus(id, status);
+          if (entry['starred'] == true && !existing.starred) {
+            await db.setStarred(id, true);
+            changed = true;
+          }
+          if (entry['pinned'] == true && !existing.pinned) {
+            await db.applyPin(
+              id,
+              true,
+              (entry['createdAt'] as num?)?.toInt() ?? 0,
+            );
+            changed = true;
+          }
+          continue;
+        }
+        final peaksRaw = entry['peaks'];
+        final syncMessage = Message(
+          id: id,
+          chatId: chatId,
+          sender: (entry['sender'] as String?) ?? 'X Group user',
+          senderId: entry['senderId'] as String?,
+          senderPubkey: entry['senderPubkey'] as String?,
+          body: (entry['body'] as String?) ?? '',
+          createdAt: (entry['createdAt'] as num?)?.toInt() ?? 0,
+          mine: entry['mine'] == true,
+          status: status,
+          mediaName: entry['mediaName'] as String?,
+          mediaType: entry['mediaType'] as String?,
+          mediaSize: (entry['mediaSize'] as num?)?.toInt() ?? 0,
+          mediaUrl: entry['mediaUrl'] as String?,
+          mediaKey: entry['mediaKey'] as String?,
+          mediaIv: entry['mediaIv'] as String?,
+          mediaTag: entry['mediaTag'] as String?,
+          mediaHash: entry['mediaHash'] as String?,
+          mediaChunks: entry['mediaChunks'] as String?,
+          durationMs: (entry['durationMs'] as num?)?.toInt() ?? 0,
+          peaks: peaksRaw is List
+              ? peaksRaw
+                    .whereType<num>()
+                    .map((e) => e.round().clamp(0, 100))
+                    .toList()
+              : const [],
+          replyToId: entry['replyToId'] as String?,
+          replyToSender: entry['replyToSender'] as String?,
+          replyToSnippet: entry['replyToSnippet'] as String?,
+          edited: entry['edited'] == true,
+          starred: entry['starred'] == true,
+          pinned: entry['pinned'] == true,
+          expiresAt: (entry['expiresAt'] as num?)?.toInt(),
+          poll: entry['poll'] is Map
+              ? PollData.fromWire(entry['poll'] as Map)
+              : null,
+        );
+        // My still-queued message from another device joins
+        // this device's outbox (same id: transports dedupe).
+        final inserted =
+            syncMessage.mine &&
+                syncMessage.status.isQueued &&
+                syncMessage.mediaName == null
+            ? await () async {
+                await db.insertOutgoing(syncMessage);
+                return true;
+              }()
+            : await db.insertIncoming(syncMessage, countUnread: false);
+        changed = inserted || changed;
+      }
+    }
+    final reactions = raw['reactions'];
+    if (reactions is List) {
+      for (final entry in reactions.take(500)) {
+        if (entry is! Map) continue;
+        final chatId = entry['chatId'];
+        final targetId = entry['targetId'];
+        final byId = entry['byId'];
+        final emoji = entry['emoji'];
+        if (chatId is! String ||
+            targetId is! String ||
+            byId is! String ||
+            emoji is! String ||
+            emoji.isEmpty) {
+          continue;
+        }
+        await db.applyReaction(
+          Reaction(
+            chatId: chatId,
+            targetId: targetId,
+            byId: byId,
+            byName: (entry['byName'] as String?) ?? 'Someone',
+            emoji: emoji.length > 8 ? emoji.substring(0, 8) : emoji,
+            ts: (entry['ts'] as num?)?.toInt() ?? 0,
+          ),
+          chatId: chatId,
+          targetId: targetId,
+          byId: byId,
+        );
+      }
+    }
+    final cursors = raw['readCursors'];
+    if (cursors is Map) {
+      for (final e in cursors.entries) {
+        if (e.key is! String || e.value is! num) continue;
+        final key = 'read_cursor:${e.key}';
+        final local = int.tryParse(await db.setting(key) ?? '') ?? 0;
+        final remote = (e.value as num).toInt();
+        if (remote > local) await db.setSetting(key, '$remote');
+      }
+    }
+    if (rev > localRev) await db.setSetting('sync_rev', '$rev');
+    if (changed) await reloadChats();
+    return changed;
+  }
+
+  /// Debounced auto-backup while signed in (was: bundle only
+  /// written at sign-in, so other devices restored stale state).
+  void scheduleBackupSync() {
+    if (_accountPassword == null || _recoveryBlocked) return;
+    _backupDebounce?.cancel();
+    _backupDebounce = Timer(const Duration(seconds: 8), () {
+      unawaited(_backupNow().catchError((_) {}));
+    });
+  }
+
+  /// Periodic multi-device pull while signed in: re-login
+  /// fetches the opaque bundle, merge its sync section only
+  /// (identity is never re-applied), then push local state.
+  void _startBackupSyncLoop() {
+    if (_backupTimer?.isActive ?? false) return;
+    _backupTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+      unawaited(pullBackupSync().catchError((_) => false));
+    });
+  }
+
+  Future<bool> pullBackupSync() async {
+    final username = accountUsername;
+    final password = _accountPassword;
+    if (username == null || password == null || _recoveryBlocked) {
+      return false;
+    }
+    final result = await api.login(
+      username,
+      password,
+      deviceId: identity.deviceId,
+      pubkey: identity.publicKeyHex,
+    );
+    var changed = false;
+    final bundleText = result.bundle;
+    if (bundleText is String && bundleText.isNotEmpty) {
+      final dec = await RecoveryCrypto.decryptEnvelope(
+        bundleText,
+        password,
+        'password',
+      );
+      _bundleKey = dec.bundleKey;
+      _recoveryWrap = dec.recoveryWrap;
+      final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
+      changed = await _applySyncSection(plain['sync']);
+    }
+    await _backupNow();
+    return changed;
+  }
+
   Future<String> _encryptBundle(
     String password, {
     String? recoveryCode,
@@ -1142,9 +2842,11 @@ class AppState extends ChangeNotifier {
       recoveryCode: recoveryCode,
       existingKey: _bundleKey,
       existingRecoveryWrap: _recoveryWrap,
+      existingGoogleWrap: _googleWrap,
     );
     _bundleKey = enc.bundleKey;
     _recoveryWrap = enc.recoveryWrap;
+    _googleWrap = enc.googleWrap;
     return enc.envelope;
   }
 
@@ -1176,6 +2878,7 @@ class AppState extends ChangeNotifier {
           ? (prof['code'] as Map)['code'] as String?
           : profile.code,
       photo: (prof['photo'] as String?) ?? profile.photo,
+      bio: (prof['bio'] as String?) ?? profile.bio,
     );
     await db.setSetting('display_name', profile.displayName);
     await db.setSetting('username', profile.username);
@@ -1185,6 +2888,7 @@ class AppState extends ChangeNotifier {
     await db.setSetting('username_status', usernameStatus);
     await db.setSetting('code', profile.code);
     await db.setSetting('profile_photo', profile.photo);
+    await db.setSetting('profile_bio', profile.bio);
     final now = DateTime.now().millisecondsSinceEpoch;
     final groups = bundle['groups'];
     if (groups is List) {
@@ -1230,12 +2934,14 @@ class AppState extends ChangeNotifier {
         }
       }
     }
+    await _applySyncSection(bundle['sync']);
     await reloadChats();
     unawaited(sync?.syncNow() ?? Future.value());
   }
 
   Future<void> _backupNow() async {
     if (_accountPassword == null || _recoveryBlocked) return;
+    _startBackupSyncLoop();
     final envelope = await _encryptBundle(_accountPassword!);
     await api.uploadBundle(envelope);
     lastBackupAt = '${DateTime.now().millisecondsSinceEpoch}';
@@ -1264,6 +2970,8 @@ class AppState extends ChangeNotifier {
         );
         _bundleKey = dec.bundleKey;
         _recoveryWrap = dec.recoveryWrap;
+        _googleWrap = dec.googleWrap;
+        _googleWrap = dec.googleWrap;
         final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
         await _applyBundle(plain);
         _accountPassword = password;
@@ -1311,10 +3019,16 @@ class AppState extends ChangeNotifier {
 
   Future<void> signOut() async {
     await api.logout();
+    await sessionStore.clear();
     accountUsername = null;
+    accountEmail = null;
+    emailVerified = null;
     _accountPassword = null;
     _bundleKey = null;
     _recoveryWrap = null;
+    _backupTimer?.cancel();
+    _backupDebounce?.cancel();
+    _googleWrap = null;
     await db.setSetting('account_username', null);
     notifyListeners();
   }
@@ -1368,6 +3082,7 @@ class AppState extends ChangeNotifier {
       );
       _bundleKey = dec.bundleKey;
       _recoveryWrap = dec.recoveryWrap;
+      _googleWrap = dec.googleWrap;
       plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
     }
     final envelope = plain == null
@@ -1393,11 +3108,328 @@ class AppState extends ChangeNotifier {
 
   Future<void> deleteAccount() async {
     await api.deleteAccount();
+    await sessionStore.clear();
     accountUsername = null;
     _accountPassword = null;
     _bundleKey = null;
     _recoveryWrap = null;
+    _backupTimer?.cancel();
+    _backupDebounce?.cancel();
+    _googleWrap = null;
     await db.setSetting('account_username', null);
     notifyListeners();
+  }
+
+  // ---- auth phase 2 ----
+
+  Future<void> setBio(String bio) async {
+    final clean = bio.trim();
+    if (clean.length > 160) {
+      throw ArgumentError('Bio is 160 characters max.');
+    }
+    profile = Profile(
+      displayName: profile.displayName,
+      username: profile.username,
+      code: profile.code,
+      photo: profile.photo,
+      bio: clean.isEmpty ? null : clean,
+    );
+    await db.setSetting('profile_bio', profile.bio);
+    notifyListeners();
+  }
+
+  Future<bool> get onboardingDone async =>
+      (await db.setting('onboarding_done')) == '1';
+
+  Future<void> markOnboardingDone() => db.setSetting('onboarding_done', '1');
+
+  /// Shared tail for v2 sign-in/register/Google/refresh results.
+  /// CRITICAL E2EE rule: auth never replaces identity by itself.
+  /// The bundle is applied only when it decrypts on this device
+  /// (password, recovery code, or opt-in Google wrap). A bundle
+  /// that cannot be opened leaves the current identity untouched
+  /// and blocks auto-backup so it is never overwritten.
+  Future<String> _applyAuthResult(
+    AuthResult result, {
+    String? password,
+    String? googleSecret,
+  }) async {
+    accountUsername = result.username.isEmpty
+        ? accountUsername
+        : result.username;
+    accountEmail = result.email ?? accountEmail;
+    emailVerified = result.emailVerified ?? emailVerified;
+    accountStatus = result.accountStatus;
+    deleteAfter = result.deleteAfter;
+    googleWrapEnabled = result.googleWrapEnabled;
+    hasPassword = result.hasPassword ?? hasPassword;
+    hasRecoveryCode = result.hasRecoveryCode ?? hasRecoveryCode;
+    if (accountUsername != null) {
+      await db.setSetting('account_username', accountUsername);
+    }
+    if (result.refreshToken != null && result.refreshToken!.isNotEmpty) {
+      await sessionStore.save(
+        refreshToken: result.refreshToken!,
+        username: accountUsername,
+      );
+    }
+    final bundleText = result.bundle;
+    if (bundleText is String && bundleText.isNotEmpty) {
+      final attempts = <(String, String)>[
+        if (password != null) (password, 'password'),
+        if (googleSecret != null && googleSecret.isNotEmpty)
+          (googleSecret, 'google'),
+      ];
+      for (final (secret, which) in attempts) {
+        try {
+          final dec = await RecoveryCrypto.decryptEnvelope(
+            bundleText,
+            secret,
+            which,
+          );
+          _bundleKey = dec.bundleKey;
+          _recoveryWrap = dec.recoveryWrap;
+          _googleWrap = dec.googleWrap;
+          final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
+          await _applyBundle(plain);
+          if (password != null) _accountPassword = password;
+          _recoveryBlocked = false;
+          notifyListeners();
+          return 'Identity restored on this phone.';
+        } catch (_) {
+          // Try the next wrap; never partially apply.
+        }
+      }
+      _recoveryBlocked = true;
+      notifyListeners();
+      return result.bundlePasswordStale
+          ? 'Signed in. Your password was reset by email, so the '
+                'saved backup needs your recovery code (or Google '
+                'recovery) to open. Nothing on this phone changed.'
+          : 'Signed in, but the saved backup could not be opened. '
+                'Nothing on this phone changed.';
+    }
+    if (password != null) _accountPassword = password;
+    _recoveryBlocked = false;
+    notifyListeners();
+    return 'Signed in.';
+  }
+
+  /// Username-or-email sign-in (v2), falling back to the legacy
+  /// username login while the staged server module is not yet
+  /// deployed (404). Email identifiers need the v2 server.
+  Future<String> signInIdentifier(String identifier, String password) async {
+    try {
+      final result = await api.loginV2(
+        identifier.trim(),
+        password,
+        deviceId: identity.deviceId,
+        deviceLabel: 'This phone',
+        pubkey: identity.publicKeyHex,
+      );
+      return _applyAuthResult(result, password: password);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404 && !identifier.contains('@')) {
+        return signIn(identifier, password);
+      }
+      rethrow;
+    }
+  }
+
+  /// Create account with email + verification code. Returns the
+  /// one-time recovery code and whether a verification email was
+  /// sent (false on the legacy fallback before server deploy).
+  Future<({String recoveryCode, bool verificationSent})> createAccountWithEmail(
+    String username,
+    String email,
+    String password,
+  ) async {
+    if (password.length < 8) {
+      throw ArgumentError('Password needs at least 8 characters.');
+    }
+    final code = RecoveryCrypto.generateRecoveryCode();
+    final envelope = await _encryptBundle(password, recoveryCode: code);
+    try {
+      final result = await api.registerV2(
+        username: username.trim(),
+        email: email.trim(),
+        password: password,
+        bundle: envelope,
+        recoveryCode: code,
+        deviceId: identity.deviceId,
+        deviceLabel: 'This phone',
+        pubkey: identity.publicKeyHex,
+      );
+      await _applyAuthResult(result, password: password);
+      hasRecoveryCode = true;
+      return (recoveryCode: code, verificationSent: true);
+    } on ApiException catch (e) {
+      if (e.statusCode != 404) rethrow;
+      // Staged server not deployed yet: create the legacy account
+      // so signup still works; email verification starts once
+      // auth_phase2 is deployed (docs/AUTH.md deploy order).
+      final result = await api.register(
+        username.trim(),
+        password,
+        bundle: envelope,
+        recoveryCode: code,
+        deviceId: identity.deviceId,
+        pubkey: identity.publicKeyHex,
+      );
+      accountUsername = result.username;
+      accountEmail = email.trim();
+      hasRecoveryCode = true;
+      _accountPassword = password;
+      _recoveryBlocked = false;
+      await db.setSetting('account_username', result.username);
+      notifyListeners();
+      return (recoveryCode: code, verificationSent: false);
+    }
+  }
+
+  /// Google primary sign-in. Throws a friendly setup message
+  /// until the owner supplies OAuth client IDs (docs/AUTH.md).
+  Future<String> signInWithGoogle({String? username}) async {
+    final identity0 = await googleGateway.signIn();
+    final result = await api.googleLogin(
+      identity0.idToken,
+      username: username,
+      deviceId: identity.deviceId,
+      deviceLabel: 'This phone',
+      pubkey: identity.publicKeyHex,
+    );
+    if (result.needsUsername) {
+      throw StateError('Pick a username to finish creating your account.');
+    }
+    return _applyAuthResult(result, googleSecret: result.googleSecret);
+  }
+
+  /// Rotate the stored refresh token on boot. Identity is NOT
+  /// touched here — this only restores the account session.
+  Future<bool> restoreSession() async {
+    final refresh = await sessionStore.refreshToken();
+    if (refresh == null || refresh.isEmpty) return false;
+    try {
+      final result = await api.refreshSession(refresh);
+      await _applyAuthResult(result);
+      return true;
+    } on ApiException catch (e) {
+      if (e.statusCode == 401 || e.statusCode == 404) {
+        await sessionStore.clear();
+      }
+      return false;
+    }
+  }
+
+  /// Opt-in Google recovery wrap. Requires a signed-in session
+  /// with the bundle key in memory (sign in with password first
+  /// on this phone). See docs/AUTH.md for the trade-off copy the
+  /// UI must show before calling this.
+  Future<void> enableGoogleRecovery() async {
+    final password = _accountPassword;
+    if (password == null || _bundleKey == null) {
+      throw StateError(
+        'Sign in with your password on this phone first, then '
+        'turn on Google recovery.',
+      );
+    }
+    final secret = await api.enableGoogleWrap();
+    if (secret.isEmpty) {
+      throw StateError('Google recovery could not be enabled.');
+    }
+    final bundle = await _buildBundle();
+    final enc = await RecoveryCrypto.encryptEnvelope(
+      jsonEncode(bundle),
+      password: password,
+      existingKey: _bundleKey,
+      existingRecoveryWrap: _recoveryWrap,
+      googleSecret: secret,
+    );
+    _googleWrap = enc.googleWrap;
+    await api.uploadBundle(enc.envelope);
+    googleWrapEnabled = true;
+    notifyListeners();
+  }
+
+  Future<void> disableGoogleRecovery() async {
+    final password = _accountPassword;
+    if (password == null || _bundleKey == null) {
+      throw StateError('Sign in with your password first.');
+    }
+    await api.disableGoogleWrap();
+    _googleWrap = null;
+    final envelope = await _encryptBundle(password);
+    await api.uploadBundle(envelope);
+    googleWrapEnabled = false;
+    notifyListeners();
+  }
+
+  /// DP change (phase 5): square-crop WebP 512, optimistic
+  /// initials while processing/uploading, 5/hour rate limit
+  /// persisted on-device (server enforces too when signed in).
+  /// Failure restores the previous photo — never a blank DP.
+  Future<void> setProfilePhotoBytes(List<int> bytes) async {
+    final limiter = PhotoChangeRateLimiter.decode(
+      await db.setting('photo_change_history'),
+    );
+    if (!limiter.canChange()) {
+      final retry = limiter.retryIn();
+      throw StateError(
+        'Too many photo changes. Try again in '
+        '${retry == null ? 'an hour' : '${retry.inMinutes + 1} minutes'}.',
+      );
+    }
+    final previous = profile.photo;
+    photoUpdating = true;
+    // Optimistic: initials show immediately.
+    profile = Profile(
+      displayName: profile.displayName,
+      username: profile.username,
+      code: profile.code,
+      photo: null,
+      bio: profile.bio,
+    );
+    notifyListeners();
+    try {
+      final processed = ProfilePhotoProcessor.process(bytes, size: 512);
+      if (processed == null) {
+        throw StateError('That file is not a photo we can read.');
+      }
+      await setProfilePhoto(processed.dataUrl, checkRate: false);
+      limiter.record();
+      await db.setSetting('photo_change_history', limiter.encode());
+      if (accountUsername != null) {
+        try {
+          await api.uploadProfilePhoto(processed.dataUrl);
+        } on ApiException catch (e) {
+          if (e.statusCode == 429) rethrow;
+          // Offline/old server: local DP stands, syncs later.
+        }
+      }
+    } catch (_) {
+      await setProfilePhoto(previous, checkRate: false);
+      rethrow;
+    } finally {
+      photoUpdating = false;
+      notifyListeners();
+    }
+  }
+
+  /// Change account @username (phase 5): server keeps the old
+  /// handle as a 30-day alias and enforces a 14-day cooldown.
+  /// Also claims the new name in the @username registry when
+  /// possible; identity/chats are untouched either way.
+  Future<String> changeAccountUsername(String newUsername) async {
+    final result = await api.changeUsername(newUsername.trim());
+    final username = (result['username'] as String?) ?? newUsername.trim();
+    accountUsername = username;
+    await db.setSetting('account_username', username);
+    try {
+      await claimUsername(username);
+    } catch (_) {
+      // Registry claim stays pending/saved on-device (19 Dec rule).
+    }
+    notifyListeners();
+    return username;
   }
 }

@@ -2,13 +2,23 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'auth/auth_models.dart';
+import 'auth/session_store.dart';
+import 'device_first.dart';
 import 'group_meta.dart';
+import 'hardening.dart';
 import 'models.dart';
 
 class ApiException implements Exception {
-  ApiException(this.message, {this.statusCode});
+  ApiException(this.message, {this.statusCode, this.code, this.retryAfterSec});
   final String message;
   final int? statusCode;
+
+  /// Server error code (e.g. 'locked') for friendly mapping.
+  final String? code;
+
+  /// Lockout / cooldown countdown when the server sends one.
+  final int? retryAfterSec;
   @override
   String toString() => message;
 }
@@ -21,6 +31,17 @@ class AuthResult {
     this.hasRecoveryCode,
     this.hasRecoveryWrap,
     this.bundleUpdatedAt,
+    this.refreshToken,
+    this.email,
+    this.emailVerified,
+    this.needsUsername = false,
+    this.googleWrapEnabled = false,
+    this.bundlePasswordStale = false,
+    this.accountStatus,
+    this.deleteAfter,
+    this.googleSecret,
+    this.hasPassword,
+    this.serverTime,
   });
   final String username;
   final String token;
@@ -31,6 +52,29 @@ class AuthResult {
   final bool? hasRecoveryWrap;
   final int? bundleUpdatedAt;
 
+  /// Phase 2: rotating refresh token (persist in secure storage
+  /// only), verified-email state and lifecycle flags.
+  final String? refreshToken;
+  final String? email;
+  final bool? emailVerified;
+  final bool needsUsername;
+  final bool googleWrapEnabled;
+
+  /// True after an email password reset that could not rewrap the
+  /// backup: bundle still stored, password wrap stale (docs/AUTH).
+  final bool bundlePasswordStale;
+  final String? accountStatus;
+  final String? deleteAfter;
+
+  /// Opt-in Google-wrap pepper, released only to the Google-
+  /// authenticated session. Memory only; never persisted.
+  final String? googleSecret;
+
+  /// False for Google-only accounts (guidance: set a password +
+  /// recovery code). [serverTime] drives clock-skew warnings.
+  final bool? hasPassword;
+  final int? serverTime;
+
   factory AuthResult.fromJson(Map<String, dynamic> body, String fallback) =>
       AuthResult(
         username: (body['username'] as String?) ?? fallback,
@@ -39,6 +83,17 @@ class AuthResult {
         hasRecoveryCode: body['hasRecoveryCode'] as bool?,
         hasRecoveryWrap: body['hasRecoveryWrap'] as bool?,
         bundleUpdatedAt: (body['bundleUpdatedAt'] as num?)?.toInt(),
+        refreshToken: body['refreshToken'] as String?,
+        email: body['email'] as String?,
+        emailVerified: body['emailVerified'] as bool?,
+        needsUsername: body['needsUsername'] == true,
+        googleWrapEnabled: body['googleWrapEnabled'] == true,
+        bundlePasswordStale: body['bundlePasswordStale'] == true,
+        accountStatus: body['accountStatus'] as String?,
+        deleteAfter: body['deleteAfter'] as String?,
+        googleSecret: body['googleSecret'] as String?,
+        hasPassword: body['hasPassword'] as bool?,
+        serverTime: (body['serverTime'] as num?)?.toInt(),
       );
 }
 
@@ -54,6 +109,42 @@ class ApiClient {
   final http.Client _client;
   final String baseUrl;
   String? token;
+
+  /// Server-clock offset (health `time`) + session expiry, so
+  /// proofs/token refresh use server-adjusted time (clock skew).
+  final ClockSkew clock = ClockSkew();
+  int? tokenExpiresAtMs;
+  bool _clockSeeded = false;
+
+  int serverNowMs() => clock.adjustedNow(DateTime.now().millisecondsSinceEpoch);
+
+  bool get sessionNeedsRefresh =>
+      token != null &&
+      tokenNeedsRefresh(
+        expiresAtMs: tokenExpiresAtMs,
+        localNowMs: DateTime.now().millisecondsSinceEpoch,
+        offsetMs: clock.offsetMs,
+      );
+
+  void _observeServerTime(Map<String, dynamic> body) {
+    final t = body['time'] ?? body['serverTime'];
+    if (t is num) {
+      clock.observe(
+        t.toInt() * 1000,
+        DateTime.now().millisecondsSinceEpoch,
+        first: !_clockSeeded,
+      );
+      _clockSeeded = true;
+    }
+    final exp = body['tokenExpiresAt'] ?? body['expiresAt'];
+    if (exp is num) {
+      // Server may send seconds or ms; normalise.
+      tokenExpiresAtMs = exp > 100000000000 ? exp.toInt() : exp.toInt() * 1000;
+    }
+  }
+
+  /// Skew view for auth UI warnings (same underlying clock).
+  ClockSkew? get clockSkew => _clockSeeded ? clock : null;
 
   Map<String, String> get _headers => {
     'Content-Type': 'application/json',
@@ -74,17 +165,28 @@ class ApiClient {
     } catch (_) {
       // Non-JSON body: fall through to status handling.
     }
+    _observeServerTime(body);
     if (res.statusCode >= 200 && res.statusCode < 300) return body;
-    final message =
-        (body['message'] as String?) ??
-        (body['error'] as String?) ??
-        switch (res.statusCode) {
-          401 => 'Incorrect username or password. Check both and try again.',
-          409 => 'That username is already taken.',
-          429 => 'Too many attempts. Wait a minute and try again.',
-          _ => 'Something went wrong (${res.statusCode}). Try again.',
-        };
-    throw ApiException(message, statusCode: res.statusCode);
+    final code = body['error'] as String?;
+    final serverMessage = body['message'] as String?;
+    final message = code != null
+        ? FriendlyAuthErrors.message(code, serverMessage: serverMessage)
+        : (serverMessage == null
+                  ? null
+                  : sanitizedLog(serverMessage, maxLen: 160)) ??
+              switch (res.statusCode) {
+                401 =>
+                  'Incorrect username or password. Check both and try again.',
+                409 => 'That username is already taken.',
+                429 => 'Too many attempts. Wait a minute and try again.',
+                _ => 'Something went wrong (${res.statusCode}). Try again.',
+              };
+    throw ApiException(
+      message,
+      statusCode: res.statusCode,
+      code: code,
+      retryAfterSec: (body['retryAfterSec'] as num?)?.toInt(),
+    );
   }
 
   Future<bool> health() async {
@@ -328,7 +430,7 @@ class ApiClient {
           queryParameters: {
             'room': room,
             'since': '$since',
-            'limit': '$limit',
+            'limit': '${limit.clamp(1, 100)}',
             'pub': ?pubkey,
           },
         ),
@@ -339,8 +441,14 @@ class ApiClient {
     final events = messages is List
         ? messages.whereType<Map<String, dynamic>>().toList()
         : <Map<String, dynamic>>[];
-    final next = (body['next'] as num?)?.toInt() ?? since;
-    return (events, next);
+    // Cursor only moves forward; duplicate envelopes in one page
+    // (server+relay overlap) collapse before ingest.
+    final next = advanceCursor(since, (body['next'] as num?)?.toInt());
+    final deduped = dedupeById(
+      events,
+      (e) => '${e['id'] ?? ''}',
+    ).where((e) => (e['id'] as String?)?.isNotEmpty ?? false).toList();
+    return (deduped, next);
   }
 
   /// GET /api/groups/meta?room= — public invite preview
@@ -396,12 +504,261 @@ class ApiClient {
     }
   }
 
+  // ---- auth phase 2 (/auth/v2/*, staged server module) ----
+  // All bodies are JSON; bearer access token in the header.
+  // Refresh tokens rotate: every refresh returns a NEW refresh
+  // token and invalidates the old one (reuse revokes the family).
+
+  Future<Map<String, dynamic>> postJson(
+    String path,
+    Map<String, dynamic> body,
+  ) => _post(path, body);
+
+  Future<Map<String, dynamic>> getJson(String path) =>
+      _json(_client.get(Uri.parse('$baseUrl$path'), headers: _headers));
+
+  AuthResult _authResult(Map<String, dynamic> body, String fallback) {
+    final result = AuthResult.fromJson(body, fallback);
+    if (result.token.isNotEmpty) token = result.token;
+    return result;
+  }
+
+  /// Realtime availability. Username: explicit + suggestions.
+  /// Email: format only — the server never confirms whether an
+  /// email is registered (anti-enumeration, docs/AUTH.md).
+  Future<
+    ({
+      bool? usernameAvailable,
+      String? usernameReason,
+      List<String> suggestions,
+      bool? emailFormatValid,
+    })
+  >
+  checkAvailability({String? username, String? email}) async {
+    final body = await _post('/auth/v2/availability', {
+      'username': ?username,
+      'email': ?email,
+    });
+    final sugg = body['suggestions'];
+    return (
+      usernameAvailable: body['usernameAvailable'] as bool?,
+      usernameReason: body['usernameReason'] as String?,
+      suggestions: sugg is List
+          ? sugg.whereType<String>().toList()
+          : const <String>[],
+      emailFormatValid: body['emailFormatValid'] as bool?,
+    );
+  }
+
+  Future<AuthResult> registerV2({
+    required String username,
+    required String email,
+    required String password,
+    String? bundle,
+    String? recoveryCode,
+    String? deviceId,
+    String? deviceLabel,
+    String? pubkey,
+  }) async => _authResult(
+    await _post('/auth/v2/register', {
+      'username': username,
+      'email': email,
+      'password': password,
+      'bundle': ?bundle,
+      'recoveryCode': ?recoveryCode,
+      'deviceId': ?deviceId,
+      'deviceLabel': ?deviceLabel,
+      'platform': 'android',
+      'pubkey': ?pubkey,
+    }),
+    username,
+  );
+
+  /// Identifier is a username OR an email.
+  Future<AuthResult> loginV2(
+    String identifier,
+    String password, {
+    String? deviceId,
+    String? deviceLabel,
+    String? pubkey,
+  }) async => _authResult(
+    await _post('/auth/v2/login', {
+      'identifier': identifier,
+      'password': password,
+      'deviceId': ?deviceId,
+      'deviceLabel': ?deviceLabel,
+      'platform': 'android',
+      'pubkey': ?pubkey,
+    }),
+    identifier,
+  );
+
+  /// Google ID token -> server JWKS verification. [username] is
+  /// only needed the first time (server replies needsUsername).
+  Future<AuthResult> googleLogin(
+    String idToken, {
+    String? username,
+    String? bundle,
+    String? deviceId,
+    String? deviceLabel,
+    String? pubkey,
+  }) async => _authResult(
+    await _post('/auth/v2/google', {
+      'idToken': idToken,
+      'username': ?username,
+      'bundle': ?bundle,
+      'deviceId': ?deviceId,
+      'deviceLabel': ?deviceLabel,
+      'platform': 'android',
+      'pubkey': ?pubkey,
+    }),
+    username ?? '',
+  );
+
+  Future<AuthResult> refreshSession(String refreshToken) async => _authResult(
+    await _post('/auth/v2/refresh', {'refreshToken': refreshToken}),
+    '',
+  );
+
+  Future<List<AuthSession>> listSessions() async {
+    final body = await getJson('/auth/v2/sessions');
+    final list = body['sessions'];
+    return list is List
+        ? list
+              .whereType<Map<String, dynamic>>()
+              .map(AuthSession.fromJson)
+              .toList()
+        : const [];
+  }
+
+  Future<void> logoutOtherSessions() async {
+    await _post('/auth/v2/sessions/logout-others', {});
+  }
+
+  Future<void> revokeSession(int id) async {
+    await _post('/auth/v2/sessions/revoke', {'sessionId': id});
+  }
+
+  /// Verify email by 6-digit code (link token uses the same route
+  /// with {'token': ...} from the web landing page).
+  Future<void> verifyEmail({String? code, String? token}) async {
+    await _post('/auth/v2/email/verify', {'code': ?code, 'token': ?token});
+  }
+
+  /// Generic response either way; 60 s server cooldown.
+  Future<void> resendVerification(String email) async {
+    await _post('/auth/v2/email/resend', {'email': email});
+  }
+
+  /// Generic response either way (anti-enumeration). Emails a
+  /// 15-minute link + 6-digit code when the account exists.
+  Future<void> forgotPasswordEmail(String identifier) async {
+    await _post('/auth/v2/forgot-password', {'identifier': identifier});
+  }
+
+  Future<AuthResult> resetPasswordEmail({
+    String? token,
+    String? email,
+    String? code,
+    required String newPassword,
+    String? deviceId,
+    String? deviceLabel,
+  }) async => _authResult(
+    await _post('/auth/v2/reset-password', {
+      'token': ?token,
+      'email': ?email,
+      'code': ?code,
+      'newPassword': newPassword,
+      'deviceId': ?deviceId,
+      'deviceLabel': ?deviceLabel,
+      'platform': 'android',
+    }),
+    '',
+  );
+
+  /// Generic response either way; emails the username if found.
+  Future<void> forgotUsername(String email) async {
+    await _post('/auth/v2/forgot-username', {'email': email});
+  }
+
+  Future<void> changeEmail(String newEmail, String currentPassword) async {
+    await _post('/auth/v2/change-email', {
+      'newEmail': newEmail,
+      'currentPassword': currentPassword,
+    });
+  }
+
+  Future<void> confirmEmailChange(String code) async {
+    await _post('/auth/v2/change-email/confirm', {'code': code});
+  }
+
+  /// Opt-in Google recovery: server returns the pepper secret
+  /// once, client wraps the bundle key under it locally and
+  /// uploads the rewrapped envelope. See docs/AUTH.md.
+  Future<String> enableGoogleWrap() async {
+    final body = await _post('/auth/v2/google-wrap/enable', {});
+    return (body['googleSecret'] as String?) ?? '';
+  }
+
+  Future<void> disableGoogleWrap() async {
+    await _post('/auth/v2/google-wrap/disable', {});
+  }
+
+  Future<void> deactivateAccount(String currentPassword) async {
+    await _post('/auth/v2/deactivate', {'currentPassword': currentPassword});
+  }
+
+  /// Starts the 7-day deletion grace period (sign-in cancels).
+  Future<String?> scheduleDeletion(String currentPassword) async {
+    final body = await _post('/auth/v2/delete', {
+      'currentPassword': currentPassword,
+    });
+    return body['deleteAfter'] as String?;
+  }
+
+  /// Change @username: old handle aliases 30 days, 14-day
+  /// cooldown (server-enforced, phase 5).
+  Future<Map<String, dynamic>> changeUsername(String newUsername) =>
+      _post('/auth/v2/username/change', {'newUsername': newUsername});
+
+  /// Upload DP (square WebP data URL; 5/hour server limit).
+  Future<void> uploadProfilePhoto(String? dataUrl) async {
+    await _post('/auth/v2/profile/photo', {'photo': dataUrl});
+  }
+
+  Future<void> cancelDeletion() async {
+    await _post('/auth/v2/delete/cancel', {});
+  }
+
+  /// Bug report -> ticket id; screenshot is base64 (<=2 MB,
+  /// server sniffs the image type). Admin is emailed via queue.
+  Future<String> submitBugReport({
+    required String title,
+    required String description,
+    String? contactEmail,
+    String? screenshotBase64,
+    String? appVersion,
+  }) async {
+    final body = await _post('/support/bug-report', {
+      'title': title,
+      'description': description,
+      'contactEmail': ?contactEmail,
+      'screenshotBase64': ?screenshotBase64,
+      'appVersion': ?appVersion,
+      'platform': 'android',
+    });
+    return (body['ticketId'] as String?) ?? '';
+  }
+
   /// Register an FCM device token for wake-up-only push
-  /// (POST /api/push/register-device, server slice 8).
-  /// Best-effort; failure never blocks chat. Carries the room
+  /// (POST /api/push/register-device). Carries the room
   /// interest + a signed proof binding pubkey/token/interest —
   /// never message content. Wake payloads are data-only {room}.
-  Future<bool> registerPushToken(
+  /// The server result is surfaced whole: a registration whose
+  /// proof was dropped (pubStored false) cannot wake for
+  /// first-contact DMs, and diagnostics must say so instead of
+  /// a bare "registered: yes".
+  Future<PushRegistrationResult> registerPushToken(
     String token,
     String deviceId, {
     List<String> rooms = const [],
@@ -411,7 +768,7 @@ class ApiClient {
     String platform = 'android',
   }) async {
     try {
-      await _json(
+      final body = await _json(
         _client.post(
           Uri.parse('$baseUrl/push/register-device'),
           headers: _headers,
@@ -426,8 +783,115 @@ class ApiClient {
           }),
         ),
       );
+      return PushRegistrationResult(
+        ok: body['ok'] == true,
+        rooms: (body['rooms'] as num?)?.toInt(),
+        proofVerified: body['proofVerified'] == true,
+        pubStored: body['pubStored'] == true,
+        fcmConfigured: body['fcmConfigured'] == true,
+      );
+    } catch (e) {
+      return PushRegistrationResult(ok: false, error: '$e');
+    }
+  }
+
+  /// POST /api/messages/batch — publish up to 50 envelopes in one
+  /// request (staged server route, docs/server-hardening). Each
+  /// item keeps its own idempotency key; per-item results mean a
+  /// partial failure retries only the failed items. Falls back to
+  /// sequential single publishes on an older server (404) — safe
+  /// because publish is idempotent per (room, message id).
+  Future<Map<String, bool>> publishBatch(
+    List<
+      ({
+        String room,
+        Map<String, dynamic> event,
+        String messageId,
+        String? deviceId,
+        Map<String, dynamic>? pushPreview,
+      })
+    >
+    items,
+  ) async {
+    final out = <String, bool>{};
+    for (final chunk in chunked(items, 50)) {
+      try {
+        final body = await _json(
+          _client.post(
+            Uri.parse('$baseUrl/messages/batch'),
+            headers: _headers,
+            body: jsonEncode({
+              'items': [
+                for (final it in chunk)
+                  {
+                    'room': it.room,
+                    'event': it.event,
+                    'deviceId': ?it.deviceId,
+                    'pushPreview': ?it.pushPreview,
+                    'idempotencyKey': idempotencyKey(it.room, it.messageId),
+                  },
+              ],
+            }),
+          ),
+        );
+        final results = body['results'];
+        if (results is List) {
+          for (final r in results.whereType<Map<String, dynamic>>()) {
+            final key = r['idempotencyKey'] as String?;
+            if (key != null) out[key] = r['ok'] == true;
+          }
+        }
+        for (final it in chunk) {
+          out.putIfAbsent(idempotencyKey(it.room, it.messageId), () => false);
+        }
+      } on ApiException catch (e) {
+        if (e.statusCode != 404 && e.statusCode != 405) rethrow;
+        for (final it in chunk) {
+          try {
+            await publishMessage(
+              room: it.room,
+              event: it.event,
+              deviceId: it.deviceId,
+              pushPreview: it.pushPreview,
+            );
+            out[idempotencyKey(it.room, it.messageId)] = true;
+          } catch (_) {
+            out[idempotencyKey(it.room, it.messageId)] = false;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /// POST /api/auth/refresh — rotate the session token before it
+  /// expires (staged server route). Old token is revoked server
+  /// side; on an older server this is a no-op (401 at expiry is
+  /// then handled by re-login, never by extending locally).
+  Future<bool> refreshAccessToken() async {
+    if (token == null) return false;
+    try {
+      final body = await _post('/auth/refresh', const {});
+      final next = body['token'] as String?;
+      if (next == null || next.isEmpty) return false;
+      token = next;
       return true;
-    } catch (_) {
+    } on ApiException {
+      return false;
+    }
+  }
+
+  /// POST /api/messages/ack — delivery acknowledgement cursor
+  /// (staged): lets the server trim push jobs / view-once rows
+  /// for this device. Best-effort, idempotent, monotonic.
+  Future<bool> ackMessages(String room, int upToCursor) async {
+    try {
+      final body = await _post('/messages/ack', {
+        'room': room,
+        'upTo': upToCursor,
+      });
+      return body['ok'] == true;
+    } on ApiException {
       return false;
     }
   }
@@ -448,4 +912,188 @@ class ApiClient {
       return false;
     }
   }
+
+  // ---- Device-first relay / explore / owner admin (phase 3) ----
+  // Server is relay-only. ACK = "stored on my device, purge
+  // your copy". Admin endpoints are owner-only and metadata
+  // only: E2EE content is never readable server-side.
+
+  Future<Map<String, dynamic>> _postWith(
+    String path,
+    Map<String, dynamic> body,
+    Map<String, String> headers,
+  ) => _json(
+    _client.post(
+      Uri.parse('$baseUrl$path'),
+      headers: {..._headers, ...headers},
+      body: jsonEncode(body),
+    ),
+  );
+
+  /// POST /api/relay/ack — purge server copies now on device.
+  Future<int> ackStored({
+    required String room,
+    required Iterable<String> messageIds,
+    required String deviceId,
+    String? pubkey,
+  }) async {
+    try {
+      final body = await _post(
+        '/relay/ack',
+        ackPayload(
+          room: room,
+          messageIds: messageIds,
+          deviceId: deviceId,
+          pubkey: pubkey,
+        ),
+      );
+      return (body['purged'] as num?)?.toInt() ?? 0;
+    } on ApiException {
+      return 0; // TTL backstop still purges; never block chat.
+    }
+  }
+
+  /// POST /api/groups/ttl — group-admin relay TTL (24–72h).
+  Future<bool> setGroupRelayTtl({
+    required String room,
+    required int hours,
+    required Map<String, dynamic> proof,
+  }) async {
+    try {
+      final body = await _post('/groups/ttl', {
+        'room': room,
+        'ttlHours': RelayTtl.clampGroupHours(hours),
+        'proof': proof,
+      });
+      return body['ok'] == true;
+    } on ApiException {
+      return false;
+    }
+  }
+
+  /// GET /api/explore?category=&q= — public groups only.
+  /// Private groups are never listed. Monetization hooks come
+  /// back OFF unless the owner enabled them server-side.
+  Future<({List<ExploreGroup> groups, MonetizationHooks hooks})> exploreGroups({
+    String category = 'all',
+    String query = '',
+  }) async {
+    final body = await _json(
+      _client.get(
+        Uri.parse('$baseUrl/explore').replace(
+          queryParameters: {
+            if (category != 'all') 'category': category,
+            if (query.trim().isNotEmpty) 'q': query.trim(),
+          },
+        ),
+        headers: _headers,
+      ),
+    );
+    final raw = body['groups'];
+    final groups = raw is List
+        ? raw
+              .whereType<Map<String, dynamic>>()
+              .map(ExploreGroup.fromJson)
+              .where((g) => g.isPublic && g.room.isNotEmpty)
+              .toList()
+        : <ExploreGroup>[];
+    return (
+      groups: groups,
+      hooks: MonetizationHooks.fromJson(
+        body['monetization'] is Map<String, dynamic>
+            ? body['monetization'] as Map<String, dynamic>
+            : null,
+      ),
+    );
+  }
+
+  /// GET /api/invite/SLUG — preview before joining.
+  Future<ExploreGroup?> invitePreview(String slug) async {
+    if (!isValidInviteSlug(slug)) return null;
+    try {
+      final body = await _json(
+        _client.get(Uri.parse('$baseUrl/invite/$slug'), headers: _headers),
+      );
+      if (body['ok'] != true || body['group'] is! Map<String, dynamic>) {
+        return null;
+      }
+      return ExploreGroup.fromJson(body['group'] as Map<String, dynamic>);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  /// POST /api/reports — metadata-only report (room/pubkey/
+  /// reason). Message content is never sent with a report.
+  Future<bool> reportContent({
+    required String room,
+    String? reportedPubkey,
+    required String reason,
+    required String reporterPubkey,
+  }) async {
+    try {
+      final body = await _post('/reports', {
+        'room': room,
+        'reportedPubkey': ?reportedPubkey,
+        'reason': reason,
+        'reporterPubkey': reporterPubkey,
+      });
+      return body['ok'] == true;
+    } on ApiException {
+      return false;
+    }
+  }
+
+  // Owner (Super Admin) — token held in memory by the screen
+  // only, never persisted. Password is checked server-side
+  // against a hash in server config; no credential in the app.
+
+  Future<String> ownerLogin(String password) async {
+    final body = await _post('/admin/login', {'password': password});
+    final token = (body['token'] as String?) ?? '';
+    if (token.isEmpty) throw ApiException('Owner sign-in failed.');
+    return token;
+  }
+
+  Future<OwnerAdminStats> ownerStats(String ownerToken) async {
+    final body = await _json(
+      _client.get(
+        Uri.parse('$baseUrl/admin/stats'),
+        headers: {..._headers, 'Authorization': 'Bearer $ownerToken'},
+      ),
+    );
+    return OwnerAdminStats.fromJson(body);
+  }
+
+  /// Moderation / controls: verify|suspend|ban|unban group or
+  /// pubkey, resolve report, set TTL, cleanup, broadcast.
+  /// Metadata only — cannot read or decrypt E2EE content.
+  Future<Map<String, dynamic>> ownerAction(
+    String ownerToken,
+    String action,
+    Map<String, dynamic> payload,
+  ) => _postWith(
+    '/admin/action',
+    {'action': action, ...payload},
+    {'Authorization': 'Bearer $ownerToken'},
+  );
+}
+
+/// Server answer to push/register-device (fcm.php xg_fcm_register).
+class PushRegistrationResult {
+  const PushRegistrationResult({
+    required this.ok,
+    this.rooms,
+    this.proofVerified = false,
+    this.pubStored = false,
+    this.fcmConfigured = false,
+    this.error,
+  });
+  final bool ok;
+  final int? rooms;
+  final bool proofVerified;
+  final bool pubStored;
+  final bool fcmConfigured;
+  final String? error;
 }

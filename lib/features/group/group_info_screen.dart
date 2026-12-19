@@ -12,12 +12,15 @@ import '../../app/app_state.dart';
 import '../../core/theme.dart';
 import '../../data/database.dart';
 import '../../data/group_meta.dart';
+import '../../data/group_roles.dart';
 import '../../data/group_service.dart';
 import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
 import '../home/home_screen.dart';
+import '../privacy/report_dialog.dart';
 import '../search/search_screen.dart';
+import 'avatar_crop.dart';
 import 'group_avatar.dart';
 
 /// WhatsApp-style group info: collapsing header (photo, name,
@@ -38,7 +41,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   late final TabController _tabs;
   GroupInfoData? _data;
   String _memberQuery = '';
-  bool _showAllMembers = false;
+  int _memberPages = 1;
   final _memberSearchFocus = FocusNode();
 
   AppState get state => widget.state;
@@ -95,6 +98,13 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   String get _inviteLink => GroupMetaProtocol.inviteLink(roomId);
 
   Future<void> _shareInvite() async {
+    if (_data?.isFull ?? false) {
+      _snack(
+        'This group is full at 5,000 members — the invite link '
+        'will not admit anyone new until someone leaves.',
+      );
+      return;
+    }
     final name = _data?.chat.title ?? widget.chat.title;
     await SharePlus.instance.share(
       ShareParams(text: 'Join the $name group on X Group\n$_inviteLink'),
@@ -112,7 +122,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       body: NestedScrollView(
         headerSliverBuilder: (context, innerBoxIsScrolled) => [
           SliverAppBar(
-            expandedHeight: 330,
+            expandedHeight: 340,
             pinned: true,
             forceElevated: innerBoxIsScrolled,
             title: innerBoxIsScrolled ? Text(chat.title) : null,
@@ -122,11 +132,19 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     const SizedBox(height: 40),
-                    GroupAvatar(name: chat.title, logo: chat.logo, radius: 52),
+                    GroupAvatar(
+                      name: chat.title,
+                      logo: chat.logo,
+                      radius: 52,
+                      pending: state.pendingAvatars.contains(chat.id),
+                    ),
                     const SizedBox(height: 12),
                     Text(
                       chat.title,
-                      style: Theme.of(context).textTheme.headlineSmall,
+                      style: const TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w600,
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -134,7 +152,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     Text(
                       'Group · ${data.memberCount} '
                       '${data.memberCount == 1 ? 'member' : 'members'}',
-                      style: Theme.of(context).textTheme.bodyMedium,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     InkWell(
@@ -145,7 +165,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                           data.description?.text ?? 'Add group description',
                           style: TextStyle(
                             color: data.description == null
-                                ? XColors.burntOrange
+                                ? XColors.chatGreen
                                 : null,
                           ),
                           textAlign: TextAlign.center,
@@ -159,12 +179,30 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 22,
+                              vertical: 12,
+                            ),
+                          ),
                           onPressed: _shareInvite,
                           icon: const Icon(Icons.share),
                           label: const Text('Share'),
                         ),
                         const SizedBox(width: 12),
                         FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 22,
+                              vertical: 12,
+                            ),
+                          ),
                           onPressed: () {
                             _tabs.animateTo(0);
                             _memberSearchFocus.requestFocus();
@@ -231,94 +269,166 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           (m.username ?? '').toLowerCase().contains(query) ||
           (m.code ?? '').toLowerCase().contains(query);
     }).toList();
-    final visible = _showAllMembers || query.isNotEmpty
-        ? filtered
-        : filtered.take(8).toList();
-    return ListView(
+    // Paginated + virtualized: 50 rows per page, ListView.builder
+    // only builds on-screen rows even in a 5,000-member group.
+    final visible = filtered
+        .take(_memberPages * GroupCap.memberPageSize)
+        .toList();
+    final header = <Widget>[
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+        child: Text(
+          '${data.memberCount} members',
+          style: Theme.of(context).textTheme.titleSmall,
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: TextField(
+          focusNode: _memberSearchFocus,
+          decoration: const InputDecoration(
+            hintText: 'Search members',
+            prefixIcon: Icon(Icons.search),
+            isDense: true,
+          ),
+          onChanged: (value) => setState(() {
+            _memberQuery = value;
+            _memberPages = 1;
+          }),
+        ),
+      ),
+      ListTile(
+        leading: const CircleAvatar(child: Icon(Icons.person_add)),
+        title: const Text('Add members'),
+        subtitle: Text(
+          data.isFull
+              ? 'This group is full at 5,000 members — no one '
+                    'new can be added until someone leaves.'
+              : data.safety.approveJoin
+              ? 'Share the invite link — new members need admin approval'
+              : 'Share the invite link — anyone with it can join',
+        ),
+        onTap: data.isFull
+            ? () => _snack('This group is full at 5,000 members.')
+            : () => _addMembersSheet(data),
+      ),
+      if (data.pending.isNotEmpty && data.can(GroupPerm.approveMembers))
+        ListTile(
+          leading: Badge(
+            label: Text('${data.pending.length}'),
+            child: const CircleAvatar(child: Icon(Icons.how_to_reg)),
+          ),
+          title: const Text('Pending requests'),
+          subtitle: Text('${data.pending.length} waiting for approval'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _pendingSheet(data),
+        ),
+      if (data.held.isNotEmpty)
+        ListTile(
+          leading: Badge(
+            label: Text('${data.held.length}'),
+            child: const CircleAvatar(child: Icon(Icons.pending_actions)),
+          ),
+          title: const Text('Held messages'),
+          subtitle: Text('${data.held.length} waiting for moderator approval'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _heldSheet(data),
+        ),
+      if (data.bannedMembers.isNotEmpty && data.can(GroupPerm.banMembers))
+        ListTile(
+          leading: const CircleAvatar(child: Icon(Icons.block)),
+          title: const Text('Banned members'),
+          subtitle: Text('${data.bannedMembers.length} banned'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _bannedSheet(data),
+        ),
+      const Divider(),
+    ];
+    final footer = <Widget>[
+      if (filtered.length > visible.length)
+        ListTile(
+          title: Text(
+            'Show more members '
+            '(${visible.length} of ${filtered.length})',
+          ),
+          trailing: const Icon(Icons.expand_more),
+          onTap: () => setState(() => _memberPages++),
+        ),
+      const Divider(),
+      ListTile(
+        leading: const Icon(Icons.history),
+        title: const Text('View member changes'),
+        onTap: () => _memberChangesSheet(data),
+      ),
+      if (data.can(GroupPerm.viewAudit))
+        ListTile(
+          leading: const Icon(Icons.fact_check),
+          title: const Text('Audit log'),
+          subtitle: const Text('Roles, removals, bans and settings'),
+          onTap: () => _auditSheet(data),
+        ),
+      const Padding(
+        padding: EdgeInsets.all(16),
+        child: Text(
+          'Members shown are people this phone has seen in the '
+          'group. There is no server roster.',
+          style: TextStyle(fontSize: 12),
+        ),
+      ),
+    ];
+    return ListView.builder(
       padding: EdgeInsets.zero,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-          child: Text(
-            '${data.memberCount} members',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: TextField(
-            focusNode: _memberSearchFocus,
-            decoration: const InputDecoration(
-              hintText: 'Search members',
-              prefixIcon: Icon(Icons.search),
-              isDense: true,
-            ),
-            onChanged: (value) => setState(() => _memberQuery = value),
-          ),
-        ),
-        ListTile(
-          leading: const CircleAvatar(child: Icon(Icons.person_add)),
-          title: const Text('Add members'),
-          subtitle: Text(
-            data.safety.approveJoin
-                ? 'Share the invite link — new members need admin approval'
-                : 'Share the invite link — anyone with it can join',
-          ),
-          onTap: () => _addMembersSheet(data),
-        ),
-        if (data.pending.isNotEmpty && (data.iAmAdmin || data.admins.isEmpty))
-          ListTile(
-            leading: Badge(
-              label: Text('${data.pending.length}'),
-              child: const CircleAvatar(child: Icon(Icons.how_to_reg)),
-            ),
-            title: const Text('Pending requests'),
-            subtitle: Text('${data.pending.length} waiting for approval'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => _pendingSheet(data),
-          ),
-        const Divider(),
-        for (final member in visible) _memberRow(data, member),
-        if (!_showAllMembers && filtered.length > visible.length)
-          ListTile(
-            title: Text('See all ${filtered.length} members'),
-            trailing: const Icon(Icons.expand_more),
-            onTap: () => setState(() => _showAllMembers = true),
-          ),
-        const Divider(),
-        ListTile(
-          leading: const Icon(Icons.history),
-          title: const Text('View member changes'),
-          onTap: () => _memberChangesSheet(data),
-        ),
-        const Padding(
-          padding: EdgeInsets.all(16),
-          child: Text(
-            'Members shown are people this phone has seen in the '
-            'group. There is no server roster.',
-            style: TextStyle(fontSize: 12),
-          ),
-        ),
-      ],
+      itemCount: header.length + visible.length + footer.length,
+      itemBuilder: (context, i) {
+        if (i < header.length) return header[i];
+        final memberIndex = i - header.length;
+        if (memberIndex < visible.length) {
+          return _memberRow(data, visible[memberIndex]);
+        }
+        return footer[memberIndex - visible.length];
+      },
     );
   }
 
   Widget _memberRow(GroupInfoData data, GroupMember member) {
+    final online = !member.isMe && state.isMemberOnline(roomId, member.id);
     final subtitle = [
+      if (online) 'online',
       if (member.username != null && member.username!.isNotEmpty)
         '@${member.username}',
       if (member.code != null && member.code!.isNotEmpty) member.code!,
       if (member.country.isNotEmpty) GroupMetaProtocol.flagFor(member.country),
     ].join(' · ');
     return ListTile(
-      leading: GroupAvatar(name: member.name, radius: 24),
+      leading: Stack(
+        children: [
+          GroupAvatar(name: member.name, radius: 24),
+          if (online)
+            Positioned(
+              right: 0,
+              bottom: 0,
+              child: Container(
+                width: 12,
+                height: 12,
+                decoration: BoxDecoration(
+                  color: Colors.green,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: Theme.of(context).scaffoldBackgroundColor,
+                    width: 2,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
       title: Text(member.isMe ? 'You' : member.name),
       subtitle: subtitle.isEmpty ? null : Text(subtitle),
-      trailing: member.isAdmin
+      trailing: member.role != 'member'
           ? Chip(
-              label: const Text('Admin'),
+              label: Text(GroupRoleX.parse(member.role).label),
               visualDensity: VisualDensity.compact,
-              backgroundColor: XColors.marigold.withValues(alpha: 0.25),
+              backgroundColor: XColors.sendGreen.withValues(alpha: 0.22),
             )
           : null,
       onTap: () => _memberSheet(data, member),
@@ -326,76 +436,458 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   Future<void> _memberSheet(GroupInfoData data, GroupMember member) async {
-    final canManageAdmins =
-        data.iAmAdmin || (data.admins.isEmpty && member.isMe);
+    final actor = data.myEntry;
+    final target = GroupRoles.entryOf(data.meta, member.id);
+    final bootstrap = data.roles.isEmpty;
+    bool canSet(GroupRole role) => GroupRoles.canSetRole(
+      actor: actor,
+      target: target,
+      nextRole: role,
+      bootstrap: bootstrap,
+      targetIsActor: member.isMe,
+    );
+    final canRemove = GroupRoles.canModerateMember(
+      actor: actor,
+      target: target,
+      perm: GroupPerm.removeMembers,
+    );
+    final canBan = GroupRoles.canModerateMember(
+      actor: actor,
+      target: target,
+      perm: GroupPerm.banMembers,
+    );
+    final banned = data.safety.isBanned(member.id);
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: GroupAvatar(name: member.name, radius: 28),
+                title: Text(member.isMe ? 'You' : member.name),
+                subtitle: Text(
+                  [
+                    if (member.username != null) '@${member.username}',
+                    if (member.code != null) member.code!,
+                    if (member.country.isNotEmpty)
+                      GroupMetaProtocol.flagFor(member.country),
+                    target.role.label,
+                    if (banned) 'Banned',
+                  ].join(' · '),
+                ),
+              ),
+              if (!member.isMe && member.pubkey != null)
+                ListTile(
+                  leading: const Icon(Icons.chat_bubble_outline),
+                  title: const Text('Message'),
+                  onTap: () async {
+                    Navigator.pop(context);
+                    final chat = await state.openDm(
+                      Person(
+                        pubkey: member.pubkey!,
+                        name: member.name,
+                        username: member.username,
+                        code: member.code,
+                        country: member.country,
+                      ),
+                    );
+                    if (context.mounted) await openChat(context, state, chat);
+                  },
+                ),
+              if (bootstrap && member.isMe)
+                ListTile(
+                  leading: const Icon(Icons.workspace_premium),
+                  title: const Text('Become group owner'),
+                  subtitle: const Text('No owner yet — claim ownership'),
+                  onTap: () {
+                    Navigator.pop(context);
+                    unawaited(
+                      _guard(
+                        () => state.groups.setRole(
+                          roomId,
+                          member,
+                          GroupRole.owner,
+                        ),
+                        'You are now the group owner.',
+                      ),
+                    );
+                  },
+                ),
+              for (final role in [
+                GroupRole.coAdmin,
+                GroupRole.moderator,
+                GroupRole.member,
+              ])
+                if (!bootstrap && target.role != role && canSet(role))
+                  ListTile(
+                    leading: Icon(switch (role) {
+                      GroupRole.coAdmin => Icons.admin_panel_settings,
+                      GroupRole.moderator => Icons.shield,
+                      _ => Icons.person_outline,
+                    }),
+                    title: Text(switch (role) {
+                      GroupRole.coAdmin => 'Make co-admin',
+                      GroupRole.moderator => 'Make moderator',
+                      _ => 'Remove role (member)',
+                    }),
+                    onTap: () {
+                      Navigator.pop(context);
+                      unawaited(
+                        _guard(
+                          () => state.groups.setRole(roomId, member, role),
+                          '${member.name} is now ${role.label}.',
+                        ),
+                      );
+                    },
+                  ),
+              if (!bootstrap &&
+                  actor.role == GroupRole.owner &&
+                  !member.isMe &&
+                  target.role != GroupRole.owner)
+                ListTile(
+                  leading: const Icon(Icons.workspace_premium),
+                  title: const Text('Transfer ownership'),
+                  subtitle: const Text(
+                    'They become owner; you become co-admin',
+                  ),
+                  onTap: () async {
+                    Navigator.pop(context);
+                    final ok = await _confirm(
+                      'Transfer ownership?',
+                      '${member.name} becomes the group owner and '
+                          'you become a co-admin. Only they can '
+                          'transfer it back.',
+                      'Transfer',
+                    );
+                    if (ok) {
+                      await _guard(
+                        () => state.groups.setRole(
+                          roomId,
+                          member,
+                          GroupRole.owner,
+                        ),
+                        '${member.name} is now the group owner.',
+                      );
+                    }
+                  },
+                ),
+              if ((target.role == GroupRole.coAdmin ||
+                      target.role == GroupRole.moderator) &&
+                  (actor.role == GroupRole.owner ||
+                      (actor.can(GroupPerm.manageRoles) &&
+                          actor.role.rank > target.role.rank)))
+                ListTile(
+                  leading: const Icon(Icons.tune),
+                  title: const Text('Custom permissions'),
+                  subtitle: Text(
+                    target.perms == null
+                        ? 'Using ${target.role.label} defaults'
+                        : '${target.perms!.length} permissions granted',
+                  ),
+                  onTap: () {
+                    Navigator.pop(context);
+                    unawaited(_permissionsSheet(data, member, target));
+                  },
+                ),
+              if (canRemove && !banned)
+                ListTile(
+                  leading: const Icon(Icons.person_remove),
+                  title: const Text('Remove from group'),
+                  subtitle: const Text('They can rejoin with the link'),
+                  onTap: () async {
+                    Navigator.pop(context);
+                    final ok = await _confirm(
+                      'Remove ${member.name}?',
+                      'They will stop receiving messages here and '
+                          'can rejoin with the invite link.',
+                      'Remove',
+                    );
+                    if (ok) {
+                      await _guard(
+                        () => state.groups.removeMember(roomId, member),
+                        '${member.name} removed.',
+                      );
+                    }
+                  },
+                ),
+              if (canBan && !banned)
+                ListTile(
+                  leading: Icon(
+                    Icons.block,
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                  title: const Text('Ban from group'),
+                  subtitle: const Text(
+                    'The invite link stops working for them',
+                  ),
+                  onTap: () async {
+                    Navigator.pop(context);
+                    final ok = await _confirm(
+                      'Ban ${member.name}?',
+                      'They cannot rejoin until unbanned.',
+                      'Ban',
+                    );
+                    if (ok) {
+                      await _guard(
+                        () => state.groups.banMember(roomId, member),
+                        '${member.name} banned.',
+                      );
+                    }
+                  },
+                ),
+              if (banned && data.can(GroupPerm.banMembers))
+                ListTile(
+                  leading: const Icon(Icons.lock_open),
+                  title: const Text('Unban'),
+                  onTap: () {
+                    Navigator.pop(context);
+                    unawaited(
+                      _guard(
+                        () => state.groups.unbanMember(roomId, member),
+                        '${member.name} unbanned.',
+                      ),
+                    );
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _permissionsSheet(
+    GroupInfoData data,
+    GroupMember member,
+    RoleEntry target,
+  ) async {
+    final selected = {...target.effectivePerms};
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: SizedBox(
+            height: MediaQuery.sizeOf(context).height * 0.75,
+            child: Column(
+              children: [
+                ListTile(
+                  title: Text('${member.name} — permissions'),
+                  subtitle: Text('${target.role.label} · untick to restrict'),
+                ),
+                Expanded(
+                  child: ListView(
+                    children: [
+                      for (final perm in GroupPerm.all)
+                        CheckboxListTile(
+                          title: Text(GroupPerm.labels[perm] ?? perm),
+                          value: selected.contains(perm),
+                          onChanged: (value) => setSheetState(() {
+                            if (value == true) {
+                              selected.add(perm);
+                            } else {
+                              selected.remove(perm);
+                            }
+                          }),
+                        ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      TextButton(
+                        onPressed: () {
+                          Navigator.pop(context);
+                          unawaited(
+                            _guard(
+                              () => state.groups.setRole(
+                                roomId,
+                                member,
+                                target.role,
+                                clearPerms: true,
+                              ),
+                              'Default permissions restored.',
+                            ),
+                          );
+                        },
+                        child: const Text('Use defaults'),
+                      ),
+                      const Spacer(),
+                      FilledButton(
+                        onPressed: () {
+                          Navigator.pop(context);
+                          unawaited(
+                            _guard(
+                              () => state.groups.setRole(
+                                roomId,
+                                member,
+                                target.role,
+                                perms: selected.toList(),
+                              ),
+                              'Permissions updated.',
+                            ),
+                          );
+                        },
+                        child: const Text('Save'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _heldSheet(GroupInfoData data) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * 0.7,
+          child: Column(
+            children: [
+              const ListTile(
+                title: Text('Held messages'),
+                subtitle: Text(
+                  'Auto-moderation held these on this phone. '
+                  'Approve to show them in the group here.',
+                ),
+              ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: data.held.length,
+                  itemBuilder: (context, i) {
+                    final held = data.held[i];
+                    return ListTile(
+                      leading: GroupAvatar(name: held.sender, radius: 24),
+                      title: Text(held.sender),
+                      subtitle: Text(
+                        '${held.reason}\n'
+                        '${held.body.isEmpty ? (held.mediaName ?? '') : held.body}',
+                      ),
+                      isThreeLine: true,
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: const Icon(
+                              Icons.check_circle,
+                              color: Colors.green,
+                            ),
+                            tooltip: 'Approve',
+                            onPressed: () {
+                              Navigator.pop(context);
+                              unawaited(
+                                _guard(
+                                  () => state.groups.approveHeld(roomId, held),
+                                  'Message approved.',
+                                ),
+                              );
+                            },
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.cancel, color: Colors.red),
+                            tooltip: 'Reject',
+                            onPressed: () {
+                              Navigator.pop(context);
+                              unawaited(
+                                _guard(
+                                  () => state.groups.rejectHeld(roomId, held),
+                                  'Message rejected.',
+                                ),
+                              );
+                            },
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _bannedSheet(GroupInfoData data) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ListTile(
-              leading: GroupAvatar(name: member.name, radius: 28),
-              title: Text(member.isMe ? 'You' : member.name),
-              subtitle: Text(
-                [
-                  if (member.username != null) '@${member.username}',
-                  if (member.code != null) member.code!,
-                  if (member.country.isNotEmpty)
-                    GroupMetaProtocol.flagFor(member.country),
-                  if (member.isAdmin) 'Group admin',
-                ].join(' · '),
-              ),
-            ),
-            if (!member.isMe && member.pubkey != null)
+            const ListTile(title: Text('Banned members')),
+            for (final member in data.bannedMembers)
               ListTile(
-                leading: const Icon(Icons.chat_bubble_outline),
-                title: const Text('Message'),
-                onTap: () async {
-                  Navigator.pop(context);
-                  final chat = await state.openDm(
-                    Person(
-                      pubkey: member.pubkey!,
-                      name: member.name,
-                      username: member.username,
-                      code: member.code,
-                      country: member.country,
-                    ),
-                  );
-                  if (context.mounted) await openChat(context, state, chat);
-                },
-              ),
-            if (canManageAdmins && !member.isAdmin)
-              ListTile(
-                leading: const Icon(Icons.admin_panel_settings),
-                title: Text(
-                  data.admins.isEmpty ? 'Become an admin' : 'Make group admin',
+                leading: GroupAvatar(name: member.name, radius: 24),
+                title: Text(member.name),
+                trailing: TextButton(
+                  onPressed: () {
+                    Navigator.pop(context);
+                    unawaited(
+                      _guard(
+                        () => state.groups.unbanMember(roomId, member),
+                        '${member.name} unbanned.',
+                      ),
+                    );
+                  },
+                  child: const Text('Unban'),
                 ),
-                onTap: () {
-                  Navigator.pop(context);
-                  unawaited(
-                    _guard(
-                      () => state.groups.setAdmin(roomId, member, true),
-                      '${member.name} is now an admin.',
-                    ),
-                  );
-                },
-              ),
-            if (canManageAdmins && member.isAdmin && data.admins.length > 1)
-              ListTile(
-                leading: const Icon(Icons.remove_moderator),
-                title: const Text('Remove as admin'),
-                onTap: () {
-                  Navigator.pop(context);
-                  unawaited(
-                    _guard(
-                      () => state.groups.setAdmin(roomId, member, false),
-                      '${member.name} is no longer an admin.',
-                    ),
-                  );
-                },
               ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _auditSheet(GroupInfoData data) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * 0.7,
+          child: Column(
+            children: [
+              const ListTile(
+                title: Text('Audit log'),
+                subtitle: Text('Shared moderation history for this group'),
+              ),
+              Expanded(
+                child: data.audit.isEmpty
+                    ? const Center(child: Text('No entries yet.'))
+                    : ListView.builder(
+                        itemCount: data.audit.length,
+                        itemBuilder: (context, i) {
+                          final entry = data.audit[i];
+                          final when = DateTime.fromMillisecondsSinceEpoch(
+                            entry.at,
+                          );
+                          return ListTile(
+                            leading: const Icon(Icons.fact_check_outlined),
+                            title: Text(entry.label),
+                            subtitle: Text(
+                              '${when.day}/${when.month}/${when.year} '
+                              '${when.hour}:${when.minute.toString().padLeft(2, '0')}',
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -633,13 +1125,14 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           secondary: const Icon(Icons.how_to_reg),
           title: const Text('Approve new members'),
           subtitle: Text(
-            data.iAmAdmin
+            data.can(GroupPerm.approveMembers)
                 ? "New members can't read messages until approved. "
                       'They can still see the group name and picture.'
-                : 'Only group admins can change this.',
+                : 'Only admins/moderators with approval permission '
+                      'can change this.',
           ),
           value: data.safety.approveJoin,
-          onChanged: data.iAmAdmin
+          onChanged: data.can(GroupPerm.approveMembers)
               ? (value) => unawaited(
                   _guard(
                     () => state.groups.setApproveJoin(roomId, value),
@@ -652,22 +1145,108 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         ),
         SwitchListTile(
           secondary: const Icon(Icons.campaign),
-          title: const Text('Only admins can send messages'),
+          title: const Text('Announcement only'),
           subtitle: Text(
-            data.iAmAdmin
-                ? 'Members can still read everything.'
-                : 'Only group admins can change this.',
+            data.can(GroupPerm.manageGroup)
+                ? 'Only owner, co-admins and moderators can send. '
+                      'Members can still read everything.'
+                : 'Only admins with group-settings permission can '
+                      'change this.',
           ),
-          value: data.safety.raw['announcement'] == true,
-          onChanged: data.iAmAdmin
+          value: data.safety.announcementOnly,
+          onChanged: data.can(GroupPerm.manageGroup)
               ? (value) => unawaited(
                   _guard(
                     () => state.groups.setAnnouncementOnly(roomId, value),
-                    value ? 'Only admins can send now.' : 'Everyone can send.',
+                    value
+                        ? 'Announcement only — admins/moderators can send.'
+                        : 'Everyone can send.',
                   ),
                 )
               : null,
         ),
+        ListTile(
+          leading: const Icon(Icons.hourglass_top),
+          title: const Text('Slow mode'),
+          subtitle: Text(
+            data.safety.slowSec == 0
+                ? 'Off'
+                : 'Members wait ${SendGate.slowLabel(data.safety.slowSec)} '
+                      'between messages (admins/moderators exempt)',
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: data.can(GroupPerm.manageGroup)
+              ? () => _slowModeSheet(data)
+              : () => _snack(
+                  'Only admins with group-settings permission can '
+                  'change slow mode.',
+                ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.smart_toy_outlined),
+          title: const Text('Auto-moderation'),
+          subtitle: Text(_automodSummary(data)),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: data.can(GroupPerm.manageAutomod)
+              ? () => _automodSheet(data)
+              : () => _snack(
+                  'Only admins with auto-moderation permission can '
+                  'change this.',
+                ),
+        ),
+        const Divider(),
+        const ListTile(
+          title: Text('Topics', style: TextStyle(fontWeight: FontWeight.w700)),
+        ),
+        if (data.topics.where((t) => !t.archived).isEmpty)
+          const ListTile(
+            leading: Icon(Icons.topic_outlined),
+            title: Text('No topics yet'),
+            subtitle: Text('Topics organise a busy group by subject'),
+          ),
+        for (final topic in data.topics.where((t) => !t.archived))
+          ListTile(
+            leading: const Icon(Icons.topic),
+            title: Text(topic.name),
+            trailing: data.can(GroupPerm.manageTopics)
+                ? PopupMenuButton<String>(
+                    onSelected: (choice) =>
+                        unawaited(_topicAction(data, topic, choice)),
+                    itemBuilder: (context) => const [
+                      PopupMenuItem(value: 'rename', child: Text('Rename')),
+                      PopupMenuItem(value: 'archive', child: Text('Archive')),
+                      PopupMenuItem(value: 'delete', child: Text('Delete')),
+                    ],
+                  )
+                : null,
+          ),
+        for (final topic in data.topics.where((t) => t.archived))
+          ListTile(
+            leading: const Icon(Icons.archive_outlined),
+            title: Text(
+              topic.name,
+              style: const TextStyle(decoration: TextDecoration.lineThrough),
+            ),
+            subtitle: const Text('Archived'),
+            trailing: data.can(GroupPerm.manageTopics)
+                ? TextButton(
+                    onPressed: () => unawaited(
+                      _guard(
+                        () =>
+                            state.groups.setTopicArchived(roomId, topic, false),
+                        'Topic restored.',
+                      ),
+                    ),
+                    child: const Text('Restore'),
+                  )
+                : null,
+          ),
+        if (data.can(GroupPerm.manageTopics))
+          ListTile(
+            leading: const Icon(Icons.add),
+            title: const Text('Create topic'),
+            onTap: () => _createTopic(data),
+          ),
         const ListTile(
           leading: Icon(Icons.lock_open),
           title: Text('Edit group info'),
@@ -766,6 +1345,282 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     return 'Group$dateText';
   }
 
+  String _automodSummary(GroupInfoData data) {
+    final config = AutomodConfig.fromSafety(data.safety.raw);
+    if (!config.enabled && data.safety.keywords.isEmpty) return 'Off';
+    final parts = <String>[
+      if (config.maxPerMinute > 0) '${config.maxPerMinute}/min',
+      if (config.maxLinks >= 0)
+        config.maxLinks == 0 ? 'no links' : 'max ${config.maxLinks} links',
+      if (config.newMemberMinutes > 0)
+        'new members held ${config.newMemberMinutes}m',
+      if (data.safety.keywords.isNotEmpty)
+        '${data.safety.keywords.length} blocked words',
+      config.hold ? 'hold for approval' : 'block',
+    ];
+    return parts.join(' · ');
+  }
+
+  Future<void> _slowModeSheet(GroupInfoData data) async {
+    final choice = await showModalBottomSheet<int>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text('Slow mode'),
+              subtitle: Text(
+                'Members wait between messages. Owner, co-admins '
+                'and moderators are exempt.',
+              ),
+            ),
+            for (final sec in SendGate.slowChoices)
+              ListTile(
+                title: Text(SendGate.slowLabel(sec)),
+                trailing: data.safety.slowSec == sec
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () => Navigator.pop(context, sec),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || choice == data.safety.slowSec) return;
+    await _guard(
+      () => state.groups.setSlowMode(roomId, choice),
+      choice == 0
+          ? 'Slow mode off.'
+          : 'Slow mode: ${SendGate.slowLabel(choice)} between messages.',
+    );
+  }
+
+  Future<void> _automodSheet(GroupInfoData data) async {
+    var config = AutomodConfig.fromSafety(data.safety.raw);
+    final keywordsController = TextEditingController(
+      text: data.safety.keywords.join(', '),
+    );
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const ListTile(
+                  title: Text('Auto-moderation'),
+                  subtitle: Text(
+                    'Applies to members only. Held messages wait '
+                    'in the approve queue on moderators\' phones.',
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('Enabled'),
+                  value: config.enabled,
+                  onChanged: (v) =>
+                      setSheetState(() => config = config.copyWith(enabled: v)),
+                ),
+                ListTile(
+                  title: const Text('Rate limit'),
+                  subtitle: Text(
+                    config.maxPerMinute == 0
+                        ? 'Off'
+                        : 'Max ${config.maxPerMinute} messages per minute',
+                  ),
+                  trailing: DropdownButton<int>(
+                    value: config.maxPerMinute,
+                    items: [
+                      for (final v in [0, 3, 5, 10, 20])
+                        DropdownMenuItem(
+                          value: v,
+                          child: Text(v == 0 ? 'Off' : '$v/min'),
+                        ),
+                    ],
+                    onChanged: (v) => setSheetState(
+                      () => config = config.copyWith(maxPerMinute: v ?? 0),
+                    ),
+                  ),
+                ),
+                ListTile(
+                  title: const Text('Links per message'),
+                  subtitle: Text(switch (config.maxLinks) {
+                    -1 => 'Unlimited',
+                    0 => 'No links allowed',
+                    _ => 'Max ${config.maxLinks}',
+                  }),
+                  trailing: DropdownButton<int>(
+                    value: config.maxLinks,
+                    items: [
+                      for (final v in [-1, 0, 1, 3, 5])
+                        DropdownMenuItem(
+                          value: v,
+                          child: Text(switch (v) {
+                            -1 => 'Unlimited',
+                            0 => 'None',
+                            _ => '$v',
+                          }),
+                        ),
+                    ],
+                    onChanged: (v) => setSheetState(
+                      () => config = config.copyWith(maxLinks: v ?? -1),
+                    ),
+                  ),
+                ),
+                ListTile(
+                  title: const Text('New-member hold'),
+                  subtitle: Text(
+                    config.newMemberMinutes == 0
+                        ? 'Off'
+                        : 'First ${config.newMemberMinutes} minutes held',
+                  ),
+                  trailing: DropdownButton<int>(
+                    value: config.newMemberMinutes,
+                    items: [
+                      for (final v in [0, 10, 60, 1440])
+                        DropdownMenuItem(
+                          value: v,
+                          child: Text(switch (v) {
+                            0 => 'Off',
+                            1440 => '24 hours',
+                            _ => '$v min',
+                          }),
+                        ),
+                    ],
+                    onChanged: (v) => setSheetState(
+                      () => config = config.copyWith(newMemberMinutes: v ?? 0),
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  title: const Text('Hold instead of block'),
+                  subtitle: const Text(
+                    'On: approve queue. Off: message is dropped.',
+                  ),
+                  value: config.hold,
+                  onChanged: (v) => setSheetState(
+                    () =>
+                        config = config.copyWith(action: v ? 'hold' : 'block'),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: TextField(
+                    controller: keywordsController,
+                    decoration: const InputDecoration(
+                      labelText: 'Blocked words (comma separated)',
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: FilledButton(
+                    onPressed: () {
+                      Navigator.pop(context);
+                      unawaited(
+                        _guard(
+                          () => state.groups.setAutomod(
+                            roomId,
+                            config,
+                            keywords: keywordsController.text
+                                .split(',')
+                                .map((w) => w.trim())
+                                .where((w) => w.isNotEmpty)
+                                .toList(),
+                          ),
+                          'Auto-moderation updated.',
+                        ),
+                      );
+                    },
+                    child: const Text('Save'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _createTopic(GroupInfoData data) async {
+    final name = await _textDialog('Create topic', 'Topic name');
+    if (name == null || name.trim().isEmpty) return;
+    await _guard(
+      () => state.groups.createTopic(roomId, name),
+      'Topic created.',
+    );
+  }
+
+  Future<void> _topicAction(
+    GroupInfoData data,
+    GroupTopic topic,
+    String choice,
+  ) async {
+    switch (choice) {
+      case 'rename':
+        final name = await _textDialog(
+          'Rename topic',
+          'Topic name',
+          initial: topic.name,
+        );
+        if (name == null || name.trim().isEmpty) return;
+        await _guard(
+          () => state.groups.renameTopic(roomId, topic, name),
+          'Topic renamed.',
+        );
+      case 'archive':
+        await _guard(
+          () => state.groups.setTopicArchived(roomId, topic, true),
+          'Topic archived.',
+        );
+      case 'delete':
+        final ok = await _confirm(
+          'Delete topic?',
+          '"${topic.name}" will be removed for everyone.',
+          'Delete',
+        );
+        if (ok) {
+          await _guard(
+            () => state.groups.deleteTopic(roomId, topic),
+            'Topic deleted.',
+          );
+        }
+    }
+  }
+
+  Future<String?> _textDialog(
+    String title,
+    String hint, {
+    String initial = '',
+  }) async {
+    final controller = TextEditingController(text: initial);
+    return showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: GroupTopics.maxNameLength,
+          decoration: InputDecoration(hintText: hint),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, controller.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _editName(GroupInfoData data) async {
     final controller = TextEditingController(text: data.chat.title);
     final name = await showDialog<String>(
@@ -859,25 +1714,37 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     );
     if (choice == 'remove') {
       await _guard(
-        () => state.groups.setLogo(roomId, ''),
+        () => state.setGroupLogo(data.chat, ''),
         'Group photo removed for everyone.',
       );
       return;
     }
     if (choice != 'pick') return;
-    // Any photo: auto-resized/compressed under the PWA 200k cap.
+    // Square crop + WebP 512-1024 under the PWA 200k cap.
+    // Silent update: meta only, no chat notice/push.
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     final bytes = await File(picked.path).readAsBytes();
-    final compressed = ImageCompressor.compress(bytes, ImageTargets.group);
+    if (!mounted) return;
+    final crop = await showAvatarCrop(
+      context,
+      bytes,
+      title: 'Crop group photo',
+    );
+    if (crop == null) return;
+    final compressed = AvatarCompressor.squareAvatar(
+      bytes,
+      maxBytes: ImageTargets.group.maxBytes,
+      crop: crop,
+    );
     if (compressed == null) {
       _snack('That file is not a photo we can read. Try JPG or PNG.');
       return;
     }
     await _guard(
-      () => state.groups.setLogo(roomId, compressed.dataUrl),
+      () => state.setGroupLogo(data.chat, compressed.dataUrl),
       'Group photo updated for everyone '
-      '(${compressed.width}×${compressed.height}, '
+      '(${compressed.width}×${compressed.height} WebP, '
       '${compressed.sizeLabel}).',
     );
   }
@@ -983,31 +1850,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   Future<void> _reportDialog(GroupInfoData data) async {
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Report group'),
-        content: const Text(
-          'X Group has no central moderation server, so there is '
-          'no one to send a report to. Leaving the group stops '
-          'its messages reaching this phone, and deleting it '
-          'removes it completely.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              Navigator.pop(context);
-              unawaited(_confirmLeave(data));
-            },
-            child: const Text('Leave group'),
-          ),
-        ],
-      ),
-    );
+    // Real report: saved on-device, sent E2EE to group admins,
+    // optional block of a member happens via message report.
+    final filed = await showReportDialog(context, state, chat: data.chat);
+    if (filed && mounted) {
+      final leave = await _confirm(
+        'Leave this group too?',
+        'Leaving stops its messages reaching this phone.',
+        'Leave group',
+      );
+      if (leave) await _confirmLeave(data);
+    }
   }
 
   Future<bool> _confirm(String title, String body, String action) async {
@@ -1126,7 +1979,7 @@ class _MediaTabState extends State<_MediaTab> {
           GridView.builder(
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
-            padding: const EdgeInsets.all(4),
+            padding: const EdgeInsets.all(6),
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: 3,
               crossAxisSpacing: 4,
@@ -1147,12 +2000,15 @@ class _MediaTabState extends State<_MediaTab> {
                     await _loadMedia();
                   }
                 },
-                child: message.mediaOnDevice
-                    ? Image.file(File(message.mediaPath!), fit: BoxFit.cover)
-                    : const ColoredBox(
-                        color: Colors.black12,
-                        child: Icon(Icons.download),
-                      ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: message.mediaOnDevice
+                      ? Image.file(File(message.mediaPath!), fit: BoxFit.cover)
+                      : const ColoredBox(
+                          color: Colors.black12,
+                          child: Icon(Icons.download),
+                        ),
+                ),
               );
             },
           ),
@@ -1194,6 +2050,43 @@ class _MediaTabState extends State<_MediaTab> {
             _ => 'Use the app default',
           }),
           onTap: () => _mediaVisibilitySheet(chat),
+        ),
+        ListTile(
+          leading: const Icon(Icons.download_outlined),
+          title: const Text('Auto-download media'),
+          subtitle: Text(switch (chat.autoDownload) {
+            'always' => 'Always',
+            'never' => 'Never — tap to download',
+            _ => 'Use the app default',
+          }),
+          onTap: () async {
+            final choice = await showModalBottomSheet<String>(
+              context: context,
+              builder: (context) => SafeArea(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final (value, label) in const [
+                      ('default', 'Use app default'),
+                      ('always', 'Always'),
+                      ('never', 'Never — tap to download'),
+                    ])
+                      ListTile(
+                        title: Text(label),
+                        trailing: chat.autoDownload == value
+                            ? const Icon(Icons.check)
+                            : null,
+                        onTap: () => Navigator.pop(context, value),
+                      ),
+                  ],
+                ),
+              ),
+            );
+            if (choice != null) {
+              await widget.state.setChatAutoDownload(chat, choice);
+              await widget.onChanged();
+            }
+          },
         ),
         ListTile(
           leading: const Icon(Icons.lock),

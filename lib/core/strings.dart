@@ -59,6 +59,31 @@ class AppStrings {
       ? 'फ़ोन की सेटिंग के साथ मिलकर काम करता है'
       : 'Works together with your phone setting';
 
+  // Chat UI (composer / attach sheet / wallpaper).
+  String get message => hindi ? 'संदेश' : 'Message';
+  String get searchChats => hindi ? 'चैट खोजें' : 'Search chats';
+  String get attach => hindi ? 'संलग्न करें' : 'Attach';
+  String get emoji => hindi ? 'इमोजी' : 'Emoji';
+  String get gallery => hindi ? 'गैलरी' : 'Gallery';
+  String get camera => hindi ? 'कैमरा' : 'Camera';
+  String get location => hindi ? 'स्थान' : 'Location';
+  String get contact => hindi ? 'संपर्क' : 'Contact';
+  String get document => hindi ? 'दस्तावेज़' : 'Document';
+  String get poll => hindi ? 'पोल' : 'Poll';
+  String get event => hindi ? 'इवेंट' : 'Event';
+  String get stickers => hindi ? 'स्टिकर' : 'Stickers';
+  String get recentMedia => hindi ? 'हाल का मीडिया' : 'Recent media';
+  String get wallpaper => hindi ? 'वॉलपेपर' : 'Wallpaper';
+  String get wallpaperDoodle => hindi ? 'डूडल' : 'Doodle';
+  String get wallpaperPlain => hindi ? 'सादा' : 'Plain';
+  String get wallpaperMarigold => hindi ? 'गेंदा' : 'Marigold';
+  String get today => hindi ? 'आज' : 'Today';
+  String get yesterday => hindi ? 'कल' : 'Yesterday';
+  String get members => hindi ? 'सदस्य' : 'Members';
+  String get media => hindi ? 'मीडिया' : 'Media';
+  String attachPlaceholderBody(String label) =>
+      hindi ? '$label यहीं खुलेगा।' : '$label will open here.';
+
   // Account / password clarity (19 Dec user confusion: OTP?).
   String get accountOptional => hindi
       ? 'खाता वैकल्पिक है। बिना खाते के भी X Group चलता है।'
@@ -71,12 +96,13 @@ class AppStrings {
             'identity comes back if you delete the app or change '
             'phones. The server cannot read the backup.';
   String get noOtp => hindi
-      ? 'कोई OTP या ईमेल नहीं आता। पासवर्ड भूल जाएँ तो सिर्फ़ '
-            'रिकवरी कोड काम करता है — वह खाता बनाते समय एक बार '
-            'दिखाया जाता है। उसे सुरक्षित रखें।'
-      : 'No OTP or email is sent. If you forget your password, '
-            'only your recovery code works — it is shown once when '
-            'you create the account. Keep it safe.';
+      ? 'फ़ोन नंबर कभी नहीं माँगा जाता। ईमेल OTP कोड से पासवर्ड रीसेट '
+            'हो सकता है, पर एन्क्रिप्टेड बैकअप सिर्फ़ रिकवरी कोड '
+            '(या चालू हो तो Google रिकवरी) से खुलता है।'
+      : 'No phone number is ever asked. An email OTP code can reset your '
+            'password, but the encrypted backup opens only with '
+            'your recovery code (or Google recovery if you turned '
+            'it on). Keep the code safe.';
   String get createSteps => hindi
       ? '1) यूज़रनेम चुनें  2) पासवर्ड बनाएँ (8+ अक्षर)  '
             '3) रिकवरी कोड सुरक्षित रखें'
@@ -86,10 +112,8 @@ class AppStrings {
       ? 'यूज़रनेम, रिकवरी कोड और नया पासवर्ड डालें। OTP नहीं आएगा। '
             'पासवर्ड और कोड दोनों खो जाएँ तो बैकअप नहीं खुलेगा — '
             'फिर नया खाता/पहचान बनानी होगी।'
-      : 'Enter your username, recovery code and a new password. '
-            'No OTP will arrive. If you lose both password and '
-            'code, the backup cannot be opened — you would start '
-            'with a new account/identity.';
+      : 'Reset by email OTP code/link, or with your recovery code. '
+            'Email reset alone cannot open the encrypted backup.';
   String usernameSaved(String u) =>
       hindi ? '@$u सुरक्षित हो गया है।' : '@$u is saved.';
   String usernamePending(String u) => hindi

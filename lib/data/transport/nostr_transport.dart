@@ -60,11 +60,16 @@ const nostrChannelFor = {
   'reactions': 'reaction',
   'edits': 'edit',
   'votes': 'vote',
+  'rsvps': 'rsvp',
   'pins': 'pin',
+  'receipts': 'receipt',
+  'status': 'status',
   'keybundle': 'keybundle',
   'keydist': 'keydist',
   'keyreq': 'keyreq',
   'dmhello': 'dmhello',
+  'privacy': 'privacy',
+  'reports': 'reports',
 };
 final nativeChannelFor = {
   for (final e in nostrChannelFor.entries) e.value: e.key,
@@ -74,10 +79,7 @@ final nativeChannelFor = {
 /// dedicated messages/keydist filters for the first 10 DMs (a DM
 /// has no other discovery channel; shared limits must not crowd
 /// it out — PWA nostrFilters). Limits mirror the PWA.
-List<Map<String, dynamic>> nostrFilters(
-  List<String> rooms, {
-  String? myPub24,
-}) {
+List<Map<String, dynamic>> nostrFilters(List<String> rooms, {String? myPub24}) {
   final valid = rooms.where(Rooms.isValid).toList();
   final filters = <Map<String, dynamic>>[];
   // DM inbox: first-contact hello discovery (PWA dmhello filter).
@@ -116,7 +118,10 @@ List<Map<String, dynamic>> nostrFilters(
     'edit': 100,
     'delete': 100,
     'vote': 100,
+    'rsvp': 100,
     'pin': 100,
+    'receipt': 100,
+    'status': 50,
   };
   limits.forEach((chan, limit) {
     filters.add({
@@ -275,7 +280,13 @@ class NostrRelayTransport implements NostrTransport {
     if (socket == null) return;
     relay.subAtMs = DateTime.now().millisecondsSinceEpoch;
     try {
-      socket.add(jsonEncode(['REQ', 'xg', ...nostrFilters(_rooms.toList(), myPub24: _myPub24)]));
+      socket.add(
+        jsonEncode([
+          'REQ',
+          'xg',
+          ...nostrFilters(_rooms.toList(), myPub24: _myPub24),
+        ]),
+      );
     } catch (_) {
       _onClosed(relay);
     }

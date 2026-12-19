@@ -1,0 +1,441 @@
+import '../account_service.dart';
+
+/// Pure, unit-tested auth helpers (phase 2). No I/O, no secrets:
+/// validation, strength, suggestions, friendly errors, cooldown /
+/// lockout maths, invite links, FAQ + bug-report validation.
+
+abstract final class EmailAddress {
+  static String normalize(String raw) => raw.trim().toLowerCase();
+
+  /// Pragmatic format check (server is authoritative). Deliberately
+  /// not RFC-complete; rejects spaces, missing/extra @, dotless or
+  /// dot-edge domains and over-long input.
+  static bool isValid(String raw) {
+    final e = normalize(raw);
+    if (e.length < 5 || e.length > 254) return false;
+    final parts = e.split('@');
+    if (parts.length != 2) return false;
+    final local = parts[0], domain = parts[1];
+    if (local.isEmpty || local.length > 64) return false;
+    if (!RegExp(r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$").hasMatch(local)) {
+      return false;
+    }
+    if (local.startsWith('.') || local.endsWith('.') || local.contains('..')) {
+      return false;
+    }
+    if (!domain.contains('.') ||
+        domain.startsWith('.') ||
+        domain.endsWith('.') ||
+        domain.contains('..')) {
+      return false;
+    }
+    final labels = domain.split('.');
+    if (labels.any(
+      (l) =>
+          l.isEmpty ||
+          l.length > 63 ||
+          !RegExp(r'^[a-z0-9-]+$').hasMatch(l) ||
+          l.startsWith('-') ||
+          l.endsWith('-'),
+    )) {
+      return false;
+    }
+    return labels.last.length >= 2;
+  }
+
+  static bool looksLikeEmail(String raw) => raw.contains('@');
+}
+
+enum PasswordStrength { empty, weak, fair, good, strong }
+
+class PasswordAssessment {
+  const PasswordAssessment(this.strength, this.score, this.hints);
+  final PasswordStrength strength;
+
+  /// 0..4 for the meter.
+  final int score;
+  final List<String> hints;
+  String get label => switch (strength) {
+    PasswordStrength.empty => '',
+    PasswordStrength.weak => 'Weak',
+    PasswordStrength.fair => 'Fair',
+    PasswordStrength.good => 'Good',
+    PasswordStrength.strong => 'Strong',
+  };
+
+  /// Minimum accepted by client + server.
+  bool get acceptable => score >= 2;
+}
+
+abstract final class Passwords {
+  static const minLength = 8;
+  static const _common = {
+    'password',
+    'password1',
+    '12345678',
+    'qwerty123',
+    'letmein1',
+    'xgroup123',
+    'iloveyou',
+    'admin123',
+  };
+
+  static PasswordAssessment assess(String password, {String? username}) {
+    if (password.isEmpty) {
+      return const PasswordAssessment(PasswordStrength.empty, 0, []);
+    }
+    final hints = <String>[];
+    var score = 0;
+    if (password.length >= minLength) {
+      score++;
+    } else {
+      hints.add('Use at least $minLength characters.');
+    }
+    if (password.length >= 12) score++;
+    final classes = [
+      RegExp(r'[a-z]').hasMatch(password),
+      RegExp(r'[A-Z]').hasMatch(password),
+      RegExp(r'[0-9]').hasMatch(password),
+      RegExp(r'[^A-Za-z0-9]').hasMatch(password),
+    ].where((c) => c).length;
+    if (classes >= 3) {
+      score++;
+    } else {
+      hints.add('Mix letters, numbers and a symbol.');
+    }
+    if (classes == 4 && password.length >= 10) score++;
+    if (_common.contains(password.toLowerCase()) ||
+        (username != null &&
+            username.isNotEmpty &&
+            password.toLowerCase().contains(username.toLowerCase()))) {
+      score = score > 1 ? 1 : score;
+      hints.add('Avoid common passwords and your username.');
+    }
+    if (RegExp(r'(.)\1{3,}').hasMatch(password)) {
+      score = score > 1 ? score - 1 : score;
+      hints.add('Avoid repeating the same character.');
+    }
+    score = score.clamp(0, 4);
+    final strength = switch (score) {
+      0 || 1 => PasswordStrength.weak,
+      2 => PasswordStrength.fair,
+      3 => PasswordStrength.good,
+      _ => PasswordStrength.strong,
+    };
+    return PasswordAssessment(strength, score, hints);
+  }
+}
+
+abstract final class UsernameSuggestions {
+  /// Deterministic, valid, non-reserved suggestions for a taken /
+  /// invalid name. Server re-checks availability of each chip.
+  static List<String> forName(String raw, {int count = 4}) {
+    var base = Usernames.normalize(raw).replaceAll(RegExp(r'[^a-z0-9._]'), '');
+    base = base.replaceAll(RegExp(r'^\.+|\.+$'), '').replaceAll('..', '.');
+    if (base.length < 3) base = '${base}xg'.padRight(3, 'x');
+    if (base.length > 14) base = base.substring(0, 14);
+    final candidates = <String>[
+      '${base}_xg',
+      '$base.chat',
+      'its.$base',
+      '${base}1',
+      '$base.in',
+      'real.$base',
+      '${base}_official_xg',
+      '$base.groups',
+    ];
+    final out = <String>[];
+    for (final c in candidates) {
+      final u = c.length > 20 ? c.substring(0, 20) : c;
+      if (Usernames.validate(u) == null && !out.contains(u)) out.add(u);
+      if (out.length >= count) break;
+    }
+    return out;
+  }
+}
+
+/// Maps server error codes to plain-language copy. Unknown codes
+/// fall back to the server message, then a generic line — raw
+/// codes / stack text are never shown to the user.
+abstract final class FriendlyAuthErrors {
+  static String message(String? code, {String? serverMessage}) {
+    return switch (code) {
+      'invalid_credentials' || 'bad_credentials' =>
+        'That username/email or password is not right. Check both and try again.',
+      'username_taken' => 'That username is taken. Try one of the suggestions.',
+      'email_taken' =>
+        'An account already uses that email. Try signing in instead.',
+      'weak_password' =>
+        'That password is too weak. Use 8+ characters with a mix of letters and numbers.',
+      'bad_username' =>
+        'Usernames are 3–20 characters: letters, numbers, dots and underscores.',
+      'bad_email' => 'That email address does not look right.',
+      'email_unverified' =>
+        'Please verify your email first — we sent you a 6-digit code.',
+      'otp_invalid' => 'That code is not right. Check it and try again.',
+      'otp_expired' => 'That code has expired. Tap Resend for a new one.',
+      'token_expired' ||
+      'reset_expired' => 'That link has expired. Request a fresh one.',
+      'locked' || 'account_locked' =>
+        'Too many tries. Please wait for the countdown, then try again.',
+      'rate_limited' => 'Too many requests. Wait a minute and try again.',
+      'google_not_configured' =>
+        'Google sign-in is not set up yet. Use username/email below.',
+      'google_invalid' =>
+        'Google could not confirm that sign-in. Try again, or use username/email.',
+      'account_deactivated' =>
+        'This account is deactivated. Sign in to reactivate it.',
+      'deletion_pending' =>
+        'This account is scheduled for deletion. Sign in within 7 days to cancel.',
+      'session_expired' => 'Your session expired. Please sign in again.',
+      'csrf_failed' => 'Please refresh and try again.',
+      'username_cooldown' =>
+        'You changed your username recently. You can change again after the 14-day cooldown.',
+      'bad_photo' => 'That photo could not be used. Pick a square JPG or WebP.',
+      _ =>
+        (serverMessage != null && serverMessage.isNotEmpty)
+            ? serverMessage
+            : 'Something went wrong. Please try again.',
+    };
+  }
+}
+
+/// Resend-code cooldown (60 s) + spam-folder guidance.
+class ResendCooldown {
+  ResendCooldown({this.seconds = 60});
+  final int seconds;
+  DateTime? _sentAt;
+
+  void markSent([DateTime? now]) => _sentAt = now ?? DateTime.now();
+
+  int remaining([DateTime? now]) {
+    if (_sentAt == null) return 0;
+    final left =
+        seconds - (now ?? DateTime.now()).difference(_sentAt!).inSeconds;
+    return left < 0 ? 0 : left;
+  }
+
+  bool get canResend => remaining() == 0;
+  static const spamNote =
+      'No email yet? Wait a minute, then check Spam / Promotions. '
+      'Codes expire in 15 minutes.';
+}
+
+/// Login lockout: 5 failed attempts -> 10-minute countdown.
+class LockoutState {
+  const LockoutState({this.failedAttempts = 0, this.lockedUntil});
+  final int failedAttempts;
+  final DateTime? lockedUntil;
+  static const maxAttempts = 5;
+  static const lockMinutes = 10;
+
+  bool isLocked([DateTime? now]) =>
+      lockedUntil != null && lockedUntil!.isAfter(now ?? DateTime.now());
+
+  int remainingSeconds([DateTime? now]) {
+    if (!isLocked(now)) return 0;
+    return lockedUntil!.difference(now ?? DateTime.now()).inSeconds + 1;
+  }
+
+  String countdownLabel([DateTime? now]) {
+    final s = remainingSeconds(now);
+    final m = s ~/ 60, r = s % 60;
+    return 'Try again in ${m}m ${r.toString().padLeft(2, '0')}s';
+  }
+
+  LockoutState recordFailure([DateTime? now]) {
+    final fails = failedAttempts + 1;
+    return LockoutState(
+      failedAttempts: fails,
+      lockedUntil: fails >= maxAttempts
+          ? (now ?? DateTime.now()).add(const Duration(minutes: lockMinutes))
+          : lockedUntil,
+    );
+  }
+}
+
+abstract final class InviteLinks {
+  static const base = 'https://x-group.is-a.dev';
+
+  /// Public profile invite. Contains only the username — never a
+  /// device id, code, email or key.
+  static String forUsername(String username) =>
+      '$base/u/${Uri.encodeComponent(Usernames.normalize(username))}';
+
+  static String? usernameFromLink(String link) {
+    final uri = Uri.tryParse(link.trim());
+    if (uri == null) return null;
+    final seg = uri.pathSegments;
+    if (seg.length == 2 && seg[0] == 'u') {
+      final u = Usernames.normalize(seg[1]);
+      return Usernames.validate(u) == null ? u : null;
+    }
+    return null;
+  }
+}
+
+class FaqEntry {
+  const FaqEntry(this.question, this.answer, [this.keywords = '']);
+  final String question;
+  final String answer;
+  final String keywords;
+}
+
+abstract final class Faq {
+  static const entries = <FaqEntry>[
+    FaqEntry(
+      'Do I need a phone number?',
+      'No. X Group never asks for a phone number. Sign in with '
+          'Google, or a username/email and password. Your chats '
+          'stay on your phone.',
+      'phone number mobile otp sms privacy',
+    ),
+    FaqEntry(
+      'How do I sign in?',
+      'Tap Continue with Google, or enter your username or email '
+          'and password. An account is optional — you can chat '
+          'without one, but an account restores your identity on '
+          'a new phone.',
+      'login signin google account',
+    ),
+    FaqEntry(
+      'I forgot my password',
+      'Use Forgot password: we email a link and a 6-digit code '
+          '(valid 15 minutes), or use your recovery code. Note: '
+          'resetting by email changes the password but cannot by '
+          'itself open your encrypted backup — that needs your '
+          'recovery code, Google recovery (if you turned it on), '
+          'or a phone where you are still signed in.',
+      'forgot reset password email code recovery',
+    ),
+    FaqEntry(
+      'I forgot my username',
+      'Use Forgot username and enter your email. If an account '
+          'uses it, we email the username. For privacy we show '
+          'the same message either way.',
+      'forgot username email',
+    ),
+    FaqEntry(
+      'Why verify my email?',
+      'So password resets and security alerts reach you. We send '
+          'a link and a 6-digit code; check Spam/Promotions if it '
+          'does not arrive in a minute.',
+      'verify email code otp spam',
+    ),
+    FaqEntry(
+      'Can X Group read my messages or backup?',
+      'No. Messages are end-to-end encrypted and your identity '
+          'backup is encrypted on your phone before upload. The '
+          'server stores ciphertext only. The one exception you '
+          'can choose is Google recovery, which lets the server '
+          'help unwrap your backup after Google sign-in — it is '
+          'off unless you turn it on, and the app explains the '
+          'trade-off first.',
+      'encryption e2ee privacy backup google recovery',
+    ),
+    FaqEntry(
+      'How do I see or sign out other devices?',
+      'Settings > Account > Active devices lists every signed-in '
+          'device. You can sign out others there; changing your '
+          'password also signs out other devices.',
+      'devices sessions logout sign out',
+    ),
+    FaqEntry(
+      'How do I deactivate or delete my account?',
+      'Settings > Account. Deactivating hides your profile and '
+          'stops sign-in until you return. Deleting starts a '
+          '7-day grace period — sign in within 7 days to cancel; '
+          'after that the account and encrypted backup are '
+          'removed. Chats already on your phone stay yours.',
+      'delete deactivate account grace',
+    ),
+    FaqEntry(
+      'How do I invite someone?',
+      'Share your invite link (x-group.is-a.dev/u/username) or '
+          'its QR code from your profile. It contains only your '
+          'username.',
+      'invite link qr share profile',
+    ),
+    FaqEntry(
+      'I signed in with Google only — what should I set up?',
+      'Add a password and save a recovery code in Settings > '
+          'Account, and verify your email. Google alone cannot '
+          'open your encrypted backup on a new phone unless you '
+          'turn on Google recovery. If Google access is ever '
+          'lost, password + recovery code still get you in.',
+      'google only password recovery code setup',
+    ),
+    FaqEntry(
+      'Can I change my username?',
+      'Yes, in Settings > Account. Your old handle keeps '
+          'working as an alias for 30 days, then anyone can '
+          'claim it. You can change once every 14 days. Chats '
+          'and encryption do not change.',
+      'change username handle alias cooldown',
+    ),
+    FaqEntry(
+      'How do I report a bug?',
+      'Settings > Help > Report a bug. Add a screenshot if you '
+          'can — you will get a ticket number to quote.',
+      'bug report ticket support help',
+    ),
+  ];
+
+  static List<FaqEntry> search(String query) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return entries;
+    final terms = q.split(RegExp(r'\s+'));
+    return entries.where((e) {
+      final hay = '${e.question} ${e.answer} ${e.keywords}'.toLowerCase();
+      return terms.every(hay.contains);
+    }).toList();
+  }
+}
+
+class BugReportDraft {
+  const BugReportDraft({
+    required this.title,
+    required this.description,
+    this.contactEmail,
+    this.screenshotBytes,
+  });
+  final String title;
+  final String description;
+  final String? contactEmail;
+  final int? screenshotBytes;
+  static const maxScreenshotBytes = 2 * 1024 * 1024;
+
+  String? validate() {
+    if (title.trim().length < 4) return 'Give the bug a short title.';
+    if (title.trim().length > 120) return 'Title is too long (120 max).';
+    if (description.trim().length < 10) {
+      return 'Describe what happened (10+ characters).';
+    }
+    if (description.length > 4000) return 'Description is too long.';
+    if (contactEmail != null &&
+        contactEmail!.trim().isNotEmpty &&
+        !EmailAddress.isValid(contactEmail!)) {
+      return 'That contact email does not look right.';
+    }
+    if (screenshotBytes != null && screenshotBytes! > maxScreenshotBytes) {
+      return 'Screenshot is too large (2 MB max).';
+    }
+    return null;
+  }
+}
+
+/// Account lifecycle as the UI presents it.
+enum AccountLifecycle { active, deactivated, deletionPending }
+
+AccountLifecycle lifecycleFrom(String? status, DateTime? deleteAfter) {
+  if (status == 'deactivated') return AccountLifecycle.deactivated;
+  if (deleteAfter != null) return AccountLifecycle.deletionPending;
+  return AccountLifecycle.active;
+}
+
+String deletionGraceLabel(DateTime deleteAfter, [DateTime? now]) {
+  final days = deleteAfter.difference(now ?? DateTime.now()).inDays;
+  if (days < 0) return 'Deletion is due.';
+  return 'Scheduled for deletion in ${days + 1} day(s). '
+      'Sign in to cancel.';
+}

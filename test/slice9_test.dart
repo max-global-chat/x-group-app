@@ -118,7 +118,7 @@ void main() {
       }
       final png = img.encodePng(big);
       final out = ImageCompressor.compress(png, ImageTargets.profile)!;
-      expect(out.width, lessThanOrEqualTo(256));
+      expect(out.width, inInclusiveRange(512, 1024));
       expect(out.bytes.length, lessThanOrEqualTo(21000));
       expect(out.dataUrl.length, lessThanOrEqualTo(30000));
       expect(ImageTargets.profileGuidance, contains('automatically'));

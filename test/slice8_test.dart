@@ -43,7 +43,7 @@ void main() {
           pubkey: 'a' * 64,
           proof: {'kind': 1, 'id': 'b' * 64},
         );
-        expect(ok, isTrue);
+        expect(ok.ok, isTrue);
         expect(sentUri.path, endsWith('/push/register-device'));
         expect(sent['token'], 'token-abc_123:xyz');
         expect(sent['rooms'], ['gc-abcdefghij']);

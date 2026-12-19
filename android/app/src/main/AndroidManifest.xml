@@ -3,6 +3,8 @@
     <!-- Notifications: system prompt on first open (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- App lock biometric unlock (local_auth) -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
     <!-- Media on the user's own storage. Android 13+ granular;
          legacy read only up to Android 12 (scoped storage after).
          App-private chat/media storage needs no permission. -->
@@ -32,6 +34,7 @@
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
+    <uses-feature android:name="android.hardware.fingerprint" android:required="false"/>
     <application
         android:label="X Group"
         android:name="${applicationName}"
@@ -90,6 +93,10 @@
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="messages_v2" />
+        <!-- Notification actions (reply/mark-read/mute) in background -->
+        <receiver
+            android:name="com.dexterous.flutterlocalnotifications.ActionBroadcastReceiver"
+            android:exported="false" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
             android:resource="@mipmap/ic_launcher" />

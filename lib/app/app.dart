@@ -3,8 +3,11 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 
 import '../core/theme.dart';
 import '../data/group_meta.dart';
+import '../features/explore/explore_screen.dart';
 import '../features/group/join_screen.dart';
 import '../features/home/home_screen.dart';
+import '../features/privacy/lock_screen.dart';
+import '../features/status/status_screen.dart';
 import '../features/permissions/permission_flow_screen.dart';
 import '../features/search/search_screen.dart';
 import '../features/settings/settings_screen.dart';
@@ -38,7 +41,11 @@ class XGroupApp extends StatelessWidget {
                 (system * state.textScale).clamp(0.85, 2.0),
               ),
             ),
-            child: child ?? const SizedBox.shrink(),
+            // App lock overlays the Navigator itself, so an open
+            // chat route is covered too, not just Home.
+            child: state.ready && state.appLock.locked
+                ? LockScreen(state: state, onUnlocked: state.appUnlocked)
+                : child ?? const SizedBox.shrink(),
           );
         },
         debugShowCheckedModeBanner: false,
@@ -63,17 +70,40 @@ class _Root extends StatefulWidget {
   State<_Root> createState() => _RootState();
 }
 
-class _RootState extends State<_Root> {
+class _RootState extends State<_Root> with WidgetsBindingObserver {
   bool _splashDone = false;
   bool _restored = false;
   bool? _needsPermissions;
+  int _tab = 0; // 0 chats, 1 status
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final lock = widget.state.appLock;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      lock.onBackgrounded();
+    } else if (state == AppLifecycleState.resumed) {
+      if (lock.onResumed() && mounted) setState(() {});
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    widget.state.addListener(_onStateForLock);
     widget.state.notifications.onTapChat = (chatId) async {
       final chat = await widget.state.db.chat(chatId);
-      if (chat != null && mounted) await openChat(context, widget.state, chat);
+      if (chat == null || !mounted) return;
+      if (chat.lockedChat) {
+        await openLockedChats(
+          context,
+          widget.state,
+          (c) => openChat(context, widget.state, c),
+        );
+      } else {
+        await openChat(context, widget.state, chat);
+      }
     };
     // No artificial splash delay: bootstrap runs behind the
     // splash and Home appears the moment it is ready.
@@ -88,7 +118,8 @@ class _RootState extends State<_Root> {
         _splashDone = true;
         _needsPermissions = needs;
       });
-      if (!needs) {
+      _wasLocked = widget.state.appLock.locked;
+      if (!needs && !widget.state.appLock.locked) {
         // Deep link (xgroup://join?g=… / https://x-group.is-a.dev/#g=…)
         // wins over last-chat restore. Fragment links only reach
         // the app when Android App Links verify; pasting the link
@@ -110,8 +141,25 @@ class _RootState extends State<_Root> {
     });
   }
 
+  bool _wasLocked = false;
+  void _onStateForLock() {
+    final locked = widget.state.appLock.locked;
+    if (_wasLocked && !locked && _splashDone) {
+      // Just unlocked: now deep-link/last-chat restore may run.
+      _restoreLastChat();
+    }
+    _wasLocked = locked;
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.state.removeListener(_onStateForLock);
+    super.dispose();
+  }
+
   Future<void> _restoreLastChat() async {
-    if (_restored) return;
+    if (_restored || widget.state.appLock.locked) return;
     _restored = true;
     // Notification tap (cold start) wins over last-chat restore.
     final id =
@@ -119,7 +167,8 @@ class _RootState extends State<_Root> {
         widget.state.lastChatId;
     if (id == null) return;
     final chat = await widget.state.db.chat(id);
-    if (chat != null && mounted) {
+    // Never restore straight into a locked chat.
+    if (chat != null && !chat.lockedChat && mounted) {
       await openChat(context, widget.state, chat);
     }
   }
@@ -227,10 +276,19 @@ class _RootState extends State<_Root> {
             children: [
               Image.asset('assets/logo.png', width: 36, height: 36),
               const SizedBox(width: 10),
-              const Text('X Group'),
+              Text(_tab == 1 ? 'Status' : 'X Group'),
             ],
           ),
           actions: [
+            IconButton(
+              icon: const Icon(Icons.explore),
+              tooltip: 'Explore groups',
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ExploreScreen(state: widget.state),
+                ),
+              ),
+            ),
             IconButton(
               icon: const Icon(Icons.search),
               tooltip: widget.state.strings.findPeople,
@@ -251,15 +309,48 @@ class _RootState extends State<_Root> {
             ),
           ],
         ),
-        body: HomeScreen(
-          state: widget.state,
-          onOpenChat: (chat) => openChat(context, widget.state, chat),
+        body: _tab == 1
+            ? StatusScreen(state: widget.state)
+            : HomeScreen(
+                state: widget.state,
+                onOpenChat: (chat) => openChat(context, widget.state, chat),
+              ),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: _tab,
+          onDestinationSelected: (i) => setState(() => _tab = i),
+          destinations: [
+            NavigationDestination(
+              icon: Badge(
+                isLabelVisible: widget.state.visibleChats.any(
+                  (c) => c.unread > 0,
+                ),
+                label: Text(
+                  '${widget.state.visibleChats.fold<int>(0, (a, c) => a + c.unread)}',
+                ),
+                child: const Icon(Icons.chat_bubble_outline),
+              ),
+              selectedIcon: const Icon(Icons.chat_bubble),
+              label: 'Chats',
+            ),
+            NavigationDestination(
+              icon: Badge(
+                isLabelVisible: widget.state.statusUpdates.any(
+                  (s) => !s.mine && !s.viewed,
+                ),
+                child: const Icon(Icons.donut_large_outlined),
+              ),
+              selectedIcon: const Icon(Icons.donut_large),
+              label: 'Status',
+            ),
+          ],
         ),
-        floatingActionButton: FloatingActionButton(
-          onPressed: _newChatSheet,
-          tooltip: widget.state.strings.newGroupOrJoin,
-          child: const Icon(Icons.add),
-        ),
+        floatingActionButton: _tab == 1
+            ? null
+            : FloatingActionButton(
+                onPressed: _newChatSheet,
+                tooltip: widget.state.strings.newGroupOrJoin,
+                child: const Icon(Icons.chat, size: 26),
+              ),
       ),
     );
   }

@@ -29,6 +29,9 @@ class FakeNotifications extends NotificationService {
     required String body,
     bool showPreview = true,
     int badgeCount = 0,
+    int? whenMs,
+    int chatUnread = 0,
+    bool actions = true,
   }) async {
     shown.add((chatId, title, showPreview ? body : 'New message'));
   }
@@ -457,10 +460,7 @@ void main() {
     expect(chat.peerPubkey, idA.publicKeyHex);
     // Bundle announced so the peer can distribute sender keys.
     await Future<void>.delayed(const Duration(milliseconds: 200));
-    expect(
-      mqttB.published.where((p) => p.$2 == 'keybundle'),
-      isNotEmpty,
-    );
+    expect(mqttB.published.where((p) => p.$2 == 'keybundle'), isNotEmpty);
     expect(engineA, isNotNull);
     await dbA.close();
     await dbB.close();

@@ -2,7 +2,28 @@ import 'dart:convert';
 
 enum ChatKind { group, dm, saved }
 
-enum MessageStatus { pending, sending, sent, failed }
+/// Tick ladder (monotonic, never regresses): pending (clock,
+/// in durable outbox) -> sending -> sent (one tick, a transport
+/// confirmed) -> delivered (double tick, peer device filed it)
+/// -> read (double blue tick, peer opened the chat; for voice
+/// notes a 'played' receipt also lands here). failed = outbox
+/// exhausted its backoff ladder; tap to retry.
+enum MessageStatus { pending, sending, sent, delivered, read, failed }
+
+extension MessageStatusRank on MessageStatus {
+  int get rank => switch (this) {
+    MessageStatus.pending => 0,
+    MessageStatus.sending => 1,
+    MessageStatus.failed => 1,
+    MessageStatus.sent => 2,
+    MessageStatus.delivered => 3,
+    MessageStatus.read => 4,
+  };
+  bool get isQueued =>
+      this == MessageStatus.pending ||
+      this == MessageStatus.sending ||
+      this == MessageStatus.failed;
+}
 
 class Chat {
   const Chat({
@@ -23,8 +44,14 @@ class Chat {
     this.disappearMs = 0,
     this.favorite = false,
     this.mediaVisibility = 'default',
+    this.autoDownload = 'default',
     this.left = false,
     this.joinState = 'joined',
+    this.lockedChat = false,
+    this.blocked = false,
+    this.pinnedAt = 0,
+    this.archived = false,
+    this.folder,
   });
 
   final String id;
@@ -50,8 +77,24 @@ class Chat {
   final int disappearMs;
   final bool favorite;
   final String mediaVisibility; // default|show|hide (this device)
+  final String autoDownload; // default|always|never (per-chat override)
   final bool left;
   final String joinState;
+
+  /// Locked-chats folder (this device only): hidden from the
+  /// main list + search, generic notifications, PIN/biometric
+  /// to open the folder. [blocked] mirrors blocked_people for a
+  /// DM peer so send/receive gates are one row read.
+  final bool lockedChat;
+  final bool blocked;
+
+  /// Local-only organization (DB v8, feature-gaps): pin-to-top
+  /// timestamp (0 = unpinned), archive flag, custom folder name.
+  /// Never synced — how YOU arrange your list is nobody's business.
+  final int pinnedAt;
+  final bool archived;
+  final String? folder;
+  bool get pinnedChat => pinnedAt > 0;
 
   Map<String, Object?> toMap() => {
     'id': id,
@@ -71,8 +114,14 @@ class Chat {
     'disappear_ms': disappearMs,
     'favorite': favorite ? 1 : 0,
     'media_visibility': mediaVisibility,
+    'auto_download': autoDownload,
     'left_group': left ? 1 : 0,
     'join_state': joinState,
+    'locked_chat': lockedChat ? 1 : 0,
+    'blocked': blocked ? 1 : 0,
+    'pinned_at': pinnedAt,
+    'archived': archived ? 1 : 0,
+    'folder': folder,
   };
 
   factory Chat.fromMap(Map<String, Object?> m) => Chat(
@@ -93,8 +142,14 @@ class Chat {
     disappearMs: (m['disappear_ms'] as int?) ?? 0,
     favorite: ((m['favorite'] as int?) ?? 0) == 1,
     mediaVisibility: (m['media_visibility'] as String?) ?? 'default',
+    autoDownload: (m['auto_download'] as String?) ?? 'default',
     left: ((m['left_group'] as int?) ?? 0) == 1,
     joinState: (m['join_state'] as String?) ?? 'joined',
+    lockedChat: ((m['locked_chat'] as int?) ?? 0) == 1,
+    blocked: ((m['blocked'] as int?) ?? 0) == 1,
+    pinnedAt: (m['pinned_at'] as int?) ?? 0,
+    archived: ((m['archived'] as int?) ?? 0) == 1,
+    folder: m['folder'] as String?,
   );
 
   Chat copyWith({
@@ -112,8 +167,15 @@ class Chat {
     int? disappearMs,
     bool? favorite,
     String? mediaVisibility,
+    String? autoDownload,
     bool? left,
     String? joinState,
+    bool? lockedChat,
+    bool? blocked,
+    int? pinnedAt,
+    bool? archived,
+    String? folder,
+    bool clearFolder = false,
   }) => Chat(
     id: id,
     kind: kind,
@@ -132,8 +194,14 @@ class Chat {
     disappearMs: disappearMs ?? this.disappearMs,
     favorite: favorite ?? this.favorite,
     mediaVisibility: mediaVisibility ?? this.mediaVisibility,
+    autoDownload: autoDownload ?? this.autoDownload,
     left: left ?? this.left,
     joinState: joinState ?? this.joinState,
+    lockedChat: lockedChat ?? this.lockedChat,
+    blocked: blocked ?? this.blocked,
+    pinnedAt: pinnedAt ?? this.pinnedAt,
+    archived: archived ?? this.archived,
+    folder: clearFolder ? null : (folder ?? this.folder),
   );
 }
 
@@ -173,7 +241,16 @@ class Message {
     this.mediaIv,
     this.mediaTag,
     this.mediaHash,
+    this.thumbPath,
+    this.mediaChunks,
     this.poll,
+    this.isSticker = false,
+    this.contact,
+    this.event,
+    this.viewOnce = false,
+    this.viewOnceOpened = false,
+    this.deliveredAt,
+    this.readAt,
   });
 
   final String id; // client UUID = idempotency key
@@ -236,13 +313,47 @@ class Message {
   final String? mediaIv;
   final String? mediaTag;
   final String? mediaHash;
+
+  /// On-device lazy thumbnail (images): generated once, decoded
+  /// instead of the full camera file while scrolling.
+  final String? thumbPath;
+
+  /// Chunked large-file manifest JSON (see chunked_media.dart):
+  /// per-chunk url/key/iv/tag/hash. Travels ONLY inside the
+  /// Signal envelope; cleared with the delivery copy on download.
+  final String? mediaChunks;
   final PollData? poll;
+
+  /// View-once media: receiver may open it once, then the copy
+  /// on their phone is scrubbed; the sender's copy is scrubbed
+  /// once delivery is confirmed and [viewOnceOpened] flips when
+  /// the receiver's opened-receipt arrives. Honest limit: a
+  /// modified client / another camera can still capture it.
+  final bool viewOnce;
+  final bool viewOnceOpened;
+
+  /// Receipts for MY messages (null = not yet / receipts off on
+  /// the other side). Group receipts keep the latest reporter;
+  /// per-person detail lives in receipts.
+  final int? deliveredAt;
+  final int? readAt;
   bool get isPoll => poll != null;
+
+  /// Sticker: media image rendered large/transparent (web
+  /// type:'sticker'); [contact]/[event] are card payloads.
+  final bool isSticker;
+  final ContactCard? contact;
+  final EventData? event;
+  bool get isContact => contact != null;
+  bool get isEvent => event != null;
   bool get isVoice =>
       (mediaType?.startsWith('audio/') ?? false) || durationMs > 0;
 
   bool get hasMedia => mediaName != null;
   bool get mediaOnDevice => mediaPath != null;
+  bool get isGif =>
+      mediaType == 'image/gif' ||
+      (mediaName?.toLowerCase().endsWith('.gif') ?? false);
   bool get isImage =>
       (mediaType?.startsWith('image/') ?? false) ||
       RegExp(
@@ -286,6 +397,15 @@ class Message {
     'media_tag': mediaTag,
     'media_hash': mediaHash,
     'poll_json': poll == null ? null : jsonEncode(poll!.toJson()),
+    'thumb_path': thumbPath,
+    'media_chunks': mediaChunks,
+    'sticker': isSticker ? 1 : 0,
+    'contact_json': contact == null ? null : jsonEncode(contact!.toJson()),
+    'event_json': event == null ? null : jsonEncode(event!.toJson()),
+    'view_once': viewOnce ? 1 : 0,
+    'view_once_opened': viewOnceOpened ? 1 : 0,
+    'delivered_at': deliveredAt,
+    'read_at': readAt,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -295,7 +415,10 @@ class Message {
     body: m['body']! as String,
     createdAt: m['created_at']! as int,
     mine: ((m['mine'] as int?) ?? 1) == 1,
-    status: MessageStatus.values.byName((m['status'] as String?) ?? 'pending'),
+    status: MessageStatus.values.firstWhere(
+      (v) => v.name == m['status'],
+      orElse: () => MessageStatus.pending,
+    ),
     locked: ((m['locked'] as int?) ?? 0) == 1,
     senderPubkey: m['sender_pubkey'] as String?,
     senderId: m['sender_id'] as String?,
@@ -328,9 +451,21 @@ class Message {
     mediaTag: m['media_tag'] as String?,
     mediaHash: m['media_hash'] as String?,
     poll: PollData.fromStored(m['poll_json'] as String?),
+    thumbPath: m['thumb_path'] as String?,
+    mediaChunks: m['media_chunks'] as String?,
+    isSticker: ((m['sticker'] as int?) ?? 0) == 1,
+    contact: ContactCard.fromStored(m['contact_json'] as String?),
+    event: EventData.fromStored(m['event_json'] as String?),
+    viewOnce: ((m['view_once'] as int?) ?? 0) == 1,
+    viewOnceOpened: ((m['view_once_opened'] as int?) ?? 0) == 1,
+    deliveredAt: m['delivered_at'] as int?,
+    readAt: m['read_at'] as int?,
   );
 
   Message copyWith({
+    MessageStatus? status,
+    String? thumbPath,
+    String? mediaChunks,
     String? mediaPath,
     String? mediaUrl,
     String? mediaData,
@@ -342,6 +477,10 @@ class Message {
     int? editedTs,
     PollData? poll,
     String? sender,
+    EventData? event,
+    bool? viewOnceOpened,
+    int? deliveredAt,
+    int? readAt,
   }) => Message(
     id: id,
     chatId: chatId,
@@ -349,7 +488,7 @@ class Message {
     body: body ?? this.body,
     createdAt: createdAt,
     mine: mine,
-    status: status,
+    status: status ?? this.status,
     locked: locked,
     senderPubkey: senderPubkey,
     senderId: senderId,
@@ -377,7 +516,16 @@ class Message {
     mediaIv: clearDelivery ? null : mediaIv,
     mediaTag: clearDelivery ? null : mediaTag,
     mediaHash: clearDelivery ? null : mediaHash,
+    thumbPath: thumbPath ?? this.thumbPath,
+    mediaChunks: clearDelivery ? null : (mediaChunks ?? this.mediaChunks),
     poll: poll ?? this.poll,
+    isSticker: isSticker,
+    contact: contact,
+    event: event ?? this.event,
+    viewOnce: viewOnce,
+    viewOnceOpened: viewOnceOpened ?? this.viewOnceOpened,
+    deliveredAt: deliveredAt ?? this.deliveredAt,
+    readAt: readAt ?? this.readAt,
   );
 }
 
@@ -432,6 +580,7 @@ class Profile {
     this.username,
     this.code,
     this.photo,
+    this.bio,
   });
   final String displayName;
   final String? username;
@@ -439,6 +588,9 @@ class Profile {
 
   /// Data URL (<=30k chars, PWA shape) or null.
   final String? photo;
+
+  /// Short profile bio (<=160 chars, phase-2 onboarding).
+  final String? bio;
 }
 
 /// Poll payload, PWA wire shape (type:'poll'). Validation mirrors
@@ -452,6 +604,8 @@ class PollData {
     this.endAt = 0,
     this.ended = false,
     this.endedTs = 0,
+    this.quizCorrect = -1,
+    this.quizExplanation,
   });
   final String question;
   final List<String> options;
@@ -463,6 +617,14 @@ class PollData {
   final int endAt;
   final bool ended;
   final int endedTs;
+
+  /// Quiz mode: index of the correct option, -1 = normal poll.
+  /// Single-answer by definition; the answer reveals after you
+  /// vote or the poll ends. Wire fields are additive — older
+  /// clients see a normal poll.
+  final int quizCorrect;
+  final String? quizExplanation;
+  bool get isQuiz => quizCorrect >= 0 && quizCorrect < options.length;
 
   bool get anonymous => voterVis == 'nobody';
   bool get hideVoters => voterVis != 'everyone';
@@ -482,6 +644,8 @@ class PollData {
     endAt: endAt,
     ended: ended ?? this.ended,
     endedTs: endedTs ?? this.endedTs,
+    quizCorrect: quizCorrect,
+    quizExplanation: quizExplanation,
   );
 
   Map<String, dynamic> toJson() => {
@@ -494,6 +658,8 @@ class PollData {
     'endAt': endAt,
     'ended': ended,
     if (endedTs > 0) 'endedTs': endedTs,
+    if (isQuiz) 'quizCorrect': quizCorrect,
+    if (isQuiz && quizExplanation != null) 'quizExplanation': quizExplanation,
   };
 
   static PollData? fromWire(Map raw) {
@@ -517,14 +683,28 @@ class PollData {
           : 'everyone';
     }
     final endAt = raw['endAt'] is num ? (raw['endAt'] as num).toInt() : 0;
+    final quizRaw = raw['quizCorrect'];
+    final quizCorrect =
+        quizRaw is num &&
+            quizRaw.toInt() >= 0 &&
+            quizRaw.toInt() < options.length
+        ? quizRaw.toInt()
+        : -1;
+    final quizExplanation = raw['quizExplanation'];
     return PollData(
       question: q.trim().length > 255 ? q.trim().substring(0, 255) : q.trim(),
       options: options,
-      allowMultiple: raw['allowMultiple'] != false,
+      allowMultiple: quizCorrect >= 0 ? false : raw['allowMultiple'] != false,
       voterVis: vis as String,
       endAt: endAt < 0 ? 0 : endAt,
       ended: raw['ended'] == true,
       endedTs: raw['endedTs'] is num ? (raw['endedTs'] as num).toInt() : 0,
+      quizCorrect: quizCorrect,
+      quizExplanation: quizCorrect >= 0 && quizExplanation is String
+          ? (quizExplanation.length > 500
+                ? quizExplanation.substring(0, 500)
+                : quizExplanation)
+          : null,
     );
   }
 
@@ -557,4 +737,198 @@ class PollVote {
   final List<int> options;
   final int ts;
   final String? voterPub;
+}
+
+String _cleanCardText(Object? v, int max) {
+  if (v is! String) return '';
+  final t = v.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ').trim();
+  return t.length > max ? t.substring(0, max) : t;
+}
+
+/// Contact card payload. Wire: rides inside a type:'text' object
+/// as `contact:{...}` with a readable text fallback, so the web
+/// app (whose sanitizer drops unknown types/fields) still shows
+/// "👤 Name (@user · CODE)" instead of dropping the message.
+/// Native renders the card; tap opens DM/profile.
+class ContactCard {
+  const ContactCard({
+    required this.name,
+    this.username,
+    this.code,
+    this.pubkey,
+    this.country = '',
+  });
+  final String name;
+  final String? username;
+  final String? code;
+
+  /// 64-hex Nostr pubkey when known (picked from X Group people);
+  /// absent for a manually typed card — resolved by search.
+  final String? pubkey;
+  final String country;
+
+  String get fallbackText =>
+      '👤 $name'
+      '${username != null ? ' (@$username' : ''}'
+      '${code != null ? '${username != null ? ' · ' : ' ('}$code' : ''}'
+      '${username != null || code != null ? ')' : ''}';
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'username': ?username,
+    'code': ?code,
+    'pubkey': ?pubkey,
+    if (country.isNotEmpty) 'country': country,
+  };
+
+  static ContactCard? fromWire(Object? raw) {
+    if (raw is! Map) return null;
+    final name = _cleanCardText(raw['name'], 60);
+    if (name.isEmpty) return null;
+    var username = _cleanCardText(raw['username'], 20).toLowerCase();
+    if (username.startsWith('@')) username = username.substring(1);
+    if (!RegExp(r'^[a-z0-9._]{3,20}$').hasMatch(username)) username = '';
+    var code = _cleanCardText(raw['code'], 8).toUpperCase();
+    if (!RegExp(r'^[A-Z0-9]{4}$').hasMatch(code)) code = '';
+    final pub = raw['pubkey'];
+    final country = _cleanCardText(raw['country'], 2).toUpperCase();
+    if (username.isEmpty && code.isEmpty && pub is! String) {
+      // A name-only card cannot be acted on; still render it.
+    }
+    return ContactCard(
+      name: name,
+      username: username.isEmpty ? null : username,
+      code: code.isEmpty ? null : code,
+      pubkey: pub is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(pub)
+          ? pub
+          : null,
+      country: RegExp(r'^[A-Z]{2}$').hasMatch(country) ? country : '',
+    );
+  }
+
+  static ContactCard? fromStored(String? json) {
+    if (json == null || json.isEmpty) return null;
+    try {
+      return fromWire(jsonDecode(json));
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Event card payload — exact web wire shape (type:'event'):
+/// {title, when (ms epoch), location, description, cancelled}.
+/// Caps mirror the web (100/200/500).
+class EventData {
+  const EventData({
+    required this.title,
+    required this.when,
+    this.location = '',
+    this.description = '',
+    this.cancelled = false,
+    this.cancelledTs = 0,
+  });
+  final String title;
+  final int when;
+  final String location;
+  final String description;
+  final bool cancelled;
+  final int cancelledTs;
+
+  bool closedAt(int nowMs) => cancelled || (when > 0 && nowMs >= when);
+
+  EventData copyWith({
+    String? title,
+    int? when,
+    String? location,
+    String? description,
+    bool? cancelled,
+    int? cancelledTs,
+  }) => EventData(
+    title: title ?? this.title,
+    when: when ?? this.when,
+    location: location ?? this.location,
+    description: description ?? this.description,
+    cancelled: cancelled ?? this.cancelled,
+    cancelledTs: cancelledTs ?? this.cancelledTs,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'title': title,
+    'when': when,
+    'location': location,
+    'description': description,
+    'cancelled': cancelled,
+    if (cancelledTs > 0) 'cancelledTs': cancelledTs,
+  };
+
+  static EventData? fromWire(Map raw) {
+    final title = _cleanCardText(raw['title'], 100);
+    if (title.isEmpty) return null;
+    var when = raw['when'] is num ? (raw['when'] as num).toInt() : 0;
+    // Bound: not absurdly past/future (web: now + 10 years).
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (when < 0 || when > now + 10 * 365 * 86400000) when = 0;
+    return EventData(
+      title: title,
+      when: when,
+      location: _cleanCardText(raw['location'], 200),
+      description: _cleanCardText(raw['description'], 500),
+      cancelled: raw['cancelled'] == true,
+      cancelledTs: raw['cancelledTs'] is num
+          ? (raw['cancelledTs'] as num).toInt()
+          : 0,
+    );
+  }
+
+  static EventData? fromStored(String? json) {
+    if (json == null || json.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(json);
+      return decoded is Map ? fromWire(decoded) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// One person's RSVP (web rsvps channel): going|maybe|notgoing.
+class EventRsvp {
+  const EventRsvp({
+    required this.chatId,
+    required this.eventId,
+    required this.byId,
+    required this.byName,
+    required this.response,
+    required this.ts,
+  });
+  final String chatId;
+  final String eventId;
+  final String byId;
+  final String byName;
+  final String response;
+  final int ts;
+  static const choices = ['going', 'maybe', 'notgoing'];
+}
+
+/// A sticker saved on this phone (file in app storage).
+class Sticker {
+  const Sticker({
+    required this.id,
+    required this.path,
+    this.pack = '',
+    this.favorite = false,
+    this.createdAt = 0,
+    this.lastUsedAt = 0,
+    this.useCount = 0,
+    this.source = 'created', // created|imported|received
+  });
+  final String id;
+  final String path;
+  final String pack;
+  final bool favorite;
+  final int createdAt;
+  final int lastUsedAt;
+  final int useCount;
+  final String source;
 }

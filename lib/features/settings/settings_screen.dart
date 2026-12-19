@@ -1,14 +1,23 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../app/app_state.dart';
 import '../../data/database.dart';
+import '../../data/device_first.dart';
+import '../admin/admin_screen.dart';
+import '../explore/explore_screen.dart';
 import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/permission_service.dart';
+import '../auth/account_screen.dart';
+import '../auth/onboarding_screen.dart';
 import '../auth/sign_in_screen.dart';
+import '../group/avatar_crop.dart';
+import '../group/group_avatar.dart';
+import '../privacy/privacy_settings_screen.dart';
+import '../help/help_screen.dart';
+import '../../core/theme.dart';
+import '../chat/chat_ui.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key, required this.state});
@@ -23,14 +32,12 @@ class SettingsScreen extends StatelessWidget {
         builder: (context, _) => ListView(
           children: [
             ListTile(
-              leading: state.profile.photo != null
-                  ? CircleAvatar(
-                      radius: 26,
-                      backgroundImage: MemoryImage(
-                        base64Decode(state.profile.photo!.split(',').last),
-                      ),
-                    )
-                  : Image.asset('assets/logo.png', width: 52, height: 52),
+              leading: GroupAvatar(
+                name: state.profile.displayName,
+                logo: state.profile.photo,
+                radius: 26,
+                pending: state.pendingAvatars.contains('profile'),
+              ),
               title: Text(state.profile.displayName),
               subtitle: Text(
                 [
@@ -54,8 +61,8 @@ class SettingsScreen extends StatelessWidget {
               ),
               subtitle: Text(
                 state.accountUsername == null
-                    ? 'Optional, no OTP — password + recovery code '
-                          'restore your identity'
+                    ? 'Optional — Google, or username/email + password. '
+                          'No phone number.'
                     : 'Tap to sign out',
               ),
               onTap: () async {
@@ -89,6 +96,31 @@ class SettingsScreen extends StatelessWidget {
                 onTap: () => _regenCode(context),
               ),
               ListTile(
+                leading: const Icon(Icons.devices),
+                title: const Text('Account, devices & email'),
+                subtitle: const Text(
+                  'Active devices, change email, Google recovery, '
+                  'deactivate, delete (7-day grace)',
+                ),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => AccountScreen(state: state),
+                  ),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.qr_code),
+                title: const Text('Profile, bio & invite link'),
+                subtitle: const Text(
+                  'Photo/avatar, bio, x-group.is-a.dev/u/username QR',
+                ),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => OnboardingScreen(state: state),
+                  ),
+                ),
+              ),
+              ListTile(
                 leading: const Icon(Icons.delete_outline),
                 title: const Text('Delete account'),
                 subtitle: const Text(
@@ -103,6 +135,32 @@ class SettingsScreen extends StatelessWidget {
             _PrivacySection(state: state),
             _PermissionsSection(state: state),
             _StorageSection(state: state),
+            ListTile(
+              leading: const Icon(Icons.explore),
+              title: const Text('Explore groups'),
+              subtitle: const Text(
+                'Public groups by category. Private groups '
+                'never appear here.',
+              ),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ExploreScreen(state: state),
+                ),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.admin_panel_settings),
+              title: const Text('Owner dashboard'),
+              subtitle: const Text(
+                'Super Admin only. Counts and metadata — '
+                'encrypted messages cannot be read here.',
+              ),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => AdminScreen(state: state),
+                ),
+              ),
+            ),
             _DiagnosticsSection(state: state),
             const ListTile(
               leading: Icon(Icons.lock),
@@ -117,10 +175,11 @@ class SettingsScreen extends StatelessWidget {
               leading: const Icon(Icons.help_outline),
               title: Text(state.strings.helpFeedback),
               subtitle: const Text(
-                'x-group.is-a.dev — unlimited messages, no phone '
-                'number, no account needed.',
+                'Searchable FAQ and bug reports with ticket numbers.',
               ),
-              onTap: () => _about(context),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => HelpScreen(state: state)),
+              ),
             ),
             ListTile(
               leading: Image.asset('assets/logo.png', width: 40, height: 40),
@@ -203,33 +262,45 @@ class SettingsScreen extends StatelessWidget {
             ListTile(
               leading: const Icon(Icons.photo_camera),
               title: const Text('Change photo'),
-              subtitle: const Text(ImageTargets.profileGuidance),
+              subtitle: const Text(
+                'Square-cropped to 512×512 WebP automatically. '
+                'Up to 5 changes an hour.',
+              ),
               onTap: () async {
                 final picked = await ImagePicker().pickImage(
                   source: ImageSource.gallery,
                 );
-                if (picked == null) return;
+                if (picked == null || !context.mounted) return;
                 final bytes = await picked.readAsBytes();
-                final compressed = ImageCompressor.compress(
+                if (!context.mounted) return;
+                final crop = await showAvatarCrop(
+                  context,
                   bytes,
-                  ImageTargets.profile,
+                  title: 'Crop profile photo',
+                );
+                if (crop == null) return;
+                final compressed = AvatarCompressor.squareAvatar(
+                  bytes,
+                  maxBytes: ImageTargets.profile.maxBytes,
+                  crop: crop,
                 );
                 if (compressed == null) {
                   if (context.mounted) {
-                    _snack(
-                      context,
-                      'That file is not a photo we can read. '
-                      'Try a JPG or PNG.',
-                    );
+                    _snack(context, 'That file is not a photo we can read.');
                   }
                   return;
                 }
-                await state.setProfilePhoto(compressed.dataUrl);
+                try {
+                  await state.setProfilePhoto(compressed.dataUrl);
+                } on StateError catch (e) {
+                  if (context.mounted) _snack(context, e.message);
+                  return;
+                }
                 if (context.mounted) {
                   _snack(
                     context,
                     'Profile photo saved '
-                    '(${compressed.width}×${compressed.height}, '
+                    '(${compressed.width}×${compressed.height} WebP, '
                     '${compressed.sizeLabel}).',
                   );
                 }
@@ -485,6 +556,24 @@ class _StorageSectionState extends State<_StorageSection> {
       ),
       children: [
         SwitchListTile(
+          title: const Text('Low-RAM mode'),
+          subtitle: const Text(
+            'Smaller pages, fewer parallel syncs, slower background checks. '
+            'For older phones.',
+          ),
+          value: state.lowRamMode,
+          onChanged: (v) => state.setLowRamMode(v),
+        ),
+        SwitchListTile(
+          title: const Text('Notification digest'),
+          subtitle: const Text(
+            'Batch bursts into one summary per chat '
+            '(5 messages or 60 seconds)',
+          ),
+          value: state.digestNotifications,
+          onChanged: (v) => state.setDigestNotifications(v),
+        ),
+        SwitchListTile(
           title: const Text('Auto-download media'),
           subtitle: const Text('Save received photos/files to this phone'),
           value: state.autoDownloadMedia,
@@ -492,6 +581,43 @@ class _StorageSectionState extends State<_StorageSection> {
             await state.setAutoDownloadMedia(v);
           },
         ),
+        SwitchListTile(
+          title: const Text('Save to gallery'),
+          subtitle: const Text(
+            'Photos, audio and video also save to the '
+            '"X Group" album. Off keeps them only inside '
+            'the app (private storage).',
+          ),
+          value: state.deviceFirst.saveToGallery,
+          onChanged: (v) => state.setSaveToGallery(v),
+        ),
+        const ListTile(
+          title: Text('Auto-download by network'),
+          subtitle: Text(
+            'Chats live on your phone. The server only relays '
+            'encrypted messages, then deletes its copy once '
+            'your phone has them.',
+          ),
+        ),
+        for (final network in [NetworkKind.wifi, NetworkKind.mobile]) ...[
+          ListTile(
+            title: Text(
+              network == NetworkKind.wifi ? 'On Wi-Fi' : 'On mobile data',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+          for (final kind in MediaKind.values)
+            SwitchListTile(
+              title: Text(switch (kind) {
+                MediaKind.photo => 'Photos',
+                MediaKind.audio => 'Audio',
+                MediaKind.video => 'Video',
+                MediaKind.document => 'Documents',
+              }),
+              value: state.deviceFirst.shouldAutoDownload(kind, network),
+              onChanged: (v) => state.setAutoDownloadCell(network, kind, v),
+            ),
+        ],
         for (final r in _rows)
           ListTile(
             title: Text(_titles[r.chatId] ?? r.chatId),
@@ -543,7 +669,12 @@ class _DiagnosticsSectionState extends State<_DiagnosticsSection> {
           'Preview: ${state.showPreview ? 'on' : 'off'}\n'
           '${state.pushDiagnostics}\n'
           'Keep battery Unrestricted for X Group so alerts are '
-          'not delayed.',
+          'not delayed. If alerts still arrive only when you '
+          'open the app: phone Settings → Apps → X Group → '
+          'Battery → Unrestricted, and allow background/'
+          'autostart if your phone offers it (Xiaomi/Oppo/'
+          'Vivo/Samsung). Force-stopping the app blocks all '
+          'alerts until you open it again.',
     );
   }
 
@@ -616,6 +747,58 @@ class _AppearanceSection extends StatelessWidget {
           ],
         ),
       ),
+      ListTile(
+        leading: const Icon(Icons.wallpaper),
+        title: Text(state.strings.wallpaper),
+      ),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+        child: Row(
+          children: [
+            for (final option in ChatWallpaper.values) ...[
+              Expanded(
+                child: InkWell(
+                  key: ValueKey('settings-wallpaper-${option.name}'),
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => state.setChatWallpaper(option.name),
+                  child: Column(
+                    children: [
+                      Container(
+                        height: 72,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: state.chatWallpaper == option.name
+                                ? XColors.chatGreen
+                                : Theme.of(context).colorScheme.outlineVariant,
+                            width: state.chatWallpaper == option.name ? 2.4 : 1,
+                          ),
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(11),
+                          child: ChatWallpaperBackground(
+                            wallpaper: option,
+                            child: const SizedBox.expand(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(switch (option) {
+                        ChatWallpaper.doodle => state.strings.wallpaperDoodle,
+                        ChatWallpaper.plain => state.strings.wallpaperPlain,
+                        ChatWallpaper.marigold =>
+                          state.strings.wallpaperMarigold,
+                      }, style: const TextStyle(fontSize: 13)),
+                    ],
+                  ),
+                ),
+              ),
+              if (option != ChatWallpaper.values.last)
+                const SizedBox(width: 10),
+            ],
+          ],
+        ),
+      ),
       SwitchListTile(
         title: Text(state.strings.enterIsSend),
         value: state.enterSend,
@@ -669,9 +852,27 @@ class _NotificationsSection extends StatelessWidget {
         onChanged: state.setShowPreview,
       ),
       SwitchListTile(
+        title: const Text('Smart alerts for large groups'),
+        subtitle: const Text(
+          'Groups with 500+ members alert only for mentions, '
+          '@all and admins; the rest count as unread silently',
+        ),
+        value: state.smartLargeGroups,
+        onChanged: state.setSmartLargeGroups,
+      ),
+      SwitchListTile(
         title: Text(state.strings.sound),
         value: state.notifSound,
         onChanged: state.setNotifSound,
+      ),
+      SwitchListTile(
+        title: const Text('Large groups: mentions only'),
+        subtitle: const Text(
+          'In groups with over 500 members, only @mentions of '
+          'you notify. Messages still arrive and count as unread.',
+        ),
+        value: state.mentionsOnlyLargeGroups,
+        onChanged: state.setMentionsOnlyLargeGroups,
       ),
       SwitchListTile(
         title: Text(state.strings.vibrate),
@@ -686,33 +887,24 @@ class _PrivacySection extends StatelessWidget {
   const _PrivacySection({required this.state});
   final AppState state;
   @override
-  Widget build(BuildContext context) => ExpansionTile(
+  Widget build(BuildContext context) => ListTile(
     leading: const Icon(Icons.privacy_tip),
     title: Text(state.strings.privacy),
-    subtitle: const Text('You choose who can find and message you'),
-    children: [
-      SwitchListTile(
-        title: const Text('Findable in people search'),
-        subtitle: const Text(
-          'Off by default. People with your @username or invite '
-          'link can still message you.',
-        ),
-        value: state.directoryFindable,
-        onChanged: (v) => state.setPrivacy(findable: v),
+    subtitle: Text(
+      [
+        if (state.appLock.enabled) 'App lock on',
+        if (state.ghostMode) 'Ghost mode on',
+        if (state.lockedChats.isNotEmpty)
+          '${state.lockedChats.length} locked chats',
+        if (!state.appLock.enabled && !state.ghostMode)
+          'App lock, ghost mode, blocked, two-step',
+      ].join(' · '),
+    ),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: () => Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PrivacySettingsScreen(state: state),
       ),
-      SwitchListTile(
-        title: const Text('Hide online status'),
-        value: state.hideOnline,
-        onChanged: (v) => state.setPrivacy(hideOnlineValue: v),
-      ),
-      const ListTile(
-        leading: Icon(Icons.lock),
-        title: Text('End-to-end encrypted'),
-        subtitle: Text(
-          'Messages and media are encrypted on this phone. '
-          'The server cannot read them.',
-        ),
-      ),
-    ],
+    ),
   );
 }

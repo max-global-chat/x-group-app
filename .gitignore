@@ -50,3 +50,5 @@ app.*.map.json
 ios/Runner/GoogleService-Info.plist
 **/*service-account*.json
 **/fcm-service-account*.json
+
+.tmp/

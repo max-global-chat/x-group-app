@@ -2,7 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
+import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
+
+import 'gallery_saver.dart';
 
 /// On-device media store — the WhatsApp model the user asked for:
 /// chats and media live on the USER'S phone storage, not ours.
@@ -38,10 +41,15 @@ class MediaStore {
     required String sourcePath,
     required String fileName,
   }) async {
-    final dir = Directory(p.join((await root()).path, safeName(chatId)));
+    final dir = Directory(
+      p.join((await root()).path, MediaStore.safeName(chatId)),
+    );
     await dir.create(recursive: true);
     final dest = File(
-      p.join(dir.path, '${safeName(messageId)}-${safeName(fileName)}'),
+      p.join(
+        dir.path,
+        '${MediaStore.safeName(messageId)}-${MediaStore.safeName(fileName)}',
+      ),
     );
     return File(sourcePath).copy(dest.path);
   }
@@ -53,10 +61,15 @@ class MediaStore {
     required String fileName,
     required List<int> bytes,
   }) async {
-    final dir = Directory(p.join((await root()).path, safeName(chatId)));
+    final dir = Directory(
+      p.join((await root()).path, MediaStore.safeName(chatId)),
+    );
     await dir.create(recursive: true);
     final dest = File(
-      p.join(dir.path, '${safeName(messageId)}-${safeName(fileName)}'),
+      p.join(
+        dir.path,
+        '${MediaStore.safeName(messageId)}-${MediaStore.safeName(fileName)}',
+      ),
     );
     await dest.writeAsBytes(bytes, flush: true);
     return dest;
@@ -83,6 +96,35 @@ class MediaStore {
     }
   }
 
+  /// Device-first save: private app storage ALWAYS (the chat's
+  /// own copy), plus the gallery album when Save-to-Gallery is
+  /// ON. OFF = private app storage only. Returns both locations.
+  Future<({File file, String? galleryUri})> saveReceived({
+    required String chatId,
+    required String messageId,
+    required String fileName,
+    required List<int> bytes,
+    String? mimeType,
+    bool saveToGallery = true,
+    GallerySaver? gallerySaver,
+  }) async {
+    final file = await saveBytes(
+      chatId: chatId,
+      messageId: messageId,
+      fileName: fileName,
+      bytes: bytes,
+    );
+    String? galleryUri;
+    if (saveToGallery) {
+      galleryUri = await (gallerySaver ?? GallerySaver()).saveBytes(
+        bytes: bytes,
+        fileName: fileName,
+        mimeType: mimeType,
+      );
+    }
+    return (file: file, galleryUri: galleryUri);
+  }
+
   /// Bytes per chat folder + total, for the storage dashboard.
   Future<({int totalBytes, Map<String, int> perChat})> usage() async {
     final base = await root();
@@ -105,7 +147,9 @@ class MediaStore {
   /// Delete one chat's media files (messages stay, marked cleared
   /// by the caller in SQLite).
   Future<int> clearChat(String chatId) async {
-    final dir = Directory(p.join((await root()).path, safeName(chatId)));
+    final dir = Directory(
+      p.join((await root()).path, MediaStore.safeName(chatId)),
+    );
     if (!await dir.exists()) return 0;
     var freed = 0;
     await for (final entity in dir.list(recursive: true)) {
@@ -115,6 +159,14 @@ class MediaStore {
     return freed;
   }
 
+  /// Delete one on-device media file (view-once scrub, status
+  /// expiry). Missing file is fine.
+  Future<void> deleteFile(String path) async {
+    try {
+      await File(path).delete();
+    } catch (_) {}
+  }
+
   static String formatBytes(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
@@ -122,5 +174,79 @@ class MediaStore {
       return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
     }
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+}
+
+extension MediaStoreThumbs on MediaStore {
+  /// Lazy thumbnail: 320px JPEG beside the original, generated
+  /// once. Returns null for non-images/undecodable bytes — the
+  /// bubble then falls back to the file icon, never crashes.
+  Future<File?> thumbnailFor({
+    required String chatId,
+    required String messageId,
+    required String sourcePath,
+  }) async {
+    final dir = Directory(
+      p.join((await root()).path, MediaStore.safeName(chatId), 'thumbs'),
+    );
+    await dir.create(recursive: true);
+    final dest = File(
+      p.join(dir.path, '${MediaStore.safeName(messageId)}.jpg'),
+    );
+    if (await dest.exists() && await dest.length() > 0) return dest;
+    try {
+      final bytes = await File(sourcePath).readAsBytes();
+      final decoded = img.decodeImage(bytes);
+      if (decoded == null) return null;
+      final oriented = img.bakeOrientation(decoded);
+      final thumb = oriented.width > 320
+          ? img.copyResize(
+              oriented,
+              width: 320,
+              interpolation: img.Interpolation.average,
+            )
+          : oriented;
+      await dest.writeAsBytes(img.encodeJpg(thumb, quality: 72), flush: true);
+      return dest;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Partial-download file for chunked transfers: verified
+  /// plaintext chunks append here; renamed to the final media
+  /// path only when the whole file is complete.
+  Future<File> partFile({
+    required String chatId,
+    required String messageId,
+    required String fileName,
+  }) async {
+    final dir = Directory(
+      p.join((await root()).path, MediaStore.safeName(chatId)),
+    );
+    await dir.create(recursive: true);
+    return File(
+      p.join(
+        dir.path,
+        '${MediaStore.safeName(messageId)}-${MediaStore.safeName(fileName)}.part',
+      ),
+    );
+  }
+
+  Future<File> finalFile({
+    required String chatId,
+    required String messageId,
+    required String fileName,
+  }) async {
+    final dir = Directory(
+      p.join((await root()).path, MediaStore.safeName(chatId)),
+    );
+    await dir.create(recursive: true);
+    return File(
+      p.join(
+        dir.path,
+        '${MediaStore.safeName(messageId)}-${MediaStore.safeName(fileName)}',
+      ),
+    );
   }
 }

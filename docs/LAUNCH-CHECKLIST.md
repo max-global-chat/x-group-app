@@ -59,8 +59,10 @@ Legend: ✅ done · 🟡 partial · ❌ missing · ⛔ launch blocker
   polls+votes, presence/typing/profile, disappearing timers
 - 🟡 Full-history backfill (cursor + relay limits + past keys);
   @username claim native, 4-char code/flag profile, blocking
-- ❌ Threads, View Once native, scheduled, broadcast, folders,
-  archive/pin chats UI, stickers/GIF, topics, QR invite native
+- ✅ Scheduled messages, pin/archive/folders+filters, local
+  message search, multi-select forward, reminders
+  (feat/feature-gaps, docs/FEATURE-GAPS.md)
+- ❌ Threads, View Once native, broadcast, stickers/GIF, topics
 
 ## Notifications
 - ✅ Channel/preview/badge/tap-exact-chat/test/diagnostics

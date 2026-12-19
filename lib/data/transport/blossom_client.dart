@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:cryptography/cryptography.dart';
 import 'package:http/http.dart' as http;
 
+import '../hardening.dart';
 import 'nostr_event.dart';
 
 /// Blossom (BUD-01) upload: file bytes go straight from the
@@ -66,7 +67,9 @@ class BlossomClient {
         if (res.statusCode < 200 || res.statusCode >= 300) continue;
         final decoded = jsonDecode(res.body);
         final url = decoded is Map ? decoded['url'] as String? : null;
-        if (url != null && url.contains(hex)) return url;
+        if (url != null && url.contains(hex) && mediaUrlAllowed(url)) {
+          return url;
+        }
       } catch (_) {
         continue;
       }
@@ -74,12 +77,28 @@ class BlossomClient {
     return null;
   }
 
-  Future<List<int>?> download(String url) async {
+  /// Download with URL guard (https, no IP-literal/private host),
+  /// size cap, and optional sha256 verification. A checksum
+  /// mismatch returns null — bytes are never handed to the
+  /// decryptor/gallery unverified (quarantine by refusal).
+  Future<List<int>?> download(
+    String url, {
+    String? expectedSha256Hex,
+    int maxBytes = 512 * 1024 * 1024,
+  }) async {
+    if (!mediaUrlAllowed(url)) return null;
     try {
       final uri = Uri.parse(url);
-      if (uri.scheme != 'https') return null;
       final res = await _client.get(uri).timeout(const Duration(seconds: 120));
       if (res.statusCode != 200) return null;
+      if (res.bodyBytes.length > maxBytes) return null;
+      if (expectedSha256Hex != null) {
+        final hash = await Sha256().hash(res.bodyBytes);
+        final hex = hash.bytes
+            .map((b) => b.toRadixString(16).padLeft(2, '0'))
+            .join();
+        if (!checksumMatches(expectedSha256Hex, hex)) return null;
+      }
       return res.bodyBytes;
     } catch (_) {
       return null;

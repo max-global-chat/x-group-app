@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+import 'feature_gaps.dart';
 import 'group_meta.dart';
+import 'privacy/privacy_database.dart';
 import 'models.dart';
 
 /// Local-first SQLite store. Chats/messages live on the phone until the
@@ -12,7 +14,9 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 7;
+  /// Schema v10: Phase 1-5 integrated schema (single bump).
+  static const _version = 10;
+  static int get schemaVersion => _version;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -27,111 +31,114 @@ class AppDatabase {
       version: _version,
       singleInstance: singleInstance,
       onUpgrade: (db, oldVersion, _) async {
-        // Idempotent column adds: a partially-applied earlier
-        // upgrade (process death mid-migration) must not wedge
-        // every later open with "duplicate column".
+        // v10 (Phase 1-5 integration): ONE idempotent ensure-all
+        // migration. Every column add checks PRAGMA first and every
+        // table/index uses IF NOT EXISTS, so upgrading from v7 (or
+        // any older/partially-migrated build, process death
+        // mid-migration included) converges to the same schema as
+        // a fresh install, and re-running it is a no-op.
         Future<void> addColumn(String table, String column) async {
           final rows = await db.rawQuery('PRAGMA table_info($table)');
+          if (rows.isEmpty) return; // table created below, full shape
           final name = column.split(' ').first;
           if (rows.any((r) => r['name'] == name)) return;
           await db.execute('ALTER TABLE $table ADD COLUMN $column');
         }
 
-        if (oldVersion < 2) {
-          await addColumn('messages', 'locked INTEGER NOT NULL DEFAULT 0');
-          await addColumn('messages', 'sender_pubkey TEXT');
+        const chatColumns = [
+          'description TEXT',
+          'logo TEXT',
+          'created_by TEXT',
+          'created_at INTEGER NOT NULL DEFAULT 0',
+          'disappear_ms INTEGER NOT NULL DEFAULT 0',
+          'favorite INTEGER NOT NULL DEFAULT 0',
+          "media_visibility TEXT NOT NULL DEFAULT 'default'",
+          "auto_download TEXT NOT NULL DEFAULT 'default'",
+          'left_group INTEGER NOT NULL DEFAULT 0',
+          "join_state TEXT NOT NULL DEFAULT 'joined'",
+          'locked_chat INTEGER NOT NULL DEFAULT 0',
+          'blocked INTEGER NOT NULL DEFAULT 0',
+          'pinned_at INTEGER NOT NULL DEFAULT 0',
+          'archived INTEGER NOT NULL DEFAULT 0',
+          'folder TEXT',
+        ];
+        const messageColumns = [
+          'locked INTEGER NOT NULL DEFAULT 0',
+          'sender_pubkey TEXT',
+          'sender_id TEXT',
+          'deleted INTEGER NOT NULL DEFAULT 0',
+          'deleted_by TEXT',
+          'media_path TEXT',
+          'media_name TEXT',
+          'media_type TEXT',
+          'media_size INTEGER NOT NULL DEFAULT 0',
+          'media_url TEXT',
+          'media_data TEXT',
+          'envelope_skm TEXT',
+          'envelope_dist TEXT',
+          'expires_at INTEGER',
+          'reply_to_id TEXT',
+          'reply_to_sender TEXT',
+          'reply_to_snippet TEXT',
+          'edited INTEGER NOT NULL DEFAULT 0',
+          'edited_ts INTEGER',
+          'starred INTEGER NOT NULL DEFAULT 0',
+          'pinned INTEGER NOT NULL DEFAULT 0',
+          'pinned_ts INTEGER NOT NULL DEFAULT 0',
+          'duration_ms INTEGER NOT NULL DEFAULT 0',
+          'peaks TEXT',
+          'media_key TEXT',
+          'media_iv TEXT',
+          'media_tag TEXT',
+          'media_hash TEXT',
+          'poll_json TEXT',
+          'thumb_path TEXT',
+          'media_chunks TEXT',
+          'sticker INTEGER NOT NULL DEFAULT 0',
+          'contact_json TEXT',
+          'event_json TEXT',
+          'view_once INTEGER NOT NULL DEFAULT 0',
+          'view_once_opened INTEGER NOT NULL DEFAULT 0',
+          'delivered_at INTEGER',
+          'read_at INTEGER',
+        ];
+        for (final col in chatColumns) {
+          await addColumn('chats', col);
         }
-        if (oldVersion < 3) {
-          for (final col in [
-            'media_path TEXT',
-            'media_name TEXT',
-            'media_type TEXT',
-            'media_size INTEGER NOT NULL DEFAULT 0',
-            'media_url TEXT',
-            'media_data TEXT',
-          ]) {
-            await addColumn('messages', col);
-          }
+        for (final col in messageColumns) {
+          await addColumn('messages', col);
         }
-        if (oldVersion < 4) {
-          for (final col in [
-            'description TEXT',
-            'logo TEXT',
-            'created_by TEXT',
-            'created_at INTEGER NOT NULL DEFAULT 0',
-            'disappear_ms INTEGER NOT NULL DEFAULT 0',
-            'favorite INTEGER NOT NULL DEFAULT 0',
-            "media_visibility TEXT NOT NULL DEFAULT 'default'",
-            'left_group INTEGER NOT NULL DEFAULT 0',
-            "join_state TEXT NOT NULL DEFAULT 'joined'",
-          ]) {
-            await addColumn('chats', col);
-          }
-          for (final col in [
-            'sender_id TEXT',
-            'deleted INTEGER NOT NULL DEFAULT 0',
-            'deleted_by TEXT',
-          ]) {
-            await addColumn('messages', col);
-          }
-          await _createGroupTables(db);
+        await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_messages_chat '
+          'ON messages(chat_id, created_at)',
+        );
+        await db.execute(
+          'CREATE TABLE IF NOT EXISTS outbox('
+          'message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, '
+          'attempts INTEGER NOT NULL DEFAULT 0, '
+          'next_retry INTEGER NOT NULL DEFAULT 0)',
+        );
+        await db.execute(
+          'CREATE TABLE IF NOT EXISTS settings'
+          '(key TEXT PRIMARY KEY, value TEXT)',
+        );
+        for (final sql in signalTables) {
+          await db.execute(sql);
         }
-        if (oldVersion < 5) {
-          // v4 existed in two shapes (E2EE-only and group-info-only
-          // test builds); add whichever half is missing, idempotently.
-          for (final col in [
-            'description TEXT',
-            'logo TEXT',
-            'created_by TEXT',
-            'created_at INTEGER NOT NULL DEFAULT 0',
-            'disappear_ms INTEGER NOT NULL DEFAULT 0',
-            'favorite INTEGER NOT NULL DEFAULT 0',
-            "media_visibility TEXT NOT NULL DEFAULT 'default'",
-            'left_group INTEGER NOT NULL DEFAULT 0',
-            "join_state TEXT NOT NULL DEFAULT 'joined'",
-          ]) {
-            await addColumn('chats', col);
-          }
-          for (final col in [
-            'sender_id TEXT',
-            'deleted INTEGER NOT NULL DEFAULT 0',
-            'deleted_by TEXT',
-            'envelope_skm TEXT',
-            'envelope_dist TEXT',
-            'expires_at INTEGER',
-          ]) {
-            await addColumn('messages', col);
-          }
-          await _createGroupTables(db);
-          for (final sql in signalTables) {
-            await db.execute(sql);
-          }
-        }
-        if (oldVersion < 7) {
-          await addColumn('messages', 'poll_json TEXT');
-          await _createPollTables(db);
-        }
-        if (oldVersion < 6) {
-          for (final col in [
-            'reply_to_id TEXT',
-            'reply_to_sender TEXT',
-            'reply_to_snippet TEXT',
-            'edited INTEGER NOT NULL DEFAULT 0',
-            'edited_ts INTEGER',
-            'starred INTEGER NOT NULL DEFAULT 0',
-            'pinned INTEGER NOT NULL DEFAULT 0',
-            'pinned_ts INTEGER NOT NULL DEFAULT 0',
-            'duration_ms INTEGER NOT NULL DEFAULT 0',
-            'peaks TEXT',
-            'media_key TEXT',
-            'media_iv TEXT',
-            'media_tag TEXT',
-            'media_hash TEXT',
-          ]) {
-            await addColumn('messages', col);
-          }
-          await _createSlice6Tables(db);
-        }
+        await _createGroupTables(db);
+        await addColumn('members_seen', 'joined_at INTEGER NOT NULL DEFAULT 0');
+        await _createSlice6Tables(db);
+        await _createPollTables(db);
+        await _createHardeningIndexes(db);
+        await _createMediaSyncTables(db);
+        await _createCardTables(db);
+        await _createHeldTable(db);
+        await createPrivacyTables(db);
+        await _createFeatureGapTables(db);
+        // Obsolete duplicate stores from pre-integration branches:
+        // receipts live in `receipts`, status in `status_updates`.
+        await db.execute('DROP TABLE IF EXISTS message_receipts');
+        await db.execute('DROP TABLE IF EXISTS status_posts');
       },
       onCreate: (db, _) async {
         final batch = db.batch();
@@ -146,8 +153,13 @@ class AppDatabase {
             disappear_ms INTEGER NOT NULL DEFAULT 0,
             favorite INTEGER NOT NULL DEFAULT 0,
             media_visibility TEXT NOT NULL DEFAULT 'default',
+            auto_download TEXT NOT NULL DEFAULT 'default',
             left_group INTEGER NOT NULL DEFAULT 0,
-            join_state TEXT NOT NULL DEFAULT 'joined')''');
+            join_state TEXT NOT NULL DEFAULT 'joined',
+            locked_chat INTEGER NOT NULL DEFAULT 0,
+            blocked INTEGER NOT NULL DEFAULT 0,
+            pinned_at INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0, folder TEXT)''');
         batch.execute('''
           CREATE TABLE messages(
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -164,7 +176,12 @@ class AppDatabase {
             pinned_ts INTEGER NOT NULL DEFAULT 0,
             duration_ms INTEGER NOT NULL DEFAULT 0, peaks TEXT,
             media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT,
-            poll_json TEXT)''');
+            poll_json TEXT, thumb_path TEXT, media_chunks TEXT,
+            sticker INTEGER NOT NULL DEFAULT 0,
+            contact_json TEXT, event_json TEXT,
+            view_once INTEGER NOT NULL DEFAULT 0,
+            view_once_opened INTEGER NOT NULL DEFAULT 0,
+            delivered_at INTEGER, read_at INTEGER)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -185,13 +202,22 @@ class AppDatabase {
         await _createGroupTables(db);
         await _createSlice6Tables(db);
         await _createPollTables(db);
+        await _createHardeningIndexes(db);
+        await _createMediaSyncTables(db);
+        await _createCardTables(db);
+        await _createHeldTable(db);
+        await createPrivacyTables(db);
+        await _createFeatureGapTables(db);
       },
     );
     return AppDatabase(db);
   }
 
   Future<List<Chat>> chats() async {
-    final rows = await _db.query('chats', orderBy: 'last_at DESC, title ASC');
+    final rows = await _db.query(
+      'chats',
+      orderBy: '(pinned_at > 0) DESC, pinned_at DESC, last_at DESC, title ASC',
+    );
     return rows.map(Chat.fromMap).toList();
   }
 
@@ -200,22 +226,224 @@ class AppDatabase {
     return rows.isEmpty ? null : Chat.fromMap(rows.first);
   }
 
-  Future<void> upsertChat(Chat chat) => _db.insert(
-    'chats',
-    chat.toMap(),
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+  /// Upsert a chat, PRESERVING local organization (pin/archive/
+  /// folder) from the existing row: sync/group code rebuilds Chat
+  /// objects from meta and must never silently unpin/unarchive a
+  /// chat the user arranged. Organization changes go through
+  /// [updateChatOrganization] only.
+  Future<void> upsertChat(Chat chat) async {
+    final existing = await this.chat(chat.id);
+    final merged = existing == null
+        ? chat
+        : chat.copyWith(
+            pinnedAt: existing.pinnedAt,
+            archived: existing.archived,
+            folder: existing.folder,
+            clearFolder: existing.folder == null,
+          );
+    await _db.insert(
+      'chats',
+      merged.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
 
+  Future<void> updateChatOrganization(
+    String chatId, {
+    int? pinnedAt,
+    bool? archived,
+    String? folder,
+    bool clearFolder = false,
+  }) async {
+    final values = <String, Object?>{
+      'pinned_at': ?pinnedAt,
+      if (archived != null) 'archived': archived ? 1 : 0,
+      if (clearFolder) 'folder': null else 'folder': ?folder,
+    };
+    if (values.isEmpty) return;
+    await _db.update('chats', values, where: 'id = ?', whereArgs: [chatId]);
+  }
+
+  /// Latest [limit] messages, oldest-first for display. (Was
+  /// ASC LIMIT: chats over the cap showed the oldest page and
+  /// new messages never appeared.) Use [messagesPage] to page
+  /// further back 30-50 at a time.
   Future<List<Message>> messages(String chatId, {int limit = 200}) async {
+    final page = await messagesPage(chatId, limit: limit);
+    return page.messages;
+  }
+
+  /// One page ending before ([beforeCreatedAt],[beforeId])
+  /// (exclusive cursor; null = newest page). Returns messages
+  /// oldest-first plus whether older history exists.
+  Future<({List<Message> messages, bool hasMore})> messagesPage(
+    String chatId, {
+    int limit = 40,
+    int? beforeCreatedAt,
+    String? beforeId,
+  }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final capped = limit.clamp(1, 500);
+    final where = StringBuffer(
+      'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)',
+    );
+    final args = <Object?>[chatId, now];
+    if (beforeCreatedAt != null && beforeId != null) {
+      where.write(' AND (created_at < ? OR (created_at = ? AND id < ?))');
+      args.addAll([beforeCreatedAt, beforeCreatedAt, beforeId]);
+    }
     final rows = await _db.query(
       'messages',
-      where: 'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)',
-      whereArgs: [chatId, now],
-      orderBy: 'created_at ASC',
+      where: where.toString(),
+      whereArgs: args,
+      orderBy: 'created_at DESC, id DESC',
+      limit: capped + 1,
+    );
+    final hasMore = rows.length > capped;
+    final page = rows.take(capped).toList().reversed;
+    return (messages: page.map(Message.fromMap).toList(), hasMore: hasMore);
+  }
+
+  /// One query for every poll's votes in a chat (was N+1: one
+  /// query per poll on every chat load).
+  Future<Map<String, List<PollVote>>> pollVotesForChat(String chatId) async {
+    final rows = await _db.query(
+      'poll_votes',
+      where: 'chat_id=?',
+      whereArgs: [chatId],
+      orderBy: 'ts DESC',
+    );
+    final out = <String, List<PollVote>>{};
+    for (final r in rows) {
+      final v = PollVote(
+        chatId: r['chat_id']! as String,
+        pollId: r['poll_id']! as String,
+        byId: r['by_id']! as String,
+        byName: (r['by_name'] as String?) ?? '',
+        options: ((r['options'] as String?) ?? '')
+            .split(',')
+            .where((e) => e.isNotEmpty)
+            .map((e) => int.tryParse(e) ?? -1)
+            .where((e) => e >= 0)
+            .toList(),
+        ts: (r['ts'] as int?) ?? 0,
+        voterPub: r['voter_pub'] as String?,
+      );
+      if (v.options.isEmpty) continue;
+      (out[v.pollId] ??= []).add(v);
+    }
+    return out;
+  }
+
+  /// Batch ingest in ONE transaction (backfill/pull pages):
+  /// dedupe by id, unread/preview move once per chat, not per row.
+  Future<int> insertIncomingBatch(
+    List<Message> messages, {
+    bool countUnread = true,
+  }) async {
+    if (messages.isEmpty) return 0;
+    var inserted = 0;
+    await _db.transaction((txn) async {
+      final byChat = <String, List<Message>>{};
+      for (final m in messages) {
+        final rowId = await txn.insert(
+          'messages',
+          m.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+        if (rowId == 0) continue;
+        inserted++;
+        (byChat[m.chatId] ??= []).add(m);
+      }
+      for (final entry in byChat.entries) {
+        final newest = entry.value.reduce(
+          (a, b) => a.createdAt >= b.createdAt ? a : b,
+        );
+        await txn.rawUpdate(
+          'UPDATE chats SET last_message = ?, last_at = MAX(last_at, ?), '
+          'unread = unread + ? WHERE id = ?',
+          [
+            newest.locked ? 'Locked message' : newest.body,
+            newest.createdAt,
+            countUnread ? entry.value.length : 0,
+            entry.key,
+          ],
+        );
+      }
+    });
+    return inserted;
+  }
+
+  /// Messages by id in one query (reply chains, forwards).
+  Future<Map<String, Message>> messagesByIds(List<String> ids) async {
+    if (ids.isEmpty) return const {};
+    final marks = List.filled(ids.length, '?').join(',');
+    final rows = await _db.query(
+      'messages',
+      where: 'id IN ($marks)',
+      whereArgs: ids,
+    );
+    return {for (final r in rows) r['id']! as String: Message.fromMap(r)};
+  }
+
+  /// Recent messages across chats for on-device smart search.
+  /// Bounded; text never leaves the phone.
+  Future<List<Message>> recentMessages({int limit = 2000}) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'deleted = 0 AND locked = 0',
+      orderBy: 'created_at DESC',
       limit: limit,
     );
     return rows.map(Message.fromMap).toList();
+  }
+
+  /// Apply a checklist toggle (any member may tick a task).
+  /// LWW by edited_ts so replayed side events cannot flip twice.
+  Future<bool> applyChecklistBody(String id, String body, int ts) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['edited_ts', 'deleted'],
+      where: 'id=?',
+      whereArgs: [id],
+    );
+    if (rows.isEmpty || rows.first['deleted'] == 1) return false;
+    if (ts <= ((rows.first['edited_ts'] as int?) ?? 0)) return false;
+    await _db.update(
+      'messages',
+      {'body': body, 'edited_ts': ts},
+      where: 'id=?',
+      whereArgs: [id],
+    );
+    return true;
+  }
+
+  static Future<void> _createHardeningIndexes(Database db) async {
+    // Phase-4: every hot query path gets an index. IF NOT EXISTS
+    // keeps the migration idempotent after process death.
+    for (final sql in const [
+      'CREATE INDEX IF NOT EXISTS idx_chats_last_at ON chats(last_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_chat_pinned ON messages(chat_id, pinned, pinned_ts)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages(starred, created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expires_at) WHERE expires_at IS NOT NULL',
+      'CREATE INDEX IF NOT EXISTS idx_messages_locked ON messages(locked, chat_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(reply_to_id)',
+      'CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(chat_id, sender_id, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox(next_retry, chat_id)',
+      'CREATE INDEX IF NOT EXISTS idx_side_outbox_due ON side_outbox(next_retry, chat_id)',
+      'CREATE INDEX IF NOT EXISTS idx_members_pubkey ON members_seen(pubkey)',
+      'CREATE INDEX IF NOT EXISTS idx_reactions_target ON reactions(chat_id, target_id, ts)',
+      'CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(chat_id, poll_id, ts DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_signal_room_members_pub ON signal_room_members(pubkey)',
+    ]) {
+      try {
+        await db.execute(sql);
+      } catch (_) {
+        // Table may not exist yet on a very old upgrade path;
+        // onCreate/_create*Tables run first in practice, and a
+        // missing index degrades speed, never correctness.
+      }
+    }
   }
 
   /// Disappearing-messages sweep: delete rows whose sender-set
@@ -320,8 +548,16 @@ class AppDatabase {
   Future<void> markRead(String chatId) =>
       _db.update('chats', {'unread': 0}, where: 'id = ?', whereArgs: [chatId]);
 
-  Future<List<Map<String, Object?>>> pendingOutbox() =>
-      _db.query('outbox', orderBy: 'next_retry ASC');
+  Future<List<Map<String, Object?>>> pendingOutbox({
+    int? dueBeforeMs,
+    int limit = 50,
+  }) => _db.query(
+    'outbox',
+    where: dueBeforeMs == null ? null : 'next_retry <= ?',
+    whereArgs: dueBeforeMs == null ? null : [dueBeforeMs],
+    orderBy: 'next_retry ASC',
+    limit: limit,
+  );
 
   Future<void> completeOutbox(String messageId) async {
     await _db.transaction((txn) async {
@@ -330,11 +566,13 @@ class AppDatabase {
         where: 'message_id = ?',
         whereArgs: [messageId],
       );
-      await txn.update(
-        'messages',
-        {'status': MessageStatus.sent.name},
-        where: 'id = ?',
-        whereArgs: [messageId],
+      // Monotonic: a receipt may have beaten the outbox flush
+      // (peer filed it via MQTT before server ack) — never
+      // regress delivered/read back to sent.
+      await txn.rawUpdate(
+        "UPDATE messages SET status = 'sent' WHERE id = ? "
+        "AND status IN ('pending','sending','failed')",
+        [messageId],
       );
     });
   }
@@ -396,6 +634,7 @@ class AppDatabase {
         name TEXT NOT NULL DEFAULT '', username TEXT, code TEXT,
         country TEXT NOT NULL DEFAULT '', pubkey TEXT,
         last_seen INTEGER NOT NULL DEFAULT 0,
+        joined_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(chat_id, member_id))''');
     await db.execute('''
       CREATE TABLE IF NOT EXISTS join_requests(
@@ -461,8 +700,20 @@ class AppDatabase {
       whereArgs: [chatId, memberId],
     );
     final old = rows.isEmpty ? null : rows.first;
+    if (old == null) {
+      // Roster storage is bounded by the group cap: a 5,001st
+      // distinct member sighting is not stored.
+      final countRows = await _db.rawQuery(
+        'SELECT COUNT(*) AS n FROM members_seen WHERE chat_id = ?',
+        [chatId],
+      );
+      if (((countRows.first['n'] as int?) ?? 0) >= GroupCap.maxMembers) {
+        return;
+      }
+    }
     String keep(String? next, Object? prev) =>
         (next != null && next.isNotEmpty) ? next : (prev as String? ?? '');
+    final prevJoinedAt = (old?['joined_at'] as int?) ?? 0;
     await _db.insert('members_seen', {
       'chat_id': chatId,
       'member_id': memberId,
@@ -480,11 +731,60 @@ class AppDatabase {
       'last_seen': at > ((old?['last_seen'] as int?) ?? 0)
           ? at
           : old?['last_seen'],
+      'joined_at': prevJoinedAt > 0 ? prevJoinedAt : at,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   Future<List<Map<String, Object?>>> membersSeen(String chatId) =>
       _db.query('members_seen', where: 'chat_id = ?', whereArgs: [chatId]);
+
+  /// Lazy roster page: SQL LIMIT/OFFSET + optional name/@user/code
+  /// search, most-recently-seen first. Never loads 5,000 rows to
+  /// render the first screen.
+  Future<int> membersSeenCount(String chatId, {String query = ''}) async {
+    final q = query.trim().toLowerCase();
+    final like = '%$q%';
+    final rows = await _db.rawQuery(
+      q.isEmpty
+          ? 'SELECT COUNT(*) AS c FROM members_seen WHERE chat_id = ?'
+          : "SELECT COUNT(*) AS c FROM members_seen WHERE chat_id = ? AND "
+                "(LOWER(name) LIKE ? OR LOWER(COALESCE(username,'')) LIKE ? "
+                "OR LOWER(COALESCE(code,'')) LIKE ?)",
+      q.isEmpty ? [chatId] : [chatId, like, like, like],
+    );
+    return (rows.first['c'] as int?) ?? 0;
+  }
+
+  Future<List<Map<String, Object?>>> membersSeenPage(
+    String chatId, {
+    int offset = 0,
+    int limit = GroupCap.memberPageSize,
+    String query = '',
+  }) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) {
+      return _db.query(
+        'members_seen',
+        where: 'chat_id = ?',
+        whereArgs: [chatId],
+        orderBy: 'last_seen DESC, name ASC',
+        limit: limit,
+        offset: offset,
+      );
+    }
+    final like = '%$q%';
+    return _db.query(
+      'members_seen',
+      where:
+          "chat_id = ? AND (LOWER(name) LIKE ? OR "
+          "LOWER(COALESCE(username, '')) LIKE ? OR "
+          "LOWER(COALESCE(code, '')) LIKE ?)",
+      whereArgs: [chatId, like, like, like],
+      orderBy: 'last_seen DESC, name ASC',
+      limit: limit,
+      offset: offset,
+    );
+  }
 
   /// Distinct message senders in a chat (member derivation leg).
   Future<List<Map<String, Object?>>> messageSenders(String chatId) =>
@@ -596,8 +896,15 @@ class AppDatabase {
           'media_iv': null,
           'media_tag': null,
           'media_hash': null,
+          'media_chunks': null,
+          'thumb_path': null,
           'pinned': 0,
           'starred': 0,
+          'sticker': 0,
+          'contact_json': null,
+          'event_json': null,
+          'poll_json': null,
+          'view_once_opened': 1,
         },
         where: 'id = ?',
         whereArgs: [messageId],
@@ -642,6 +949,13 @@ class AppDatabase {
         'reactions',
         'side_outbox',
         'poll_votes',
+        'receipts',
+        'media_transfers',
+        'event_rsvps',
+        'held_messages',
+        'reports',
+        'scheduled_messages',
+        'reminders',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -790,8 +1104,16 @@ class AppDatabase {
     'payload': jsonEncode(payload),
   }, conflictAlgorithm: ConflictAlgorithm.replace);
 
-  Future<List<Map<String, Object?>>> pendingSideEvents() =>
-      _db.query('side_outbox', orderBy: 'next_retry ASC');
+  Future<List<Map<String, Object?>>> pendingSideEvents({
+    int? dueBeforeMs,
+    int limit = 50,
+  }) => _db.query(
+    'side_outbox',
+    where: dueBeforeMs == null ? null : 'next_retry <= ?',
+    whereArgs: dueBeforeMs == null ? null : [dueBeforeMs],
+    orderBy: 'next_retry ASC',
+    limit: limit,
+  );
 
   Future<void> completeSideEvent(String id) =>
       _db.delete('side_outbox', where: 'id=?', whereArgs: [id]);
@@ -854,8 +1176,23 @@ class AppDatabase {
       whereArgs: [chatId, pollId, byId],
     );
     if (rows.isEmpty) return null;
-    final all = await pollVotes(chatId, pollId);
-    return all.where((v) => v.byId == byId).firstOrNull;
+    final r = rows.first;
+    final options = ((r['options'] as String?) ?? '')
+        .split(',')
+        .where((e) => e.isNotEmpty)
+        .map((e) => int.tryParse(e) ?? -1)
+        .where((e) => e >= 0)
+        .toList();
+    if (options.isEmpty) return null;
+    return PollVote(
+      chatId: chatId,
+      pollId: pollId,
+      byId: byId,
+      byName: (r['by_name'] as String?) ?? '',
+      options: options,
+      ts: (r['ts'] as int?) ?? 0,
+      voterPub: r['voter_pub'] as String?,
+    );
   }
 
   Future<void> savePollVote(PollVote v) async {
@@ -902,7 +1239,347 @@ class AppDatabase {
     whereArgs: [messageId],
   );
 
+  // ---- stickers / contact / event cards (v8) ----
+
+  static Future<void> _createCardTables(Database db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS stickers(
+      id TEXT PRIMARY KEY, path TEXT NOT NULL, pack TEXT NOT NULL DEFAULT '',
+      favorite INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT 0,
+      last_used_at INTEGER NOT NULL DEFAULT 0,
+      use_count INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'created')''');
+    await db.execute('''CREATE TABLE IF NOT EXISTS event_rsvps(
+      chat_id TEXT NOT NULL, event_id TEXT NOT NULL, by_id TEXT NOT NULL,
+      by_name TEXT NOT NULL DEFAULT '', response TEXT NOT NULL,
+      ts INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(chat_id, event_id, by_id))''');
+  }
+
+  Future<List<Sticker>> stickers() async {
+    final rows = await _db.query(
+      'stickers',
+      orderBy: 'last_used_at DESC, created_at DESC',
+    );
+    return rows
+        .map(
+          (r) => Sticker(
+            id: r['id']! as String,
+            path: r['path']! as String,
+            pack: (r['pack'] as String?) ?? '',
+            favorite: ((r['favorite'] as int?) ?? 0) == 1,
+            createdAt: (r['created_at'] as int?) ?? 0,
+            lastUsedAt: (r['last_used_at'] as int?) ?? 0,
+            useCount: (r['use_count'] as int?) ?? 0,
+            source: (r['source'] as String?) ?? 'created',
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> saveSticker(Sticker st) => _db.insert('stickers', {
+    'id': st.id,
+    'path': st.path,
+    'pack': st.pack,
+    'favorite': st.favorite ? 1 : 0,
+    'created_at': st.createdAt,
+    'last_used_at': st.lastUsedAt,
+    'use_count': st.useCount,
+    'source': st.source,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<void> setStickerFavorite(String id, bool favorite) => _db.update(
+    'stickers',
+    {'favorite': favorite ? 1 : 0},
+    where: 'id=?',
+    whereArgs: [id],
+  );
+
+  Future<void> touchSticker(String id, int nowMs) => _db.rawUpdate(
+    'UPDATE stickers SET last_used_at=?, use_count=use_count+1 WHERE id=?',
+    [nowMs, id],
+  );
+
+  Future<void> deleteStickerRow(String id) =>
+      _db.delete('stickers', where: 'id=?', whereArgs: [id]);
+
+  Future<List<EventRsvp>> eventRsvps(String chatId, String eventId) async {
+    final rows = await _db.query(
+      'event_rsvps',
+      where: 'chat_id=? AND event_id=?',
+      whereArgs: [chatId, eventId],
+      orderBy: 'ts DESC',
+    );
+    return rows
+        .map(
+          (r) => EventRsvp(
+            chatId: r['chat_id']! as String,
+            eventId: r['event_id']! as String,
+            byId: r['by_id']! as String,
+            byName: (r['by_name'] as String?) ?? '',
+            response: r['response']! as String,
+            ts: (r['ts'] as int?) ?? 0,
+          ),
+        )
+        .where((r) => EventRsvp.choices.contains(r.response))
+        .toList();
+  }
+
+  Future<EventRsvp?> eventRsvp(
+    String chatId,
+    String eventId,
+    String byId,
+  ) async {
+    final all = await eventRsvps(chatId, eventId);
+    return all.where((r) => r.byId == byId).firstOrNull;
+  }
+
+  Future<void> saveEventRsvp(EventRsvp r) async {
+    await _db.insert('event_rsvps', {
+      'chat_id': r.chatId,
+      'event_id': r.eventId,
+      'by_id': r.byId,
+      'by_name': r.byName,
+      'response': r.response,
+      'ts': r.ts,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    // Bound: one RSVP per person, cap per event (group cap).
+    await _db.rawDelete(
+      'DELETE FROM event_rsvps WHERE chat_id=? AND event_id=? AND by_id NOT IN '
+      '(SELECT by_id FROM event_rsvps WHERE chat_id=? AND event_id=? '
+      'ORDER BY ts DESC LIMIT 5000)',
+      [r.chatId, r.eventId, r.chatId, r.eventId],
+    );
+  }
+
+  Future<void> deleteEventRsvp(String chatId, String eventId, String byId) =>
+      _db.delete(
+        'event_rsvps',
+        where: 'chat_id=? AND event_id=? AND by_id=?',
+        whereArgs: [chatId, eventId, byId],
+      );
+
+  Future<void> updateEvent(
+    String messageId,
+    EventData event, {
+    int? editedTs,
+  }) => _db.update(
+    'messages',
+    {
+      'event_json': jsonEncode(event.toJson()),
+      'body': '📅 ${event.title}',
+      if (editedTs != null) 'edited': 1,
+      'edited_ts': ?editedTs,
+    },
+    where: 'id=?',
+    whereArgs: [messageId],
+  );
+  static Future<void> _createHeldTable(Database db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS held_messages(
+      id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+      sender_id TEXT, sender TEXT NOT NULL DEFAULT '',
+      sender_pubkey TEXT, body TEXT NOT NULL DEFAULT '',
+      media_name TEXT, reason TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL DEFAULT 0,
+      held_at INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_held_chat '
+      'ON held_messages(chat_id, held_at DESC)',
+    );
+  }
+
+  /// Automod approve queue (this device): a held message is
+  /// NOT in `messages`, so it never renders/notifies until a
+  /// moderator approves it here. Bounded per group.
+  Future<void> holdMessage(Message message, String reason) async {
+    await _db.insert('held_messages', {
+      'id': message.id,
+      'chat_id': message.chatId,
+      'sender_id': message.senderId,
+      'sender': message.sender,
+      'sender_pubkey': message.senderPubkey,
+      'body': message.body,
+      'media_name': message.mediaName,
+      'reason': reason,
+      'created_at': message.createdAt,
+      'held_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await _db.rawDelete(
+      'DELETE FROM held_messages WHERE chat_id = ? AND id NOT IN '
+      '(SELECT id FROM held_messages WHERE chat_id = ? '
+      'ORDER BY held_at DESC LIMIT 200)',
+      [message.chatId, message.chatId],
+    );
+  }
+
+  Future<List<HeldMessage>> heldMessages(String chatId) async {
+    final rows = await _db.query(
+      'held_messages',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+      orderBy: 'held_at DESC',
+    );
+    return rows.map(HeldMessage.fromMap).toList();
+  }
+
+  Future<HeldMessage?> heldMessage(String id) async {
+    final rows = await _db.query(
+      'held_messages',
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    return rows.isEmpty ? null : HeldMessage.fromMap(rows.first);
+  }
+
+  Future<void> deleteHeldMessage(String id) =>
+      _db.delete('held_messages', where: 'id = ?', whereArgs: [id]);
+
+  /// Sender's recent message times in a chat (slow-mode /
+  /// automod rate checks, sender- and receiver-side).
+  Future<List<int>> senderMessageTimes(
+    String chatId,
+    String senderId, {
+    int limit = 50,
+  }) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['created_at'],
+      where: 'chat_id = ? AND sender_id = ? AND deleted = 0',
+      whereArgs: [chatId, senderId],
+      orderBy: 'created_at DESC',
+      limit: limit,
+    );
+    return [for (final r in rows) (r['created_at'] as int?) ?? 0];
+  }
+
   Future<void> close() => _db.close();
+
+  // ---- feature gaps (DB v8): scheduled, reminders, search ----
+
+  static Future<void> _createFeatureGapTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS scheduled_messages(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+        body TEXT NOT NULL, send_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_scheduled_due '
+      'ON scheduled_messages(send_at)',
+    );
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS reminders(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL, snippet TEXT NOT NULL DEFAULT '',
+        remind_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
+        done INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_reminders_due '
+      'ON reminders(done, remind_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_messages_starred '
+      'ON messages(starred, created_at DESC)',
+    );
+  }
+
+  Future<void> insertScheduled(ScheduledMessage item) => _db.insert(
+    'scheduled_messages',
+    item.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.replace,
+  );
+
+  Future<List<ScheduledMessage>> scheduledFor(String chatId) async {
+    final rows = await _db.query(
+      'scheduled_messages',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+      orderBy: 'send_at ASC',
+    );
+    return rows.map(ScheduledMessage.fromMap).toList();
+  }
+
+  Future<List<ScheduledMessage>> dueScheduled(int nowMs) async {
+    final rows = await _db.query(
+      'scheduled_messages',
+      where: 'send_at <= ?',
+      whereArgs: [nowMs],
+      orderBy: 'send_at ASC',
+    );
+    return rows.map(ScheduledMessage.fromMap).toList();
+  }
+
+  Future<void> deleteScheduled(String id) =>
+      _db.delete('scheduled_messages', where: 'id = ?', whereArgs: [id]);
+
+  Future<void> insertReminder(MessageReminder item) => _db.insert(
+    'reminders',
+    item.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.replace,
+  );
+
+  Future<List<MessageReminder>> pendingReminders() async {
+    final rows = await _db.query(
+      'reminders',
+      where: 'done = 0',
+      orderBy: 'remind_at ASC',
+    );
+    return rows.map(MessageReminder.fromMap).toList();
+  }
+
+  Future<List<MessageReminder>> dueReminders(int nowMs) async {
+    final rows = await _db.query(
+      'reminders',
+      where: 'done = 0 AND remind_at <= ?',
+      whereArgs: [nowMs],
+      orderBy: 'remind_at ASC',
+    );
+    return rows.map(MessageReminder.fromMap).toList();
+  }
+
+  Future<void> completeReminder(String id) =>
+      _db.update('reminders', {'done': 1}, where: 'id = ?', whereArgs: [id]);
+
+  Future<void> deleteReminder(String id) =>
+      _db.delete('reminders', where: 'id = ?', whereArgs: [id]);
+}
+
+/// One automod-held message awaiting moderator approval.
+class HeldMessage {
+  const HeldMessage({
+    required this.id,
+    required this.chatId,
+    this.senderId,
+    required this.sender,
+    this.senderPubkey,
+    required this.body,
+    this.mediaName,
+    required this.reason,
+    required this.createdAt,
+    required this.heldAt,
+  });
+  final String id;
+  final String chatId;
+  final String? senderId;
+  final String sender;
+  final String? senderPubkey;
+  final String body;
+  final String? mediaName;
+  final String reason;
+  final int createdAt;
+  final int heldAt;
+
+  factory HeldMessage.fromMap(Map<String, Object?> m) => HeldMessage(
+    id: m['id']! as String,
+    chatId: m['chat_id']! as String,
+    senderId: m['sender_id'] as String?,
+    sender: (m['sender'] as String?) ?? '',
+    senderPubkey: m['sender_pubkey'] as String?,
+    body: (m['body'] as String?) ?? '',
+    mediaName: m['media_name'] as String?,
+    reason: (m['reason'] as String?) ?? '',
+    createdAt: (m['created_at'] as int?) ?? 0,
+    heldAt: (m['held_at'] as int?) ?? 0,
+  );
 }
 
 extension AppDatabaseStorage on AppDatabase {
@@ -1013,9 +1690,17 @@ extension AppDatabaseE2ee on AppDatabase {
           'reply_to_sender': message.replyToSender,
           'reply_to_snippet': message.replyToSnippet,
           'duration_ms': message.durationMs,
+          'view_once': message.viewOnce ? 1 : 0,
           'poll_json': message.poll == null
               ? null
               : jsonEncode(message.poll!.toJson()),
+          'sticker': message.isSticker ? 1 : 0,
+          'contact_json': message.contact == null
+              ? null
+              : jsonEncode(message.contact!.toJson()),
+          'event_json': message.event == null
+              ? null
+              : jsonEncode(message.event!.toJson()),
           'peaks': message.peaks.isEmpty ? null : message.peaks.join(','),
         },
         where: 'id = ?',
@@ -1026,5 +1711,253 @@ extension AppDatabaseE2ee on AppDatabase {
         [message.body, message.chatId, message.createdAt],
       );
     });
+  }
+}
+
+/// Worker 8 tables: receipts (delivered/read/played per peer),
+/// resumable chunked transfers. Created on fresh install and on
+/// upgrade to v8; IF NOT EXISTS so a partial upgrade heals.
+Future<void> _createMediaSyncTables(Database db) async {
+  await db.execute('''CREATE TABLE IF NOT EXISTS receipts(
+    chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
+    by_id TEXT NOT NULL, kind TEXT NOT NULL,
+    ts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(chat_id, message_id, by_id, kind))''');
+  await db.execute(
+    'CREATE INDEX IF NOT EXISTS idx_receipts_msg '
+    'ON receipts(message_id, kind)',
+  );
+  await db.execute('''CREATE TABLE IF NOT EXISTS media_transfers(
+    message_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+    kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active',
+    total_chunks INTEGER NOT NULL DEFAULT 0,
+    done_chunks INTEGER NOT NULL DEFAULT 0,
+    manifest TEXT, updated_at INTEGER NOT NULL DEFAULT 0)''');
+  await db.execute(
+    'CREATE INDEX IF NOT EXISTS idx_messages_page '
+    'ON messages(chat_id, created_at DESC, id DESC)',
+  );
+}
+
+/// One peer receipt. kind: delivered|read|played.
+class Receipt {
+  const Receipt({
+    required this.chatId,
+    required this.messageId,
+    required this.byId,
+    required this.kind,
+    required this.ts,
+  });
+  final String chatId;
+  final String messageId;
+  final String byId;
+  final String kind;
+  final int ts;
+}
+
+/// Resumable chunked transfer row (upload or download).
+class MediaTransfer {
+  const MediaTransfer({
+    required this.messageId,
+    required this.chatId,
+    required this.kind,
+    required this.state,
+    required this.totalChunks,
+    required this.doneChunks,
+    this.manifest,
+    this.updatedAt = 0,
+  });
+  final String messageId;
+  final String chatId;
+  final String kind; // upload|download
+  final String state; // active|paused|failed|done
+  final int totalChunks;
+  final int doneChunks;
+  final String? manifest;
+  final int updatedAt;
+  double get progress =>
+      totalChunks == 0 ? 0 : (doneChunks / totalChunks).clamp(0, 1);
+}
+
+extension AppDatabaseMediaSync on AppDatabase {
+  /// Apply a peer receipt idempotently; advance my message tick
+  /// monotonically (read/played > delivered > sent). Returns the
+  /// new status when it advanced, else null.
+  Future<MessageStatus?> applyReceipt(Receipt r) async {
+    if (!const {'delivered', 'read', 'played'}.contains(r.kind)) return null;
+    await _db.insert('receipts', {
+      'chat_id': r.chatId,
+      'message_id': r.messageId,
+      'by_id': r.byId,
+      'kind': r.kind,
+      'ts': r.ts,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    final target = r.kind == 'delivered'
+        ? MessageStatus.delivered
+        : MessageStatus.read;
+    final msg = await messageById(r.messageId);
+    if (msg == null || !msg.mine) return null;
+    if (target.rank <= msg.status.rank) {
+      // Tick already there; still stamp first delivered/read time.
+      final stamps = <String, Object?>{
+        if (r.kind == 'delivered' && msg.deliveredAt == null)
+          'delivered_at': r.ts,
+        if (r.kind != 'delivered' && msg.readAt == null) 'read_at': r.ts,
+        if (r.kind != 'delivered' && msg.deliveredAt == null)
+          'delivered_at': r.ts,
+      };
+      if (stamps.isNotEmpty) {
+        await _db.update(
+          'messages',
+          stamps,
+          where: 'id = ?',
+          whereArgs: [r.messageId],
+        );
+      }
+      return null;
+    }
+    await _db.update(
+      'messages',
+      {
+        'status': target.name,
+        if (r.kind == 'delivered' && msg.deliveredAt == null)
+          'delivered_at': r.ts,
+        if (r.kind != 'delivered') ...{
+          'read_at': r.ts,
+          if (msg.deliveredAt == null) 'delivered_at': r.ts,
+        },
+      },
+      where: 'id = ?',
+      whereArgs: [r.messageId],
+    );
+    return target;
+  }
+
+  Future<List<Receipt>> receiptsFor(String messageId) async {
+    final rows = await _db.query(
+      'receipts',
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+      orderBy: 'ts ASC',
+    );
+    return rows
+        .map(
+          (r) => Receipt(
+            chatId: r['chat_id']! as String,
+            messageId: r['message_id']! as String,
+            byId: r['by_id']! as String,
+            kind: r['kind']! as String,
+            ts: (r['ts'] as int?) ?? 0,
+          ),
+        )
+        .toList();
+  }
+
+  /// Inbound message ids in a chat not yet read-receipted by me
+  /// (tracked in settings cursor per chat by caller via ts).
+  Future<List<Message>> inboundSince(String chatId, int afterTs) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'chat_id = ? AND mine = 0 AND locked = 0 AND created_at > ?',
+      whereArgs: [chatId, afterTs],
+      orderBy: 'created_at ASC',
+      limit: 200,
+    );
+    return rows.map(Message.fromMap).toList();
+  }
+
+  Future<void> setMessageStatus(String id, MessageStatus status) async {
+    final msg = await messageById(id);
+    if (msg == null) return;
+    // failed is a queue state, not a tick: allow pending->failed
+    // and failed->pending (retry), never regress a real tick.
+    final queueTransition = msg.status.isQueued && status.isQueued;
+    if (status.rank < msg.status.rank && !queueTransition) {
+      return;
+    }
+    await _db.update(
+      'messages',
+      {'status': status.name},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  /// Manual retry of a queued/failed message: due now, attempts
+  /// reset, tick back to pending clock.
+  Future<void> retryOutbox(String messageId) async {
+    await _db.update(
+      'outbox',
+      {'attempts': 0, 'next_retry': 0},
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+    );
+    await setMessageStatus(messageId, MessageStatus.pending);
+  }
+
+  Future<void> saveTransfer(MediaTransfer t) => _db.insert('media_transfers', {
+    'message_id': t.messageId,
+    'chat_id': t.chatId,
+    'kind': t.kind,
+    'state': t.state,
+    'total_chunks': t.totalChunks,
+    'done_chunks': t.doneChunks,
+    'manifest': t.manifest,
+    'updated_at': DateTime.now().millisecondsSinceEpoch,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<MediaTransfer?> transfer(String messageId) async {
+    final rows = await _db.query(
+      'media_transfers',
+      where: 'message_id = ?',
+      whereArgs: [messageId],
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    return MediaTransfer(
+      messageId: r['message_id']! as String,
+      chatId: r['chat_id']! as String,
+      kind: r['kind']! as String,
+      state: r['state']! as String,
+      totalChunks: (r['total_chunks'] as int?) ?? 0,
+      doneChunks: (r['done_chunks'] as int?) ?? 0,
+      manifest: r['manifest'] as String?,
+      updatedAt: (r['updated_at'] as int?) ?? 0,
+    );
+  }
+
+  Future<List<MediaTransfer>> transfers() async {
+    final rows = await _db.query('media_transfers', orderBy: 'updated_at DESC');
+    final out = <MediaTransfer>[];
+    for (final r in rows) {
+      out.add((await transfer(r['message_id']! as String))!);
+    }
+    return out;
+  }
+
+  Future<void> deleteTransfer(String messageId) => _db.delete(
+    'media_transfers',
+    where: 'message_id = ?',
+    whereArgs: [messageId],
+  );
+
+  Future<void> setThumbPath(String messageId, String thumbPath) => _db.update(
+    'messages',
+    {'thumb_path': thumbPath},
+    where: 'id = ?',
+    whereArgs: [messageId],
+  );
+
+  /// Newest messages across chats for the E2EE backup-sync
+  /// section (budgeted by caller). Locked placeholders and
+  /// inline media bytes are excluded by the caller.
+  Future<List<Message>> recentMessages({int limit = 400}) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'locked = 0 AND deleted = 0',
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit,
+    );
+    return rows.map(Message.fromMap).toList();
   }
 }
