@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../app/app_state.dart';
 import '../../data/models.dart';
 import '../chat/chat_screen.dart';
+import '../group/group_avatar.dart';
 
 String _timeLabel(int ms) {
   if (ms == 0) return '';
@@ -33,20 +34,22 @@ class HomeScreen extends StatelessWidget {
         final chat = chats[i];
         return ListTile(
           minTileHeight: 72,
-          leading: CircleAvatar(
-            radius: 26,
-            backgroundColor: Theme.of(context).colorScheme.primaryContainer,
-            child: chat.kind == ChatKind.saved
-                ? const Icon(Icons.bookmark)
-                : Text(
-                    chat.title.isEmpty
-                        ? '?'
-                        : chat.title.characters.first.toUpperCase(),
-                  ),
-          ),
+          leading: chat.kind == ChatKind.saved
+              ? CircleAvatar(
+                  radius: 26,
+                  backgroundColor: Theme.of(
+                    context,
+                  ).colorScheme.primaryContainer,
+                  child: const Icon(Icons.bookmark),
+                )
+              : GroupAvatar(name: chat.title, logo: chat.logo, radius: 26),
           title: Text(chat.title, maxLines: 1, overflow: TextOverflow.ellipsis),
           subtitle: Text(
-            chat.lastMessage.isEmpty
+            chat.left
+                ? 'You left this group'
+                : chat.joinState == 'waiting'
+                ? 'Waiting for approval'
+                : chat.lastMessage.isEmpty
                 ? switch (chat.kind) {
                     ChatKind.group => 'Group',
                     ChatKind.dm =>
@@ -67,7 +70,14 @@ class HomeScreen extends StatelessWidget {
                 _timeLabel(chat.lastAt),
                 style: Theme.of(context).textTheme.bodySmall,
               ),
-              if (chat.unread > 0) Badge(label: Text('${chat.unread}')),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (chat.favorite) const Icon(Icons.star, size: 14),
+                  if (chat.muted) const Icon(Icons.volume_off, size: 14),
+                  if (chat.unread > 0) Badge(label: Text('${chat.unread}')),
+                ],
+              ),
             ],
           ),
           onTap: () => onOpenChat(chat),

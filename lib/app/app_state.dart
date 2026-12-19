@@ -6,6 +6,8 @@ import '../core/ids.dart';
 import '../data/api_client.dart';
 import '../data/database.dart';
 import '../data/identity_service.dart';
+import '../data/group_meta.dart';
+import '../data/group_service.dart';
 import '../data/media_store.dart';
 import '../data/models.dart';
 import '../data/permission_service.dart';
@@ -30,7 +32,16 @@ class AppState extends ChangeNotifier {
     this.enableSync = true,
   }) : _mqttOverride = mqtt,
        permissions = permissions ?? PermissionService(),
-       mediaStore = mediaStore ?? MediaStore();
+       mediaStore = mediaStore ?? MediaStore() {
+    groups = GroupService(
+      db: db,
+      api: api,
+      identity: identity,
+      profile: () => profile,
+      mqtt: () => sync?.mqtt ?? _mqttOverride,
+      onChanged: () => unawaited(reloadChats()),
+    );
+  }
 
   final AppDatabase db;
   final ApiClient api;
@@ -44,6 +55,9 @@ class AppState extends ChangeNotifier {
   final bool enableSync;
 
   SyncEngine? sync;
+
+  /// Group meta/members/admins (slice 5), shared with SyncEngine.
+  late final GroupService groups;
   List<Chat> chats = const [];
   Profile profile = const Profile(displayName: 'You');
   String? accountUsername;
@@ -87,6 +101,7 @@ class AppState extends ChangeNotifier {
         showPreview: showPreview,
         mediaStore: mediaStore,
         autoDownloadMedia: autoDownloadMedia,
+        groupService: groups,
       );
       unawaited(sync!.start());
     }
@@ -130,6 +145,7 @@ class AppState extends ChangeNotifier {
     required int size,
     String caption = '',
   }) async {
+    await _requireCanSend(chat);
     final id = Ids.newId('msg');
     final saved = await mediaStore.importFile(
       chatId: chat.id,
@@ -141,6 +157,8 @@ class AppState extends ChangeNotifier {
       id: id,
       chatId: chat.id,
       sender: profile.displayName,
+      senderId: identity.deviceId,
+      senderPubkey: identity.publicKeyHex,
       body: caption.trim(),
       createdAt: DateTime.now().millisecondsSinceEpoch,
       status: chat.kind == ChatKind.saved
@@ -168,16 +186,174 @@ class AppState extends ChangeNotifier {
   }
 
   Future<Chat> createGroup(String name) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final title = GroupMetaProtocol.cleanName(name);
     final chat = Chat(
       id: Ids.newGroupRoomId(),
       kind: ChatKind.group,
-      title: name.trim(),
-      lastAt: DateTime.now().millisecondsSinceEpoch,
+      title: title.isEmpty ? 'Group' : title,
+      lastAt: now,
+      createdBy: profile.displayName,
+      createdAt: now,
     );
     await db.upsertChat(chat);
+    // Creator is first admin; meta publishes retained so joiners
+    // get name/admins on subscribe (PWA shape).
+    await db.saveGroupMetaJson(chat.id, {
+      'v': 1,
+      'name': chat.title,
+      'logo': '',
+      'nameTs': now,
+      'logoTs': now,
+      'ts': now,
+      'disappear': 0,
+      'disappearTs': now,
+      'disappearBy': identity.deviceId ?? '',
+      'admins': [
+        {'id': identity.deviceId ?? '', 'name': profile.displayName},
+      ],
+      'adminsTs': now,
+      'adminsBy': identity.deviceId ?? '',
+      'description': null,
+      'descriptionTs': now,
+      'safety': GroupSafety.empty().toJson(),
+      'safetyTs': now,
+      'safetyBy': identity.deviceId ?? '',
+      'memberCount': 1,
+      'memberCountTs': now,
+      'memberCountBy': identity.deviceId ?? '',
+      'e2ee': false,
+      'e2eeTs': now,
+    });
+    await db.addMemberChange(
+      MemberChange(
+        chatId: chat.id,
+        memberId: identity.deviceId ?? '',
+        name: profile.displayName,
+        kind: 'joined',
+        at: now,
+      ),
+    );
+    await reloadChats();
+    unawaited(groups.publishMeta(chat.id));
+    unawaited(sync?.syncNow() ?? Future.value());
+    return chat;
+  }
+
+  /// Join a group from an invite link/id. Creates the local chat
+  /// in 'checking' state; the retained meta (MQTT) resolves it to
+  /// joined/waiting/declined. [resolveJoinCheck] is the timeout
+  /// path when no meta ever arrives.
+  Future<Chat> joinGroup(
+    String roomId, {
+    String? previewName,
+    String? previewLogo,
+  }) async {
+    if (!RegExp(r'^gc-[a-z0-9]{10}$').hasMatch(roomId)) {
+      throw ArgumentError('That invite link is not valid.');
+    }
+    final existing = await db.chat(roomId);
+    if (existing != null && !existing.left) return existing;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final chat =
+        (existing ??
+                Chat(
+                  id: roomId,
+                  kind: ChatKind.group,
+                  title: previewName ?? 'Group',
+                  logo: (previewLogo == null || previewLogo.isEmpty)
+                      ? null
+                      : previewLogo,
+                  lastAt: now,
+                  createdAt: now,
+                ))
+            .copyWith(left: false, joinState: 'checking');
+    await db.upsertChat(chat);
+    await db.addMemberChange(
+      MemberChange(
+        chatId: roomId,
+        memberId: identity.deviceId ?? '',
+        name: profile.displayName,
+        kind: 'joined',
+        at: now,
+      ),
+    );
     await reloadChats();
     unawaited(sync?.syncNow() ?? Future.value());
     return chat;
+  }
+
+  /// No meta arrived within the join window: enter as joined
+  /// (approval state unknown — if the group does require
+  /// approval, the meta will still move this device to waiting
+  /// when it lands; encrypted content stays locked regardless).
+  Future<void> resolveJoinCheck(String roomId) async {
+    final chat = await db.chat(roomId);
+    if (chat == null || chat.joinState != 'checking') return;
+    await db.upsertChat(chat.copyWith(joinState: 'joined'));
+    await reloadChats();
+    unawaited(sync?.syncNow() ?? Future.value());
+  }
+
+  /// Leave a group: stays in the list (WhatsApp-style) until
+  /// deleted locally; no messages are sent or received after.
+  Future<void> leaveGroup(Chat chat) async {
+    await db.upsertChat(
+      chat.copyWith(left: true, unread: 0, joinState: 'joined'),
+    );
+    await db.addMemberChange(
+      MemberChange(
+        chatId: chat.id,
+        memberId: identity.deviceId ?? '',
+        name: profile.displayName,
+        kind: 'left',
+        at: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    if (lastChatId == chat.id) {
+      lastChatId = null;
+      await db.setSetting('last_chat_id', null);
+    }
+    await reloadChats();
+  }
+
+  /// Delete a group from this phone only (after leaving, or an
+  /// admin deleting their local copy). Other members keep theirs.
+  Future<void> deleteGroupLocal(Chat chat) async {
+    await mediaStore.clearChat(chat.id);
+    await db.deleteChatLocal(chat.id);
+    if (lastChatId == chat.id) {
+      lastChatId = null;
+      await db.setSetting('last_chat_id', null);
+    }
+    await reloadChats();
+  }
+
+  Future<void> clearChat(Chat chat) async {
+    await mediaStore.clearChat(chat.id);
+    await db.clearChatMedia(chat.id);
+    await db.clearChatMessages(chat.id);
+    await reloadChats();
+  }
+
+  Future<void> setChatMuted(Chat chat, bool muted) async {
+    await db.upsertChat(chat.copyWith(muted: muted));
+    await reloadChats();
+  }
+
+  Future<void> setChatFavorite(Chat chat, bool favorite) async {
+    await db.upsertChat(chat.copyWith(favorite: favorite));
+    await reloadChats();
+  }
+
+  Future<void> setMediaVisibility(Chat chat, String value) async {
+    await db.upsertChat(chat.copyWith(mediaVisibility: value));
+    await reloadChats();
+  }
+
+  Future<void> deleteMessageForMe(Message message) async {
+    await db.deleteMessageLocal(message.id);
+    await reloadChats();
   }
 
   Future<Chat> openDm(Person person) async {
@@ -205,11 +381,24 @@ class AppState extends ChangeNotifier {
 
   Future<List<Message>> messages(String chatId) => db.messages(chatId);
 
+  Future<void> _requireCanSend(Chat chat) async {
+    if (chat.kind != ChatKind.group) return;
+    final meta = await groups.metaFor(chat.id);
+    final safety = GroupSafety.fromMeta(meta['safety']);
+    if (safety.raw['announcement'] == true &&
+        !groups.isAdmin(meta, identity.deviceId ?? '')) {
+      throw StateError('Only group admins can send messages here.');
+    }
+  }
+
   Future<Message> sendText(Chat chat, String text) async {
+    await _requireCanSend(chat);
     final message = Message(
       id: Ids.newId('msg'),
       chatId: chat.id,
       sender: profile.displayName,
+      senderId: identity.deviceId,
+      senderPubkey: identity.publicKeyHex,
       body: text.trim(),
       createdAt: DateTime.now().millisecondsSinceEpoch,
       status: chat.kind == ChatKind.saved

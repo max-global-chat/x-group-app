@@ -1,6 +1,9 @@
+import 'dart:convert';
+
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+import 'group_meta.dart';
 import 'models.dart';
 
 /// Local-first SQLite store. Chats/messages live on the phone until the
@@ -9,7 +12,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 3;
+  static const _version = 4;
 
   static Future<AppDatabase> open({
     String? path,
@@ -21,6 +24,20 @@ class AppDatabase {
       version: _version,
       singleInstance: singleInstance,
       onUpgrade: (db, oldVersion, _) async {
+        // Idempotent column adds: a partially-applied earlier
+        // upgrade (process death mid-migration) must not wedge
+        // every later open with "duplicate column".
+        Future<void> addColumn(String table, String column) async {
+          final rows = await db.rawQuery('PRAGMA table_info($table)');
+          final name = column.split(' ').first;
+          if (rows.any((r) => r['name'] == name)) return;
+          await db.execute('ALTER TABLE $table ADD COLUMN $column');
+        }
+
+        if (oldVersion < 2) {
+          await addColumn('messages', 'locked INTEGER NOT NULL DEFAULT 0');
+          await addColumn('messages', 'sender_pubkey TEXT');
+        }
         if (oldVersion < 3) {
           for (final col in [
             'media_path TEXT',
@@ -30,28 +47,48 @@ class AppDatabase {
             'media_url TEXT',
             'media_data TEXT',
           ]) {
-            await db.execute('ALTER TABLE messages ADD COLUMN $col');
+            await addColumn('messages', col);
           }
         }
-        if (oldVersion < 2) {
-          await db.execute(
-            'ALTER TABLE messages ADD COLUMN locked INTEGER NOT NULL DEFAULT 0',
-          );
-          await db.execute(
-            'ALTER TABLE messages ADD COLUMN sender_pubkey TEXT',
-          );
+        if (oldVersion < 4) {
+          for (final col in [
+            'description TEXT',
+            'logo TEXT',
+            'created_by TEXT',
+            'created_at INTEGER NOT NULL DEFAULT 0',
+            'disappear_ms INTEGER NOT NULL DEFAULT 0',
+            'favorite INTEGER NOT NULL DEFAULT 0',
+            "media_visibility TEXT NOT NULL DEFAULT 'default'",
+            'left_group INTEGER NOT NULL DEFAULT 0',
+            "join_state TEXT NOT NULL DEFAULT 'joined'",
+          ]) {
+            await addColumn('chats', col);
+          }
+          for (final col in [
+            'sender_id TEXT',
+            'deleted INTEGER NOT NULL DEFAULT 0',
+            'deleted_by TEXT',
+          ]) {
+            await addColumn('messages', col);
+          }
+          await _createGroupTables(db);
         }
       },
       onCreate: (db, _) async {
         final batch = db.batch();
-        batch.execute(
-          '''
+        batch.execute('''
           CREATE TABLE chats(
             id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
             username TEXT, code TEXT, peer_pubkey TEXT,
             last_message TEXT NOT NULL DEFAULT '', last_at INTEGER NOT NULL DEFAULT 0,
-            unread INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0)''',
-        );
+            unread INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0,
+            description TEXT, logo TEXT, created_by TEXT,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            disappear_ms INTEGER NOT NULL DEFAULT 0,
+            favorite INTEGER NOT NULL DEFAULT 0,
+            media_visibility TEXT NOT NULL DEFAULT 'default',
+            left_group INTEGER NOT NULL DEFAULT 0,
+            join_state TEXT NOT NULL DEFAULT 'joined')''');
         batch.execute(
           '''
           CREATE TABLE messages(
@@ -59,6 +96,7 @@ class AppDatabase {
             sender TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL,
             mine INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
             locked INTEGER NOT NULL DEFAULT 0, sender_pubkey TEXT,
+            sender_id TEXT, deleted INTEGER NOT NULL DEFAULT 0, deleted_by TEXT,
             media_path TEXT, media_name TEXT, media_type TEXT,
             media_size INTEGER NOT NULL DEFAULT 0, media_url TEXT, media_data TEXT)''',
         );
@@ -76,6 +114,7 @@ class AppDatabase {
           'CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)',
         );
         await batch.commit(noResult: true);
+        await _createGroupTables(db);
       },
     );
     return AppDatabase(db);
@@ -241,6 +280,276 @@ class AppDatabase {
       'SELECT COALESCE(SUM(unread),0) AS n FROM chats',
     );
     return (rows.first['n'] as int?) ?? 0;
+  }
+
+  static Future<void> _createGroupTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS group_meta(
+        chat_id TEXT PRIMARY KEY, meta_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS members_seen(
+        chat_id TEXT NOT NULL, member_id TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '', username TEXT, code TEXT,
+        country TEXT NOT NULL DEFAULT '', pubkey TEXT,
+        last_seen INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(chat_id, member_id))''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS join_requests(
+        chat_id TEXT NOT NULL, member_id TEXT NOT NULL,
+        pubkey TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+        code TEXT, country TEXT NOT NULL DEFAULT '',
+        ts INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(chat_id, member_id))''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS member_changes(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL,
+        member_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL, by_name TEXT NOT NULL DEFAULT '',
+        at INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_member_changes_chat '
+      'ON member_changes(chat_id, at DESC)',
+    );
+  }
+
+  // ---- group info (slice 5) ----
+
+  Future<Map<String, dynamic>?> groupMetaJson(String chatId) async {
+    final rows = await _db.query(
+      'group_meta',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+    );
+    if (rows.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(rows.first['meta_json']! as String);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveGroupMetaJson(String chatId, Map<String, dynamic> meta) =>
+      _db.insert('group_meta', {
+        'chat_id': chatId,
+        'meta_json': jsonEncode(meta),
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  /// Record a sighting of a member (message sender, presence,
+  /// join request, admin list). Newer sightings win; empty fields
+  /// never blank known ones.
+  Future<void> noteMemberSeen(
+    String chatId, {
+    required String memberId,
+    String name = '',
+    String? username,
+    String? code,
+    String country = '',
+    String? pubkey,
+    int? atMs,
+  }) async {
+    if (memberId.isEmpty) return;
+    final at = atMs ?? DateTime.now().millisecondsSinceEpoch;
+    final rows = await _db.query(
+      'members_seen',
+      where: 'chat_id = ? AND member_id = ?',
+      whereArgs: [chatId, memberId],
+    );
+    final old = rows.isEmpty ? null : rows.first;
+    String keep(String? next, Object? prev) =>
+        (next != null && next.isNotEmpty) ? next : (prev as String? ?? '');
+    await _db.insert('members_seen', {
+      'chat_id': chatId,
+      'member_id': memberId,
+      'name': keep(name, old?['name']),
+      'username': keep(username, old?['username']).isEmpty
+          ? null
+          : keep(username, old?['username']),
+      'code': keep(code, old?['code']).isEmpty
+          ? null
+          : keep(code, old?['code']),
+      'country': keep(country, old?['country']),
+      'pubkey': keep(pubkey, old?['pubkey']).isEmpty
+          ? null
+          : keep(pubkey, old?['pubkey']),
+      'last_seen': at > ((old?['last_seen'] as int?) ?? 0)
+          ? at
+          : old?['last_seen'],
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<List<Map<String, Object?>>> membersSeen(String chatId) =>
+      _db.query('members_seen', where: 'chat_id = ?', whereArgs: [chatId]);
+
+  /// Distinct message senders in a chat (member derivation leg).
+  Future<List<Map<String, Object?>>> messageSenders(String chatId) =>
+      _db.rawQuery(
+        'SELECT sender_id, sender, sender_pubkey, MAX(created_at) AS last_at '
+        'FROM messages WHERE chat_id = ? AND sender_id IS NOT NULL '
+        "AND sender_id != '' GROUP BY sender_id",
+        [chatId],
+      );
+
+  Future<void> upsertJoinRequest(JoinRequest request) =>
+      _db.insert('join_requests', {
+        'chat_id': request.chatId,
+        'member_id': request.memberId,
+        'pubkey': request.pubkey,
+        'name': request.name,
+        'code': request.code,
+        'country': request.country,
+        'ts': request.ts,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<List<JoinRequest>> joinRequests(String chatId) async {
+    final rows = await _db.query(
+      'join_requests',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+      orderBy: 'ts DESC',
+    );
+    return rows
+        .map(
+          (r) => JoinRequest(
+            chatId: r['chat_id']! as String,
+            memberId: r['member_id']! as String,
+            pubkey: (r['pubkey'] as String?) ?? '',
+            name: (r['name'] as String?) ?? '',
+            code: r['code'] as String?,
+            country: (r['country'] as String?) ?? '',
+            ts: (r['ts'] as int?) ?? 0,
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> deleteJoinRequest(String chatId, String memberId) => _db.delete(
+    'join_requests',
+    where: 'chat_id = ? AND member_id = ?',
+    whereArgs: [chatId, memberId],
+  );
+
+  Future<void> addMemberChange(MemberChange change) async {
+    await _db.insert('member_changes', {
+      'chat_id': change.chatId,
+      'member_id': change.memberId,
+      'name': change.name,
+      'kind': change.kind,
+      'by_name': change.byName,
+      'at': change.at,
+    });
+    // Bound the log per group (newest 500 kept).
+    await _db.rawDelete(
+      'DELETE FROM member_changes WHERE chat_id = ? AND id NOT IN '
+      '(SELECT id FROM member_changes WHERE chat_id = ? '
+      'ORDER BY at DESC, id DESC LIMIT 500)',
+      [change.chatId, change.chatId],
+    );
+  }
+
+  Future<List<MemberChange>> memberChanges(
+    String chatId, {
+    int limit = 100,
+  }) async {
+    final rows = await _db.query(
+      'member_changes',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+      orderBy: 'at DESC, id DESC',
+      limit: limit,
+    );
+    return rows
+        .map(
+          (r) => MemberChange(
+            chatId: r['chat_id']! as String,
+            memberId: r['member_id']! as String,
+            name: (r['name'] as String?) ?? '',
+            kind: r['kind']! as String,
+            byName: (r['by_name'] as String?) ?? '',
+            at: (r['at'] as int?) ?? 0,
+          ),
+        )
+        .toList();
+  }
+
+  /// Tombstone a message deleted for everyone: content scrubbed,
+  /// placeholder kept (PWA scrubToTombstone).
+  Future<void> tombstoneMessage(String messageId, String deletedBy) =>
+      _db.update(
+        'messages',
+        {
+          'deleted': 1,
+          'deleted_by': deletedBy,
+          'body': '',
+          'media_path': null,
+          'media_name': null,
+          'media_type': null,
+          'media_size': 0,
+          'media_url': null,
+          'media_data': null,
+        },
+        where: 'id = ?',
+        whereArgs: [messageId],
+      );
+
+  Future<void> deleteMessageLocal(String messageId) async {
+    await _db.transaction((txn) async {
+      await txn.delete('messages', where: 'id = ?', whereArgs: [messageId]);
+      await txn.delete(
+        'outbox',
+        where: 'message_id = ?',
+        whereArgs: [messageId],
+      );
+    });
+  }
+
+  /// Clear chat history on this device only.
+  Future<void> clearChatMessages(String chatId) async {
+    await _db.transaction((txn) async {
+      await txn.delete('messages', where: 'chat_id = ?', whereArgs: [chatId]);
+      await txn.delete('outbox', where: 'chat_id = ?', whereArgs: [chatId]);
+      await txn.update(
+        'chats',
+        {'last_message': '', 'unread': 0},
+        where: 'id = ?',
+        whereArgs: [chatId],
+      );
+    });
+  }
+
+  /// Delete a group locally (after leaving, or admin delete):
+  /// chat, messages, meta, members, requests, changes, cursors.
+  Future<void> deleteChatLocal(String chatId) async {
+    await _db.transaction((txn) async {
+      for (final table in [
+        'messages',
+        'outbox',
+        'group_meta',
+        'members_seen',
+        'join_requests',
+        'member_changes',
+      ]) {
+        await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
+      }
+      await txn.delete('chats', where: 'id = ?', whereArgs: [chatId]);
+      await txn.delete(
+        'settings',
+        where: 'key = ?',
+        whereArgs: ['sync_cursor:$chatId'],
+      );
+    });
+  }
+
+  Future<List<Message>> mediaMessages(String chatId) async {
+    final rows = await _db.query(
+      'messages',
+      where: 'chat_id = ? AND media_name IS NOT NULL AND deleted = 0',
+      whereArgs: [chatId],
+      orderBy: 'created_at DESC',
+    );
+    return rows.map(Message.fromMap).toList();
   }
 
   Future<void> close() => _db.close();

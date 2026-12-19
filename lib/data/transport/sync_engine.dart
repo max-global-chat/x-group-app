@@ -8,6 +8,7 @@ import '../identity_service.dart';
 import '../models.dart';
 import '../media_store.dart';
 import '../notification_service.dart';
+import '../group_service.dart';
 import 'blossom_client.dart';
 import 'envelope.dart';
 import 'mqtt_transport.dart';
@@ -41,8 +42,20 @@ class SyncEngine {
     MediaStore? mediaStore,
     BlossomClient? blossom,
     this.autoDownloadMedia = true,
+    GroupService? groupService,
   }) : mediaStore = mediaStore ?? MediaStore(),
-       blossom = blossom ?? BlossomClient();
+       blossom = blossom ?? BlossomClient() {
+    groups =
+        groupService ??
+        GroupService(
+          db: db,
+          api: api,
+          identity: identity,
+          profile: profile,
+          mqtt: () => mqtt,
+          onChanged: onChanged,
+        );
+  }
 
   final AppDatabase db;
   final ApiClient api;
@@ -57,10 +70,13 @@ class SyncEngine {
   final MediaStore mediaStore;
   final BlossomClient blossom;
 
+  /// Group meta/members/join-approval (slice 5).
+  late final GroupService groups;
+
   Timer? _timer;
   bool _busy = false;
   bool _started = false;
-  StreamSubscription<(String, Map<String, dynamic>)>? _mqttSub;
+  StreamSubscription<(String, String, Map<String, dynamic>)>? _mqttSub;
 
   String get _pubkey => identity.publicKeyHex ?? '';
   String get _deviceId => identity.deviceId ?? '';
@@ -72,7 +88,7 @@ class SyncEngine {
     final transport = mqtt;
     if (transport != null) {
       _mqttSub = transport.inbound.listen((event) async {
-        await ingestObject(event.$1, event.$2);
+        await ingestChannel(event.$1, event.$2, event.$3);
       });
       unawaited(transport.connect(rooms));
     }
@@ -91,7 +107,11 @@ class SyncEngine {
 
   Future<List<String>> _syncRooms() async {
     final chats = await db.chats();
-    return chats.map((c) => c.id).where(Rooms.isValid).toList(growable: false);
+    return chats
+        .where((c) => !c.left)
+        .map((c) => c.id)
+        .where(Rooms.isValid)
+        .toList(growable: false);
   }
 
   /// One full round: flush outbox, pull every room, refresh MQTT
@@ -103,6 +123,13 @@ class SyncEngine {
       await flushOutbox();
       final rooms = await _syncRooms();
       await mqtt?.subscribeRooms(rooms);
+      for (final room in rooms.where(Rooms.isGroup)) {
+        await groups.publishPresence(room);
+        final chat = await db.chat(room);
+        if (chat?.joinState == 'waiting') {
+          await groups.publishJoinRequest(room);
+        }
+      }
       var changed = false;
       for (final room in rooms) {
         changed = await pullRoom(room) || changed;
@@ -130,6 +157,10 @@ class SyncEngine {
       }
       if (Rooms.isDm(message.chatId)) continue; // held for E2EE
       if (!Rooms.isValid(message.chatId)) continue;
+      final chat = await db.chat(message.chatId);
+      if (chat == null || chat.left || chat.joinState != 'joined') {
+        continue; // left / awaiting approval: never send
+      }
       final ok = await _publish(message);
       if (ok) {
         await db.completeOutbox(messageId);
@@ -175,6 +206,7 @@ class SyncEngine {
         fromId: _deviceId,
         name: p.displayName,
         code: p.code,
+        username: p.username,
       );
     }
     final legs = <Future<bool>>[];
@@ -235,6 +267,13 @@ class SyncEngine {
   /// Cursor advances only after ingest, never backwards.
   Future<bool> pullRoom(String room) async {
     if (!Rooms.isValid(room)) return false;
+    final chat = await db.chat(room);
+    if (chat != null &&
+        (chat.left ||
+            chat.joinState == 'waiting' ||
+            chat.joinState == 'declined')) {
+      return false; // approval gate: meta/joinreq only, no messages
+    }
     var cursor = int.tryParse(await db.setting('sync_cursor:$room') ?? '') ?? 0;
     var changed = false;
     for (var page = 0; page < 10; page++) {
@@ -270,17 +309,43 @@ class SyncEngine {
     return changed;
   }
 
-  /// Ingest one MQTT inner object.
-  Future<void> ingestObject(String room, Map<String, dynamic> object) async {
+  /// Ingest one MQTT inner object on the messages channel.
+  Future<void> ingestObject(String room, Map<String, dynamic> object) =>
+      ingestChannel(room, 'messages', object);
+
+  /// Dispatch one MQTT object by channel (PWA topics).
+  Future<void> ingestChannel(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  ) async {
     if (!Rooms.isValid(room)) return;
-    final inbound = Envelope.parseObject(
-      object,
-      room: room,
-      myPubkey: _pubkey,
-      myDeviceId: _deviceId,
-    );
-    if (inbound == null) return;
-    if (await _file(room, inbound)) onChanged?.call();
+    switch (channel) {
+      case 'meta':
+        if (Rooms.isGroup(room)) await groups.applyMeta(room, object);
+      case 'joinreq':
+        if (Rooms.isGroup(room)) await groups.ingestJoinRequest(room, object);
+      case 'deletes':
+        if (Rooms.isGroup(room)) await groups.ingestDelete(room, object);
+      case 'presence':
+        if (Rooms.isGroup(room)) await groups.ingestPresence(room, object);
+      case 'messages':
+        final chat = await db.chat(room);
+        if (chat != null &&
+            (chat.left ||
+                chat.joinState == 'waiting' ||
+                chat.joinState == 'declined')) {
+          return;
+        }
+        final inbound = Envelope.parseObject(
+          object,
+          room: room,
+          myPubkey: _pubkey,
+          myDeviceId: _deviceId,
+        );
+        if (inbound == null) return;
+        if (await _file(room, inbound)) onChanged?.call();
+    }
   }
 
   Future<bool> _file(String room, Inbound inbound) async {
@@ -302,9 +367,24 @@ class SyncEngine {
         lastAt: message.createdAt,
       ),
     );
+    final existingChat = await db.chat(room);
+    if (existingChat != null && existingChat.left) return false;
     final isOpen = openChatId?.call() == room;
     final inserted = await db.insertIncoming(message, countUnread: !isOpen);
     if (!inserted) return false;
+    if (Rooms.isGroup(room) && message.senderId != null) {
+      await db.noteMemberSeen(
+        room,
+        memberId: message.senderId!,
+        name: message.sender,
+        username: inbound.senderUsername,
+        code: inbound.senderCode,
+        country: inbound.senderCountry,
+        pubkey: message.senderPubkey,
+        atMs: message.createdAt,
+      );
+    }
+    await groups.applyPendingDelete(room, message.id);
     if (message.hasMedia && autoDownloadMedia) {
       unawaited(_saveInboundMedia(message));
     }

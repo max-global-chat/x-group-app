@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../core/theme.dart';
+import '../data/group_meta.dart';
+import '../features/group/join_screen.dart';
 import '../features/home/home_screen.dart';
 import '../features/permissions/permission_flow_screen.dart';
 import '../features/search/search_screen.dart';
@@ -54,7 +56,25 @@ class _RootState extends State<_Root> {
         _splashDone = true;
         _needsPermissions = needs;
       });
-      if (!needs) await _restoreLastChat();
+      if (!needs) {
+        // Deep link (xgroup://join?g=… / https://x-group.is-a.dev/#g=…)
+        // wins over last-chat restore. Fragment links only reach
+        // the app when Android App Links verify; pasting the link
+        // in Join-with-link always works.
+        final route =
+            WidgetsBinding.instance.platformDispatcher.defaultRouteName;
+        final roomId = GroupMetaProtocol.parseInvite(route);
+        if (roomId != null && mounted) {
+          await Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) =>
+                  JoinGroupScreen(state: widget.state, roomId: roomId),
+            ),
+          );
+        } else {
+          await _restoreLastChat();
+        }
+      }
     });
   }
 
@@ -72,6 +92,35 @@ class _RootState extends State<_Root> {
     }
   }
 
+  Future<void> _newChatSheet() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.group_add),
+              title: const Text('New group'),
+              onTap: () => Navigator.pop(context, 'new'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.link),
+              title: const Text('Join with invite link'),
+              onTap: () => Navigator.pop(context, 'join'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (choice == 'new') {
+      await _newGroup();
+    } else if (choice == 'join' && mounted) {
+      await showJoinWithLinkDialog(context, widget.state);
+    }
+  }
+
   Future<void> _newGroup() async {
     final controller = TextEditingController();
     final name = await showDialog<String>(
@@ -81,7 +130,7 @@ class _RootState extends State<_Root> {
         content: TextField(
           controller: controller,
           autofocus: true,
-          maxLength: 60,
+          maxLength: 40,
           decoration: const InputDecoration(hintText: 'Group name'),
         ),
         actions: [
@@ -175,8 +224,8 @@ class _RootState extends State<_Root> {
           onOpenChat: (chat) => openChat(context, widget.state, chat),
         ),
         floatingActionButton: FloatingActionButton(
-          onPressed: _newGroup,
-          tooltip: 'New group',
+          onPressed: _newChatSheet,
+          tooltip: 'New group or join with invite link',
           child: const Icon(Icons.add),
         ),
       ),

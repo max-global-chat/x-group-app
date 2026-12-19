@@ -35,11 +35,13 @@ class FakeNotifications extends NotificationService {
 
 class FakeMqtt implements MqttTransport {
   final controller =
-      StreamController<(String, Map<String, dynamic>)>.broadcast();
+      StreamController<(String, String, Map<String, dynamic>)>.broadcast();
   final published = <(String, Map<String, dynamic>)>[];
+  final publishedChannels = <(String, String, Map<String, dynamic>, bool)>[];
   bool ack = true;
   @override
-  Stream<(String, Map<String, dynamic>)> get inbound => controller.stream;
+  Stream<(String, String, Map<String, dynamic>)> get inbound =>
+      controller.stream;
   @override
   bool get connected => true;
   @override
@@ -47,8 +49,14 @@ class FakeMqtt implements MqttTransport {
   @override
   Future<void> subscribeRooms(List<String> rooms) async {}
   @override
-  Future<bool> publish(String room, Map<String, dynamic> object) async {
+  Future<bool> publish(
+    String room,
+    Map<String, dynamic> object, {
+    String channel = 'messages',
+    bool retain = false,
+  }) async {
     published.add((room, object));
+    publishedChannels.add((room, channel, object, retain));
     return ack;
   }
 

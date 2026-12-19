@@ -24,6 +24,10 @@ dependencies:
   image_picker: ^1.1.2
   geolocator: ^13.0.2
   mime: ^2.0.0
+  # Pinned exact: share_plus 13 needs Flutter 3.41/Dart 3.11,
+  # CI is Flutter 3.38.5/Dart 3.10 — 11.1.0 is the compatible line.
+  qr_flutter: 4.1.0
+  share_plus: 11.1.0
 
 dev_dependencies:
   flutter_test:
