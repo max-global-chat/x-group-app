@@ -16,7 +16,7 @@ class SettingsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings')),
+      appBar: AppBar(title: Text(state.strings.settings)),
       body: AnimatedBuilder(
         animation: state,
         builder: (context, _) => ListView(
@@ -47,7 +47,7 @@ class SettingsScreen extends StatelessWidget {
               leading: const Icon(Icons.account_circle),
               title: Text(
                 state.accountUsername == null
-                    ? 'Account & recovery'
+                    ? state.strings.accountRecovery
                     : 'Signed in as ${state.accountUsername}',
               ),
               subtitle: Text(
@@ -112,7 +112,7 @@ class SettingsScreen extends StatelessWidget {
             ),
             ListTile(
               leading: const Icon(Icons.help_outline),
-              title: const Text('Help & feedback'),
+              title: Text(state.strings.helpFeedback),
               subtitle: const Text(
                 'x-group.is-a.dev — unlimited messages, no phone '
                 'number, no account needed.',
@@ -121,9 +121,9 @@ class SettingsScreen extends StatelessWidget {
             ),
             ListTile(
               leading: Image.asset('assets/logo.png', width: 40, height: 40),
-              title: const Text('About X Group'),
+              title: Text(state.strings.about),
               subtitle: const Text(
-                'Version 1.0.3 · Unlimited messages. Chats stay on '
+                'Version 1.0.4 · Unlimited messages. Chats stay on '
                 'your phone, unlimited, until you delete them.',
               ),
               onTap: () => _about(context),
@@ -555,11 +555,11 @@ class _AppearanceSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ExpansionTile(
     leading: const Icon(Icons.dark_mode),
-    title: const Text('Appearance'),
+    title: Text(state.strings.appearance),
     subtitle: Text(switch (state.themeMode) {
-      'light' => 'Light',
-      'dark' => 'Dark',
-      _ => 'System default',
+      'light' => state.strings.light,
+      'dark' => state.strings.dark,
+      _ => state.strings.systemDefault,
     }),
     children: [
       RadioGroup<String>(
@@ -568,18 +568,48 @@ class _AppearanceSection extends StatelessWidget {
         child: Column(
           children: [
             for (final (value, label) in [
-              ('system', 'System default'),
-              ('light', 'Light'),
-              ('dark', 'Dark'),
+              ('system', state.strings.systemDefault),
+              ('light', state.strings.light),
+              ('dark', state.strings.dark),
             ])
               RadioListTile<String>(value: value, title: Text(label)),
           ],
         ),
       ),
       SwitchListTile(
-        title: const Text('Enter is send'),
+        title: Text(state.strings.enterIsSend),
         value: state.enterSend,
         onChanged: state.setEnterSend,
+      ),
+      ListTile(
+        leading: const Icon(Icons.language),
+        title: Text(state.strings.languageLabel),
+        subtitle: Text(
+          state.language == 'hi'
+              ? state.strings.hindiName
+              : state.strings.english,
+        ),
+        trailing: SegmentedButton<String>(
+          segments: [
+            ButtonSegment(value: 'en', label: Text(state.strings.english)),
+            ButtonSegment(value: 'hi', label: Text(state.strings.hindiName)),
+          ],
+          selected: {state.language},
+          onSelectionChanged: (v) => state.setLanguage(v.first),
+        ),
+      ),
+      ListTile(
+        leading: const Icon(Icons.text_fields),
+        title: Text(state.strings.textSize),
+        subtitle: Text(state.strings.textSizeHint),
+      ),
+      Slider(
+        value: state.textScale,
+        min: 0.85,
+        max: 1.4,
+        divisions: 11,
+        label: '${(state.textScale * 100).round()}%',
+        onChanged: state.setTextScale,
       ),
     ],
   );
@@ -591,20 +621,20 @@ class _NotificationsSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ExpansionTile(
     leading: const Icon(Icons.notifications),
-    title: const Text('Notifications'),
+    title: Text(state.strings.notifications),
     children: [
       SwitchListTile(
-        title: const Text('Show message preview in notifications'),
+        title: Text(state.strings.showPreview),
         value: state.showPreview,
         onChanged: state.setShowPreview,
       ),
       SwitchListTile(
-        title: const Text('Sound'),
+        title: Text(state.strings.sound),
         value: state.notifSound,
         onChanged: state.setNotifSound,
       ),
       SwitchListTile(
-        title: const Text('Vibrate'),
+        title: Text(state.strings.vibrate),
         value: state.notifVibrate,
         onChanged: state.setNotifVibrate,
       ),
@@ -618,7 +648,7 @@ class _PrivacySection extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ExpansionTile(
     leading: const Icon(Icons.privacy_tip),
-    title: const Text('Privacy'),
+    title: Text(state.strings.privacy),
     subtitle: const Text('You choose who can find and message you'),
     children: [
       SwitchListTile(

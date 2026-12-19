@@ -25,62 +25,77 @@ class HomeScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final chats = state.chats;
+    final strings = state.strings;
     if (chats.isEmpty) {
-      return const Center(child: Text('No chats yet — tap + to start.'));
+      return Center(child: Text(strings.noChats));
     }
     return ListView.builder(
+      // Fixed row height + modest cache: smooth scroll on
+      // low-end phones with hundreds of chats.
+      itemExtent: 72,
+      cacheExtent: 720,
       itemCount: chats.length,
       itemBuilder: (context, i) {
         final chat = chats[i];
-        return ListTile(
-          minTileHeight: 72,
-          leading: chat.kind == ChatKind.saved
-              ? CircleAvatar(
-                  radius: 26,
-                  backgroundColor: Theme.of(
-                    context,
-                  ).colorScheme.primaryContainer,
-                  child: const Icon(Icons.bookmark),
-                )
-              : GroupAvatar(name: chat.title, logo: chat.logo, radius: 26),
-          title: Text(chat.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Text(
-            chat.left
-                ? 'You left this group'
-                : chat.joinState == 'waiting'
-                ? 'Waiting for approval'
-                : chat.lastMessage.isEmpty
-                ? switch (chat.kind) {
-                    ChatKind.group => 'Group',
-                    ChatKind.dm =>
-                      chat.username != null
-                          ? '@${chat.username}'
-                          : 'Direct message',
-                    ChatKind.saved => 'Your private notes',
-                  }
-                : chat.lastMessage,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+        return Semantics(
+          button: true,
+          label:
+              '${chat.title}'
+              '${chat.unread > 0 ? ', ${strings.unreadLabel(chat.unread)}' : ''}',
+          child: ListTile(
+            minTileHeight: 72,
+            leading: chat.kind == ChatKind.saved
+                ? CircleAvatar(
+                    radius: 26,
+                    backgroundColor: Theme.of(
+                      context,
+                    ).colorScheme.primaryContainer,
+                    child: const Icon(Icons.bookmark),
+                  )
+                : GroupAvatar(name: chat.title, logo: chat.logo, radius: 26),
+            title: Text(
+              chat.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Text(
+              chat.left
+                  ? 'You left this group'
+                  : chat.joinState == 'waiting'
+                  ? strings.waitingApproval
+                  : chat.lastMessage.isEmpty
+                  ? switch (chat.kind) {
+                      ChatKind.group => strings.group,
+                      ChatKind.dm =>
+                        chat.username != null
+                            ? '@${chat.username}'
+                            : strings.directMessage,
+                      ChatKind.saved => strings.savedNotes,
+                    }
+                  : chat.lastMessage,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  _timeLabel(chat.lastAt),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (chat.favorite) const Icon(Icons.star, size: 14),
+                    if (chat.muted) const Icon(Icons.volume_off, size: 14),
+                    if (chat.unread > 0) Badge(label: Text('${chat.unread}')),
+                  ],
+                ),
+              ],
+            ),
+            onTap: () => onOpenChat(chat),
           ),
-          trailing: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                _timeLabel(chat.lastAt),
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (chat.favorite) const Icon(Icons.star, size: 14),
-                  if (chat.muted) const Icon(Icons.volume_off, size: 14),
-                  if (chat.unread > 0) Badge(label: Text('${chat.unread}')),
-                ],
-              ),
-            ],
-          ),
-          onTap: () => onOpenChat(chat),
         );
       },
     );

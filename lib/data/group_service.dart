@@ -59,9 +59,8 @@ class GroupInfoData {
 ///   PWA's signed bundle. An admin this device has never seen
 ///   sign anything cannot yet change gated fields here; their
 ///   name/logo/description still apply.
-/// - Meta/joinreq/delete ride MQTT only natively; the PWA also
-///   carries them on Nostr relays, which native does not speak
-///   yet. The retained MQTT meta + server preview cover joins.
+/// - Meta/joinreq/delete/presence ride MQTT + Nostr relays
+///   (slice 8), like the PWA.
 /// - Delete-for-everyone in a room the PWA has flipped to E2EE:
 ///   PWA clients reject plaintext side events there, so a native
 ///   delete may only take effect on native/non-encrypted rooms
@@ -92,6 +91,31 @@ class GroupService {
     Map<String, dynamic> object,
   )?
   encryptSideEvent;
+
+  /// Second publish leg (Nostr relays), wired by SyncEngine.
+  /// Meta/joinreq/deletes/presence ride MQTT + relays like the
+  /// PWA; either leg confirming counts.
+  Future<bool> Function(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  )?
+  publishChannel;
+
+  Future<bool> _publish(
+    String room,
+    Map<String, dynamic> object, {
+    required String channel,
+    bool retain = false,
+  }) async {
+    final legs = <Future<bool>>[
+      mqtt()?.publish(room, object, channel: channel, retain: retain) ??
+          Future.value(false),
+      if (publishChannel != null) publishChannel!(room, channel, object),
+    ];
+    final results = await Future.wait(legs);
+    return results.any((ok) => ok);
+  }
 
   String get myId => identity.deviceId ?? '';
   String get myPubkey => identity.publicKeyHex ?? '';
@@ -592,7 +616,7 @@ class GroupService {
       // Identity not ready: publish unsigned rather than nothing;
       // gated fields simply will not apply elsewhere.
     }
-    await mqtt()?.publish(roomId, wire, channel: 'meta', retain: true);
+    await _publish(roomId, wire, channel: 'meta', retain: true);
     unawaited(_publishPreview(roomId, meta));
     onChanged?.call();
   }
@@ -996,8 +1020,7 @@ class GroupService {
       createdAtSeconds: now ~/ 1000,
     );
     _joinReqPublishedAt[roomId] = now;
-    return mqtt()?.publish(roomId, event.toJson(), channel: 'joinreq') ??
-        Future.value(false);
+    return _publish(roomId, event.toJson(), channel: 'joinreq');
   }
 
   Future<void> decideJoinRequest(
@@ -1059,7 +1082,7 @@ class GroupService {
     if (now - (_presencePublishedAt[roomId] ?? 0) < 60000) return;
     _presencePublishedAt[roomId] = now;
     final p = profile();
-    await mqtt()?.publish(roomId, {
+    await _publish(roomId, {
       'id': myId,
       'name': p.displayName,
       'ts': now,
@@ -1139,7 +1162,7 @@ class GroupService {
         'only, not sent as plaintext.',
       );
     }
-    await mqtt()?.publish(roomId, wire, channel: 'deletes');
+    await _publish(roomId, wire, channel: 'deletes');
     onChanged?.call();
   }
 

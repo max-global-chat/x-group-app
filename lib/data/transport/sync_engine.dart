@@ -14,6 +14,7 @@ import 'blossom_client.dart';
 import 'envelope.dart';
 import 'media_crypto.dart';
 import 'mqtt_transport.dart';
+import 'nostr_transport.dart';
 import 'nostr_event.dart';
 
 /// Transport + sync engine: makes native messages actually deliver
@@ -23,15 +24,19 @@ import 'nostr_event.dart';
 ///  1. Server publish/pull — durable store-and-forward on the
 ///     existing Hostinger backend, cursor per room in settings.
 ///  2. MQTT wss QoS 1 on `<room>/messages` — instant leg.
-/// Inbound from either leg dedupes by message id in SQLite.
+///  3. Nostr relays — signed kind-1 events, per-relay subs,
+///     transports.json list + scoring (slice 8). Key exchange,
+///     meta/joinreq/deletes/presence/profile/side-events ride
+///     MQTT + relays; either confirming counts.
+/// Inbound from any leg dedupes by message id in SQLite.
 ///
 /// E2EE: every send (group + DM) is a Signal Sender-Keys v2
 /// envelope, PWA-compatible (see crypto/). If encryption is
 /// unavailable the send stays in the outbox — never plaintext.
 /// Inbound v2 decrypts to the real message; failure files a
 /// locked placeholder (ciphertext kept) and sends a keyreq.
-/// Key exchange rides MQTT keybundle/keydist/keyreq; the server
-/// leg stores only c=messages envelopes.
+/// Key exchange rides MQTT + relay keybundle/keydist/keyreq;
+/// the server leg stores only c=messages envelopes.
 class SyncEngine {
   SyncEngine({
     required this.db,
@@ -40,6 +45,7 @@ class SyncEngine {
     required this.notifications,
     required this.profile,
     this.mqtt,
+    this.nostr,
     this.onChanged,
     this.openChatId,
     this.showPreview = true,
@@ -53,8 +59,8 @@ class SyncEngine {
        crypto = crypto ?? SignalCrypto(db: db, identity: identity) {
     final c = this.crypto;
     if (c is SignalCrypto) {
-      c.publishChannel = (room, channel, object) async =>
-          await mqtt?.publishChannel(room, channel, object) ?? false;
+      c.publishChannel = (room, channel, object) =>
+          publishChannelBoth(room, channel, object);
     }
     groups =
         groupService ??
@@ -66,6 +72,8 @@ class SyncEngine {
           mqtt: () => mqtt,
           onChanged: onChanged,
         );
+    groups.publishChannel = (room, channel, object) =>
+        publishChannelBoth(room, channel, object);
     groups.encryptSideEvent = (room, object) async {
       if (!this.crypto.isReady) await this.crypto.init();
       return this.crypto.encryptObject(room, object);
@@ -78,6 +86,7 @@ class SyncEngine {
   final NotificationService notifications;
   final Profile Function() profile;
   final MqttTransport? mqtt;
+  final NostrTransport? nostr;
   final void Function()? onChanged;
   final String? Function()? openChatId;
   bool showPreview;
@@ -99,6 +108,22 @@ class SyncEngine {
   bool _busy = false;
   bool _started = false;
   StreamSubscription<(String, String, Map<String, dynamic>)>? _mqttSub;
+  StreamSubscription<(String, String, Map<String, dynamic>, String)>? _nostrSub;
+
+  /// Publish one channel object on MQTT + relays; either leg
+  /// confirming counts (both keep running — dedupe downstream).
+  Future<bool> publishChannelBoth(
+    String room,
+    String channel,
+    Map<String, dynamic> object,
+  ) async {
+    final legs = <Future<bool>>[
+      mqtt?.publishChannel(room, channel, object) ?? Future.value(false),
+      nostr?.publishChannel(room, channel, object) ?? Future.value(false),
+    ];
+    final results = await Future.wait(legs);
+    return results.any((ok) => ok);
+  }
 
   String get _pubkey => identity.publicKeyHex ?? '';
   String get _deviceId => identity.deviceId ?? '';
@@ -114,6 +139,18 @@ class SyncEngine {
         await ingestChannel(event.$1, event.$2, event.$3);
       });
       unawaited(transport.connect(rooms));
+    }
+    final relay = nostr;
+    if (relay != null) {
+      _nostrSub = relay.inbound.listen((event) async {
+        await ingestChannel(
+          event.$1,
+          event.$2,
+          event.$3,
+          authorPubkey: event.$4,
+        );
+      });
+      unawaited(relay.connect(rooms));
     }
     for (final room in rooms) {
       unawaited(crypto.publishBundle(room));
@@ -139,7 +176,9 @@ class SyncEngine {
     final c = crypto;
     if (c is SignalCrypto) c.dispose();
     await _mqttSub?.cancel();
+    await _nostrSub?.cancel();
     await mqtt?.dispose();
+    await nostr?.dispose();
   }
 
   Future<List<String>> _syncRooms() async {
@@ -161,6 +200,7 @@ class SyncEngine {
       await flushOutbox();
       final rooms = await _syncRooms();
       await mqtt?.subscribeRooms(rooms);
+      await nostr?.subscribeRooms(rooms);
       await flushSideEvents();
       for (final room in rooms) {
         await groups.publishPresence(room);
@@ -298,14 +338,15 @@ class SyncEngine {
     final envelope = await crypto.encryptObject(message.chatId, object);
     if (envelope == null) return false;
     object = envelope;
+    final signed = await Envelope.signedEvent(
+      secret: identity.secret,
+      room: message.chatId,
+      object: object,
+    );
     final legs = <Future<bool>>[];
     legs.add(() async {
       try {
-        final event = await Envelope.signedEvent(
-          secret: identity.secret,
-          room: message.chatId,
-          object: object,
-        );
+        final event = signed;
         await api.publishMessage(
           room: message.chatId,
           event: event.toJson(),
@@ -333,6 +374,11 @@ class SyncEngine {
     final transport = mqtt;
     if (transport != null) {
       legs.add(transport.publish(message.chatId, object));
+    }
+    final relay = nostr;
+    if (relay != null) {
+      // Same signed event the server leg stores.
+      legs.add(relay.publishEvent(signed));
     }
     // First true wins; both legs keep running in background so the
     // durable server copy lands even if MQTT acked first.
@@ -406,11 +452,12 @@ class SyncEngine {
   Future<void> ingestChannel(
     String room,
     String channel,
-    Map<String, dynamic> object,
-  ) async {
+    Map<String, dynamic> object, {
+    String? authorPubkey,
+  }) async {
     if (!Rooms.isValid(room)) return;
     try {
-      await _ingestChannel(room, channel, object);
+      await _ingestChannel(room, channel, object, authorPubkey: authorPubkey);
     } catch (_) {
       // Junk/hostile payloads and transient store errors must
       // never take down the sync loop; keyreq/bundle republish
@@ -421,8 +468,9 @@ class SyncEngine {
   Future<void> _ingestChannel(
     String room,
     String channel,
-    Map<String, dynamic> object,
-  ) async {
+    Map<String, dynamic> object, {
+    String? authorPubkey,
+  }) async {
     if (!crypto.isReady) await crypto.init();
     switch (channel) {
       case 'meta':
@@ -457,7 +505,7 @@ class SyncEngine {
                 chat.joinState == 'declined')) {
           return;
         }
-        await _ingestMessageObject(room, object);
+        await _ingestMessageObject(room, object, authorPubkey: authorPubkey);
       case 'keybundle':
         await crypto.ingestBundle(room, object);
         await retryLocked();
@@ -498,10 +546,15 @@ class SyncEngine {
   /// Ingest one MQTT messages object (v1 plain or v2 envelope).
   Future<void> _ingestMessageObject(
     String room,
-    Map<String, dynamic> object,
-  ) async {
+    Map<String, dynamic> object, {
+    String? authorPubkey,
+  }) async {
     if (!Rooms.isValid(room)) return;
-    final inbound = await _inboundFromObject(room, object);
+    final inbound = await _inboundFromObject(
+      room,
+      object,
+      authorPubkey: authorPubkey,
+    );
     if (inbound == null) return;
     if (await _file(room, inbound)) onChanged?.call();
   }
@@ -728,14 +781,14 @@ class SyncEngine {
     if (now - _lastProfileAt < 60000) return;
     _lastProfileAt = now;
     final p = profile();
-    await mqtt?.publish(room, {
+    await publishChannelBoth(room, 'profile', {
       'id': _deviceId,
       'name': p.displayName,
       'code': p.code ?? '',
       if (p.username != null) 'username': p.username,
       if (_pubkey.isNotEmpty) 'pub': _pubkey,
       'ts': now,
-    }, channel: 'profile');
+    });
   }
 
   Future<void> _ingestProfile(String room, Map<String, dynamic> o) async {
@@ -773,7 +826,10 @@ class SyncEngine {
 
   Future<void> flushSideEvents() async {
     final transport = mqtt;
-    if (transport == null || !transport.connected) return;
+    final anyLeg =
+        (transport != null && transport.connected) ||
+        (nostr != null && nostr!.connectedRelays > 0);
+    if (!anyLeg) return;
     if (!crypto.isReady) await crypto.init();
     final now = DateTime.now().millisecondsSinceEpoch;
     for (final row in await db.pendingSideEvents()) {
@@ -802,7 +858,7 @@ class SyncEngine {
           continue;
         }
       }
-      final ok = await transport.publish(room, wire, channel: channel);
+      final ok = await publishChannelBoth(room, channel, wire);
       if (ok) {
         await db.completeSideEvent(row['id'] as String);
       } else {

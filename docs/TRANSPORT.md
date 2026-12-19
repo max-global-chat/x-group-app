@@ -76,3 +76,26 @@ Safety-number UI not done yet.
   name is claimed; v2 content is authenticated by the sender key
   and signer-bound on the server leg. Key bundles/keyreqs are
   signed events, verified before use.
+
+## Nostr relay leg (slice 8, 19 Dec 2026)
+
+Third leg, PWA wire-compatible: one WebSocket + REQ per relay
+(relays don't sync with each other), signed kind-1 events with
+`g`/`c` tags, PWA channel names on the wire (reaction/edit/
+delete/vote/pin) mapped to native names in
+`lib/data/transport/nostr_transport.dart`. Relay/broker lists
+come from `https://x-group.is-a.dev/transports.json` merged over
+the hardcoded fallback with the PWA's exact rules (fresh ≤24h,
+down removed, healthy appended capped, never zero) in
+`transports_config.dart`. Per-relay scoring (healthy/unknown/
+degraded/down, flaky + slow-ACK detection) orders publish
+fan-out and paces retries; publish resolves on first relay OK
+and retries relays that missed it (cap 50, 3 attempts).
+Inbound: signature-verified once per event id, room-tag gated
+to joined rooms, deduped across relays, signer binding for
+envelopes/keydist, presence history dropped. Messages reuse
+the exact signed event the server leg stores (incl. push flag
++ NIP-40 expiration); key exchange, meta/joinreq/deletes/
+presence/profile and side-events ride MQTT + relays, either
+confirming counts. Events >100KB never go to relays (PWA
+NOSTR_MAX). Key exchange is no longer MQTT-only.

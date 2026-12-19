@@ -177,14 +177,31 @@ abstract final class Envelope {
             'group-note',
             'notice',
           }.contains(type);
+    // NIP-40 expiry (PWA buildNostrMessageEvent): relay/server
+    // copies expire after one retention window (30d) or the
+    // message's own disappearing timer, whichever is sooner;
+    // the on-device copy is kept indefinitely. Notices exempt.
+    final tags = <List<String>>[
+      ['g', room],
+      ['c', 'messages'],
+      ['push', pushWorthy ? '1' : '0'],
+    ];
+    if (type != 'notice') {
+      const ttlMs = 30 * 24 * 60 * 60 * 1000;
+      int? expMs;
+      final expiresAt = object['expiresAt'];
+      final ts = object['ts'];
+      if (expiresAt is num) expMs = expiresAt.toInt();
+      if (ts is num) {
+        final ttlExp = ts.toInt() + ttlMs;
+        expMs = expMs == null ? ttlExp : (expMs < ttlExp ? expMs : ttlExp);
+      }
+      if (expMs != null) tags.add(['expiration', '${expMs ~/ 1000}']);
+    }
     return NostrEvent.sign(
       secret: secret,
       kind: 1,
-      tags: [
-        ['g', room],
-        ['c', 'messages'],
-        ['push', pushWorthy ? '1' : '0'],
-      ],
+      tags: tags,
       content: jsonEncode(object),
     );
   }

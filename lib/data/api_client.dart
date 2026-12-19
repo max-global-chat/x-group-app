@@ -396,10 +396,20 @@ class ApiClient {
     }
   }
 
-  /// Register an FCM device token for wake-up-only push.
-  /// Best-effort: the server endpoint lands with the Firebase
-  /// project; failure never blocks chat. Token only — no content.
-  Future<bool> registerPushToken(String token, String deviceId) async {
+  /// Register an FCM device token for wake-up-only push
+  /// (POST /api/push/register-device, server slice 8).
+  /// Best-effort; failure never blocks chat. Carries the room
+  /// interest + a signed proof binding pubkey/token/interest —
+  /// never message content. Wake payloads are data-only {room}.
+  Future<bool> registerPushToken(
+    String token,
+    String deviceId, {
+    List<String> rooms = const [],
+    List<String> muted = const [],
+    String? pubkey,
+    Map<String, dynamic>? proof,
+    String platform = 'android',
+  }) async {
     try {
       await _json(
         _client.post(
@@ -408,8 +418,29 @@ class ApiClient {
           body: jsonEncode({
             'token': token,
             'deviceId': deviceId,
-            'platform': 'android',
+            'platform': platform,
+            'rooms': rooms,
+            'muted': muted,
+            'pub': ?pubkey,
+            'proof': ?proof,
           }),
+        ),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Remove this device's FCM registration (notifications off /
+  /// sign out). Token is the capability, like Web Push.
+  Future<bool> unregisterPushToken(String token) async {
+    try {
+      await _json(
+        _client.post(
+          Uri.parse('$baseUrl/push/unregister-device'),
+          headers: _headers,
+          body: jsonEncode({'token': token}),
         ),
       );
       return true;

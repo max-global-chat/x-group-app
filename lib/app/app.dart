@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 
 import '../core/theme.dart';
 import '../data/group_meta.dart';
@@ -19,6 +20,27 @@ class XGroupApp extends StatelessWidget {
       animation: state,
       builder: (context, _) => MaterialApp(
         title: 'X Group',
+        locale: Locale(state.language),
+        supportedLocales: const [Locale('en'), Locale('hi')],
+        localizationsDelegates: const [
+          GlobalMaterialLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+        ],
+        // Accessibility: app text-size setting multiplies the
+        // phone's own scale (clamped so layouts never break).
+        builder: (context, child) {
+          final media = MediaQuery.of(context);
+          final system = media.textScaler.scale(1);
+          return MediaQuery(
+            data: media.copyWith(
+              textScaler: TextScaler.linear(
+                (system * state.textScale).clamp(0.85, 2.0),
+              ),
+            ),
+            child: child ?? const SizedBox.shrink(),
+          );
+        },
         debugShowCheckedModeBanner: false,
         theme: xGroupTheme(Brightness.light),
         darkTheme: xGroupTheme(Brightness.dark),
@@ -53,7 +75,9 @@ class _RootState extends State<_Root> {
       final chat = await widget.state.db.chat(chatId);
       if (chat != null && mounted) await openChat(context, widget.state, chat);
     };
-    Future<void>.delayed(const Duration(milliseconds: 900), () async {
+    // No artificial splash delay: bootstrap runs behind the
+    // splash and Home appears the moment it is ready.
+    Future<void>(() async {
       if (!mounted) return;
       // v2 flow: explicit screen, user taps Allow, THEN Android
       // shows system dialogs. (v1 set its flag before a timer-fired
@@ -109,12 +133,12 @@ class _RootState extends State<_Root> {
           children: [
             ListTile(
               leading: const Icon(Icons.group_add),
-              title: const Text('New group'),
+              title: Text(widget.state.strings.newGroup),
               onTap: () => Navigator.pop(context, 'new'),
             ),
             ListTile(
               leading: const Icon(Icons.link),
-              title: const Text('Join with invite link'),
+              title: Text(widget.state.strings.joinWithLink),
               onTap: () => Navigator.pop(context, 'join'),
             ),
           ],
@@ -134,21 +158,21 @@ class _RootState extends State<_Root> {
     final name = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('New group'),
+        title: Text(widget.state.strings.newGroup),
         content: TextField(
           controller: controller,
           autofocus: true,
           maxLength: 40,
-          decoration: const InputDecoration(hintText: 'Group name'),
+          decoration: InputDecoration(hintText: widget.state.strings.groupName),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
+            child: Text(widget.state.strings.cancel),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, controller.text),
-            child: const Text('Create'),
+            child: Text(widget.state.strings.create),
           ),
         ],
       ),
@@ -209,7 +233,7 @@ class _RootState extends State<_Root> {
           actions: [
             IconButton(
               icon: const Icon(Icons.search),
-              tooltip: 'Find people',
+              tooltip: widget.state.strings.findPeople,
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                   builder: (_) => SearchScreen(state: widget.state),
@@ -218,7 +242,7 @@ class _RootState extends State<_Root> {
             ),
             IconButton(
               icon: const Icon(Icons.settings),
-              tooltip: 'Settings',
+              tooltip: widget.state.strings.settings,
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                   builder: (_) => SettingsScreen(state: widget.state),
@@ -233,7 +257,7 @@ class _RootState extends State<_Root> {
         ),
         floatingActionButton: FloatingActionButton(
           onPressed: _newChatSheet,
-          tooltip: 'New group or join with invite link',
+          tooltip: widget.state.strings.newGroupOrJoin,
           child: const Icon(Icons.add),
         ),
       ),

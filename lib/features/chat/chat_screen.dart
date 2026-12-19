@@ -529,7 +529,13 @@ class _ChatScreenState extends State<ChatScreen> {
       children.add(
         ClipRRect(
           borderRadius: BorderRadius.circular(12),
-          child: Image.file(File(m.mediaPath!), width: 240, fit: BoxFit.cover),
+          child: Image.file(
+            File(m.mediaPath!),
+            width: 240,
+            fit: BoxFit.cover,
+            // Decode at display size, not full camera resolution.
+            cacheWidth: 720,
+          ),
         ),
       );
     } else {
@@ -961,6 +967,10 @@ class _ChatScreenState extends State<ChatScreen> {
                 ? const Center(child: Text('No messages yet. Say hello!'))
                 : ListView.builder(
                     controller: _scroll,
+                    // Perf: bounded cache, no keep-alives — long
+                    // histories scroll smoothly on low-end phones.
+                    cacheExtent: 900,
+                    addAutomaticKeepAlives: false,
                     padding: const EdgeInsets.all(12),
                     itemCount: _messages.length,
                     itemBuilder: (context, i) {
@@ -969,113 +979,120 @@ class _ChatScreenState extends State<ChatScreen> {
                         alignment: m.mine
                             ? Alignment.centerRight
                             : Alignment.centerLeft,
-                        child: GestureDetector(
-                          onLongPress: () => _messageActions(m),
-                          child: Container(
-                            margin: const EdgeInsets.symmetric(vertical: 3),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 10,
-                            ),
-                            constraints: BoxConstraints(
-                              maxWidth: MediaQuery.sizeOf(context).width * 0.78,
-                            ),
-                            decoration: BoxDecoration(
-                              color: m.mine
-                                  ? (dark
-                                        ? XColors.darkSurface
-                                        : XColors.bubbleMine)
-                                  : (dark
-                                        ? const Color(0xFF311A47)
-                                        : XColors.bubbleTheirs),
-                              borderRadius: BorderRadius.circular(18),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (!m.mine &&
-                                    widget.chat.kind == ChatKind.group)
-                                  Text(
-                                    m.sender,
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                if (!m.deleted && m.replyToSnippet != null)
-                                  Container(
-                                    margin: const EdgeInsets.only(bottom: 6),
-                                    padding: const EdgeInsets.all(8),
-                                    decoration: BoxDecoration(
-                                      color: Colors.black.withValues(
-                                        alpha: 0.06,
+                        child: Semantics(
+                          label:
+                              '${m.mine ? 'You' : m.sender}: '
+                              '${m.deleted ? 'message deleted' : m.body}',
+                          hint: 'Long press for message options',
+                          child: GestureDetector(
+                            onLongPress: () => _messageActions(m),
+                            child: Container(
+                              margin: const EdgeInsets.symmetric(vertical: 3),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              constraints: BoxConstraints(
+                                maxWidth:
+                                    MediaQuery.sizeOf(context).width * 0.78,
+                              ),
+                              decoration: BoxDecoration(
+                                color: m.mine
+                                    ? (dark
+                                          ? XColors.darkSurface
+                                          : XColors.bubbleMine)
+                                    : (dark
+                                          ? const Color(0xFF311A47)
+                                          : XColors.bubbleTheirs),
+                                borderRadius: BorderRadius.circular(18),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (!m.mine &&
+                                      widget.chat.kind == ChatKind.group)
+                                    Text(
+                                      m.sender,
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
                                       ),
-                                      borderRadius: BorderRadius.circular(8),
-                                      border: const Border(
-                                        left: BorderSide(
-                                          color: XColors.burntOrange,
-                                          width: 3,
+                                    ),
+                                  if (!m.deleted && m.replyToSnippet != null)
+                                    Container(
+                                      margin: const EdgeInsets.only(bottom: 6),
+                                      padding: const EdgeInsets.all(8),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withValues(
+                                          alpha: 0.06,
+                                        ),
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: const Border(
+                                          left: BorderSide(
+                                            color: XColors.burntOrange,
+                                            width: 3,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                    child: Text(
-                                      '${m.replyToSender ?? ''}\n${m.replyToSnippet}',
-                                      maxLines: 3,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontSize: 12),
-                                    ),
-                                  ),
-                                if (m.deleted)
-                                  Text(
-                                    m.deletedBy != null &&
-                                            m.deletedBy!.isNotEmpty &&
-                                            !m.mine
-                                        ? '🚫 This message was deleted by '
-                                              '${m.deletedBy}'
-                                        : '🚫 This message was deleted',
-                                    style: const TextStyle(
-                                      fontStyle: FontStyle.italic,
-                                    ),
-                                  )
-                                else ...[
-                                  _mediaBubble(m),
-                                  if (m.isPoll && !m.deleted) _pollBubble(m),
-                                  if (m.body.isNotEmpty && !m.isPoll)
-                                    Text(
-                                      m.body,
-                                      style: m.locked
-                                          ? const TextStyle(
-                                              fontStyle: FontStyle.italic,
-                                            )
-                                          : null,
-                                    ),
-                                ],
-                                if (!m.deleted) _reactionChips(m),
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (m.edited && !m.deleted)
-                                      const Text(
-                                        'Edited ',
-                                        style: TextStyle(fontSize: 11),
+                                      child: Text(
+                                        '${m.replyToSender ?? ''}\n${m.replyToSnippet}',
+                                        maxLines: 3,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12),
                                       ),
-                                    if (m.starred)
-                                      const Icon(Icons.star, size: 13),
-                                    if (m.pinned)
-                                      const Icon(Icons.push_pin, size: 13),
+                                    ),
+                                  if (m.deleted)
+                                    Text(
+                                      m.deletedBy != null &&
+                                              m.deletedBy!.isNotEmpty &&
+                                              !m.mine
+                                          ? '🚫 This message was deleted by '
+                                                '${m.deletedBy}'
+                                          : '🚫 This message was deleted',
+                                      style: const TextStyle(
+                                        fontStyle: FontStyle.italic,
+                                      ),
+                                    )
+                                  else ...[
+                                    _mediaBubble(m),
+                                    if (m.isPoll && !m.deleted) _pollBubble(m),
+                                    if (m.body.isNotEmpty && !m.isPoll)
+                                      Text(
+                                        m.body,
+                                        style: m.locked
+                                            ? const TextStyle(
+                                                fontStyle: FontStyle.italic,
+                                              )
+                                            : null,
+                                      ),
                                   ],
-                                ),
-                                if (m.mine && !m.deleted) ...[
-                                  const SizedBox(height: 2),
-                                  Icon(
-                                    m.status == MessageStatus.sent
-                                        ? Icons.done_all
-                                        : Icons.schedule,
-                                    size: 14,
-                                    semanticLabel: m.status.name,
+                                  if (!m.deleted) _reactionChips(m),
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (m.edited && !m.deleted)
+                                        const Text(
+                                          'Edited ',
+                                          style: TextStyle(fontSize: 11),
+                                        ),
+                                      if (m.starred)
+                                        const Icon(Icons.star, size: 13),
+                                      if (m.pinned)
+                                        const Icon(Icons.push_pin, size: 13),
+                                    ],
                                   ),
+                                  if (m.mine && !m.deleted) ...[
+                                    const SizedBox(height: 2),
+                                    Icon(
+                                      m.status == MessageStatus.sent
+                                          ? Icons.done_all
+                                          : Icons.schedule,
+                                      size: 14,
+                                      semanticLabel: m.status.name,
+                                    ),
+                                  ],
                                 ],
-                              ],
+                              ),
                             ),
                           ),
                         ),

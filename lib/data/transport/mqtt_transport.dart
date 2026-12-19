@@ -8,9 +8,9 @@ import 'package:mqtt_client/mqtt_server_client.dart';
 /// topics as the PWA — messages, meta (retained QoS 0), joinreq,
 /// deletes, presence, plus E2EE keybundle/keydist/keyreq.
 /// QoS 1 publish; confirmation via PUBACK. Server publish/pull is
-/// the durable leg for messages; key exchange is MQTT-only in
-/// native (server stores only c=messages, no Nostr relay leg yet)
-/// — bundle republish + keyreq heal missed exchanges online.
+/// the durable leg for messages; Nostr relays are the third leg
+/// (nostr_transport.dart). Bundle republish + keyreq heal missed
+/// exchanges online.
 abstract interface class MqttTransport {
   /// (room, channel, object).
   Stream<(String room, String channel, Map<String, dynamic> object)>
@@ -54,8 +54,10 @@ class MqttClientTransport implements MqttTransport {
 
   final String clientId;
 
-  /// PWA broker list (transports.json healthy set, 18 Dec 2026).
-  static const brokers = [
+  /// PWA broker list; replaced by the transports.json merge at
+  /// boot when it loads (healthy set first). Fallback = the two
+  /// brokers verified healthy 18 Dec 2026.
+  List<String> brokers = [
     'wss://broker.emqx.io:8084/mqtt',
     'wss://mqtt.iotbhai.io',
   ];

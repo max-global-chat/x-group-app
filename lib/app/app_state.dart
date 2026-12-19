@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../core/ids.dart';
+import '../core/strings.dart';
 import '../data/account_service.dart';
 import '../data/api_client.dart';
 import '../data/crypto/signal_crypto.dart';
@@ -17,6 +18,8 @@ import '../data/permission_service.dart';
 import '../data/notification_service.dart';
 import '../data/fcm_service.dart';
 import '../data/transport/mqtt_transport.dart';
+import '../data/transport/nostr_transport.dart';
+import '../data/transport/transports_config.dart';
 import '../data/transport/nostr_event.dart';
 import '../data/transport/sync_engine.dart';
 
@@ -72,6 +75,9 @@ class AppState extends ChangeNotifier {
 
   /// Settings parity (slice 7), persisted on-device.
   String themeMode = 'system'; // system|light|dark
+  String language = 'en'; // en|hi
+  double textScale = 1.0; // accessibility, 0.85–1.4
+  AppStrings get strings => AppStrings(language);
   bool notifSound = true;
   bool notifVibrate = true;
   bool directoryFindable = false;
@@ -133,6 +139,8 @@ class AppState extends ChangeNotifier {
       photo: await db.setting('profile_photo'),
     );
     themeMode = await db.setting('theme_mode') ?? 'system';
+    language = await db.setting('language') ?? 'en';
+    textScale = double.tryParse(await db.setting('text_scale') ?? '') ?? 1.0;
     notifSound = (await db.setting('notif_sound')) != '0';
     notifVibrate = (await db.setting('notif_vibrate')) != '0';
     directoryFindable = (await db.setting('directory_findable')) == '1';
@@ -161,6 +169,7 @@ class AppState extends ChangeNotifier {
         mqtt:
             _mqttOverride ??
             MqttClientTransport(clientId: identity.deviceId ?? 'device'),
+        nostr: NostrRelayTransport(secret: () => identity.secret),
         onChanged: () => unawaited(reloadChats()),
         openChatId: () => openChatId,
         showPreview: showPreview,
@@ -180,12 +189,37 @@ class AppState extends ChangeNotifier {
         (_online[room] ??= {})[id] = DateTime.now().millisecondsSinceEpoch;
         notifyListeners();
       };
+      // transports.json: broker list for the NEXT MQTT connect
+      // (relay list is applied inside the relay transport).
+      unawaited(
+        TransportsConfig.fetch().then((merged) {
+          final mqtt = sync?.mqtt;
+          if (merged != null && mqtt is MqttClientTransport) {
+            // Healthy brokers first; down ones already removed by
+            // the merge. Keep the two proven fallbacks at the end
+            // if the file somehow dropped them while healthy here.
+            mqtt.brokers = merged.brokers;
+          }
+        }),
+      );
       unawaited(sync!.start());
       // FCM scaffold: live only when google-services.json exists;
       // wake = pull ciphertext, decrypt on-device, notify locally.
       push = FcmPushService(
         api: api,
         deviceId: () => identity.deviceId ?? '',
+        // Room interest for wake targeting: joined chats wake,
+        // muted chats are excluded server-side too.
+        rooms: () => (
+          rooms: chats
+              .where((c) => !c.left && c.joinState == 'joined')
+              .map((c) => c.id)
+              .where((id) => id.startsWith('gc-') || id.startsWith('dm-'))
+              .toList(),
+          muted: chats.where((c) => c.muted).map((c) => c.id).toList(),
+        ),
+        secret: () => identity.secret,
+        pubkey: () => identity.publicKeyHex ?? '',
         onWake: (room) async {
           if (room != null) await sync?.pullRoom(room);
           await sync?.syncNow();
@@ -205,6 +239,10 @@ class AppState extends ChangeNotifier {
   Future<void> reloadChats() async {
     chats = await db.chats();
     notifyListeners();
+    // Room interest may have changed (join/leave/mute): refresh
+    // the FCM registration — deduped inside, no-op when unchanged
+    // or Firebase is not configured.
+    unawaited(push?.refreshRegistration() ?? Future.value());
     // Launcher badge always mirrors total unread.
     await notifications.setBadge(await db.totalUnread());
   }
@@ -669,6 +707,18 @@ class AppState extends ChangeNotifier {
   Future<void> setThemeMode(String value) async {
     themeMode = value;
     await db.setSetting('theme_mode', value);
+    notifyListeners();
+  }
+
+  Future<void> setLanguage(String value) async {
+    language = value == 'hi' ? 'hi' : 'en';
+    await db.setSetting('language', language);
+    notifyListeners();
+  }
+
+  Future<void> setTextScale(double value) async {
+    textScale = value.clamp(0.85, 1.4);
+    await db.setSetting('text_scale', '$textScale');
     notifyListeners();
   }
 

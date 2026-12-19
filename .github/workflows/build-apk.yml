@@ -8,13 +8,23 @@ jobs:
       - uses: actions/setup-java@v4
         with: {distribution: temurin, java-version: '17'}
       - uses: subosito/flutter-action@v2
-        with: {flutter-version: '3.38.5', channel: stable}
+        with: {flutter-version: '3.38.5', channel: stable, cache: true}
+      # Cache pub + Gradle between runs (CI speed, slice 8).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.pub-cache
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-pub-gradle-${{ hashFiles('pubspec.lock', 'android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: ${{ runner.os }}-pub-gradle-
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
-      # Split per ABI: arm64-v8a is the artifact users install (modern
-      # phones); armeabi-v7a/x86_64 splits are built too but not uploaded.
-      - run: flutter build apk --debug --split-per-abi -v 2>&1 | tee build.log; test ${PIPESTATUS[0]} -eq 0
+      # Debug APK: arm64 only (the artifact users install) —
+      # building armeabi/x86_64 debug splits nobody downloads
+      # wasted minutes per run (slice 8).
+      - run: flutter build apk --debug --target-platform android-arm64 -v 2>&1 | tee build.log; test ${PIPESTATUS[0]} -eq 0
       - uses: actions/upload-artifact@v4
         if: failure()
         with: {name: build-log, path: build.log}
@@ -27,7 +37,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: x-group-apk-arm64-v8a
-          path: build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk
+          path: build/app/outputs/flutter-apk/app-debug.apk
       # Release build: only when signing secrets are configured in the
       # repo (Settings > Secrets). No secrets in repo, ever:
       #   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
@@ -52,21 +62,17 @@ jobs:
           {
             echo "## Size report"
             ls -lh build/app/outputs/bundle/release/*.aab build/app/outputs/flutter-apk/*release*.apk
-            flutter build apk --release --target-platform android-arm64 --analyze-size 2>&1 | tail -30 || true
           } | tee size-report.txt >> "$GITHUB_STEP_SUMMARY"
+          # No --analyze-size rebuild: it recompiled the whole
+          # release APK just to print a breakdown (slice 8).
       - uses: actions/upload-artifact@v4
         with:
           name: x-group-release-aab
           path: |
             build/app/outputs/bundle/release/app-release.aab
             size-report.txt
-      - name: Build release APK (split per ABI, if signing configured)
-        env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        if: env.ANDROID_KEYSTORE_PATH != ''
-        run: flutter build apk --release --split-per-abi
+      # Signed release APK already built above (split-per-abi
+      # picks up the keystore env) — no second identical build.
       - uses: actions/upload-artifact@v4
         if: env.ANDROID_KEYSTORE_PATH != ''
         with:
