@@ -88,6 +88,20 @@ class FakeMqtt implements MqttTransport {
     String channel,
     Map<String, dynamic> object,
   ) => publish(room, object, channel: channel);
+  @override
+  Future<void> subscribeInbox(String myPub24) async {}
+  @override
+  Future<bool> publishTopic(String topic, Map<String, dynamic> object) async {
+    final slash = topic.lastIndexOf('/');
+    return publish(
+      topic.substring(0, slash),
+      object,
+      channel: topic.substring(slash + 1),
+    );
+  }
+
+  @override
+  set onConnected(void Function()? callback) {}
 
   @override
   Future<void> dispose() => controller.close();
@@ -417,6 +431,37 @@ void main() {
     expect(received.single.body, 'secret hello');
     expect(received.single.locked, isFalse);
     await Future<void>.delayed(const Duration(seconds: 2));
+    await dbA.close();
+    await dbB.close();
+  });
+
+  test('first-contact dmhello creates DM room and announces bundle', () async {
+    final server = FakeServer();
+    final bus = FakeBus();
+    final (dbA, idA, engineA, _, _) = await makePeer(server, 'Asha', bus);
+    final (dbB, idB, engineB, _, mqttB) = await makePeer(server, 'Bala', bus);
+    final room = Rooms.dmRoomId(idA.publicKeyHex!, idB.publicKeyHex!)!;
+    expect(await dbB.chat(room), isNull);
+    await engineB.ingestChannel('dm-inbox/x', 'hello', {
+      'v': 1,
+      'from': idA.publicKeyHex,
+      'fromId': idA.deviceId,
+      'name': 'Asha',
+      'code': 'ABCD',
+      'room': room,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    });
+    final chat = await dbB.chat(room);
+    expect(chat, isNotNull);
+    expect(chat!.title, 'Asha');
+    expect(chat.peerPubkey, idA.publicKeyHex);
+    // Bundle announced so the peer can distribute sender keys.
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(
+      mqttB.published.where((p) => p.$2 == 'keybundle'),
+      isNotEmpty,
+    );
+    expect(engineA, isNotNull);
     await dbA.close();
     await dbB.close();
   });

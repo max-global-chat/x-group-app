@@ -242,7 +242,7 @@ class AppState extends ChangeNotifier {
         secret: () => identity.secret,
         pubkey: () => identity.publicKeyHex ?? '',
         onWake: (room) async {
-          if (room != null) await sync?.pullRoom(room);
+          if (room != null) await sync?.healRoom(room);
           await sync?.syncNow();
           await reloadChats();
         },
@@ -310,6 +310,7 @@ class AppState extends ChangeNotifier {
         '${p.registeredRooms.isEmpty ? '' : ' (${p.registeredRooms.join(', ')})'}\n'
         'This phone identity: ${profile.displayName}, $who, '
         'ID ${identity.fingerprint}\n'
+        '${sync?.cryptoDiagnostics ?? 'E2EE: sync not started'}\n'
         'Note: messages sent to a different @username/identity '
         'will not wake this phone. Sign in (Account & recovery) '
         'to restore that identity here.';
@@ -561,7 +562,10 @@ class AppState extends ChangeNotifier {
       throw ArgumentError('Cannot open a DM with that identity.');
     }
     final existing = await db.chat(id);
-    if (existing != null) return existing;
+    if (existing != null) {
+      unawaited(sync?.healRoom(id) ?? Future.value());
+      return existing;
+    }
     final chat = Chat(
       id: id,
       kind: ChatKind.dm,
@@ -573,7 +577,7 @@ class AppState extends ChangeNotifier {
     );
     await db.upsertChat(chat);
     await reloadChats();
-    unawaited(sync?.syncNow() ?? Future.value());
+    unawaited(sync?.healRoom(id) ?? Future.value());
     return chat;
   }
 
@@ -629,7 +633,9 @@ class AppState extends ChangeNotifier {
     await db.markRead(chatId);
     await notifications.cancelForChat(chatId);
     await reloadChats();
-    unawaited(sync?.pullRoom(chatId) ?? Future.value());
+    // Opening a chat heals E2EE: bundle announce + keyreq for any
+    // locked messages + pull (PWA onRoomSwitch parity).
+    unawaited(sync?.healRoom(chatId) ?? Future.value());
   }
 
   void closedChat(String chatId) {

@@ -58,6 +58,27 @@ class SignalCrypto implements CryptoService {
   /// Keydists that arrived before their sender's bundle (backfill
   /// order), drained when the bundle lands. Bounded, deduped.
   final List<({String room, Map<String, dynamic> object})> _pendingKeyDist = [];
+
+  /// Exact keydists already imported (MQTT + relay + backfill all
+  /// deliver the same object). Re-decrypting a prekey keydist
+  /// fails (kyber replay guard / ratchet moved on) and used to
+  /// look like a broken session; dedupe before decrypt.
+  final Set<String> _seenKeyDist = {};
+
+  // Diagnostics (status only — never content or key material).
+  String? lastBundleStatus;
+  String? lastKeyDistStatus;
+  String? lastKeyReqStatus;
+  String? lastDecryptError;
+  int keyDistOk = 0;
+  int keyDistFailed = 0;
+
+  String get diagnostics =>
+      'E2EE ready: $_ready, bundle: ${lastBundleStatus ?? 'none yet'}, '
+      'keydist ok/failed: $keyDistOk/$keyDistFailed'
+      '${lastKeyDistStatus != null ? ' (last: $lastKeyDistStatus)' : ''}, '
+      'keyreq: ${lastKeyReqStatus ?? 'none yet'}'
+      '${lastDecryptError != null ? ', last decrypt error: $lastDecryptError' : ''}';
   final Map<String, int> _lastKeyReqAt = {};
   final Map<String, Timer> _joinRotateTimers = {};
 
@@ -243,7 +264,11 @@ class SignalCrypto implements CryptoService {
 
   @override
   Future<String> ingestBundle(String room, Map<String, dynamic> event) =>
-      _serialized(() => _ingestBundle(room, event));
+      _serialized(() async {
+        final status = await _ingestBundle(room, event);
+        lastBundleStatus = status;
+        return status;
+      });
 
   Future<String> _ingestBundle(String room, Map<String, dynamic> event) async {
     if (!_ready) return 'not-ready';
@@ -811,7 +836,13 @@ class SignalCrypto implements CryptoService {
     String room,
     Map<String, dynamic> object, {
     String? authorPubkey,
-  }) => _serialized(() => _ingestKeyDist(room, object, authorPubkey));
+  }) => _serialized(() async {
+    final status = await _ingestKeyDist(room, object, authorPubkey);
+    lastKeyDistStatus = status;
+    if (status == 'ok') keyDistOk++;
+    if (status == 'decrypt-failed') keyDistFailed++;
+    return status;
+  });
 
   Future<String> _ingestKeyDist(
     String room,
@@ -829,6 +860,9 @@ class SignalCrypto implements CryptoService {
       return 'room-mismatch';
     }
     if (!_dmEligible(room, from)) return 'dm-third-party';
+    final dedupeKey =
+        '$room|$from|${object['dist']}|${object['type']}|${object['body']}';
+    if (_seenKeyDist.contains(dedupeKey)) return 'duplicate';
     if (await _bundleFor(from) == null) {
       _queueKeyDist(room, object);
       return 'no-bundle';
@@ -866,8 +900,11 @@ class SignalCrypto implements CryptoService {
         'pubkey': from,
         'last_seen': DateTime.now().millisecondsSinceEpoch,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
+      if (_seenKeyDist.length >= 512) _seenKeyDist.clear();
+      _seenKeyDist.add(dedupeKey);
       return 'ok';
-    } catch (_) {
+    } catch (e) {
+      lastDecryptError = 'keydist:${e.runtimeType}';
       return 'decrypt-failed';
     }
   }
@@ -898,7 +935,11 @@ class SignalCrypto implements CryptoService {
 
   @override
   Future<bool> requestKeys(String room, String senderPub, {String? dist}) =>
-      _serialized(() => _requestKeys(room, senderPub, dist));
+      _serialized(() async {
+        final ok = await _requestKeys(room, senderPub, dist);
+        lastKeyReqStatus = ok ? 'sent' : 'not-sent';
+        return ok;
+      });
 
   Future<bool> _requestKeys(String room, String senderPub, String? dist) async {
     if (!_ready || senderPub == _myPub || !_hex64.hasMatch(senderPub)) {
@@ -1098,7 +1139,10 @@ class SignalCrypto implements CryptoService {
       final innerRoom = decoded['_room'];
       if (innerRoom != null && innerRoom != room) return null;
       return decoded;
-    } catch (_) {
+    } catch (e) {
+      // Reason class only (e.g. no sender key yet vs bad MAC):
+      // diagnostics must never carry content or key material.
+      lastDecryptError = 'envelope:${e.runtimeType}';
       return null;
     }
   }

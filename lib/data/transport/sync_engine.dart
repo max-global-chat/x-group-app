@@ -117,12 +117,31 @@ class SyncEngine {
     String channel,
     Map<String, dynamic> object,
   ) async {
+    // Race, don't wait for both: key exchange runs inside the
+    // crypto queue, so waiting on a slow relay (8s timeout) blocks
+    // decrypting the very keydist this publish is trying to heal.
+    // Both legs keep running; first confirmation wins.
     final legs = <Future<bool>>[
       mqtt?.publishChannel(room, channel, object) ?? Future.value(false),
       nostr?.publishChannel(room, channel, object) ?? Future.value(false),
     ];
-    final results = await Future.wait(legs);
-    return results.any((ok) => ok);
+    final completer = Completer<bool>();
+    var remaining = legs.length;
+    for (final leg in legs) {
+      unawaited(
+        leg.then((ok) {
+          if (ok && !completer.isCompleted) completer.complete(true);
+          if (--remaining == 0 && !completer.isCompleted) {
+            completer.complete(false);
+          }
+        }, onError: (_) {
+          if (--remaining == 0 && !completer.isCompleted) {
+            completer.complete(false);
+          }
+        }),
+      );
+    }
+    return completer.future;
   }
 
   String get _pubkey => identity.publicKeyHex ?? '';
@@ -138,6 +157,19 @@ class SyncEngine {
       _mqttSub = transport.inbound.listen((event) async {
         await ingestChannel(event.$1, event.$2, event.$3);
       });
+      // Transport-ready: boot bundle publish races connect and
+      // silently fails; republish + re-ask locked on every connect.
+      transport.onConnected = () {
+        unawaited(() async {
+          for (final room in await _syncRooms()) {
+            await crypto.publishBundle(room);
+          }
+          await retryLocked(requestKeys: true);
+        }());
+      };
+      if (_pubkey.length >= 24) {
+        await transport.subscribeInbox(_pubkey.substring(0, 24));
+      }
       unawaited(transport.connect(rooms));
     }
     final relay = nostr;
@@ -167,6 +199,11 @@ class SyncEngine {
       for (final room in await _syncRooms()) {
         await crypto.publishBundle(room);
       }
+      // A locked message must keep asking (debounced per dist in
+      // crypto) until its sender answers — boot-only keyreq left
+      // live DMs locked forever when the sender was offline or in
+      // another room at first ask (live 20 Dec 2026).
+      await retryLocked(requestKeys: true);
     });
   }
 
@@ -199,6 +236,10 @@ class SyncEngine {
       await sweepExpired();
       await flushOutbox();
       final rooms = await _syncRooms();
+      final transport = mqtt;
+      if (transport != null && !transport.connected) {
+        unawaited(transport.connect(rooms));
+      }
       await mqtt?.subscribeRooms(rooms);
       await nostr?.subscribeRooms(rooms);
       await flushSideEvents();
@@ -216,6 +257,7 @@ class SyncEngine {
       for (final room in rooms) {
         changed = await pullRoom(room) || changed;
       }
+      await retryLocked();
       if (changed) onChanged?.call();
     } finally {
       _busy = false;
@@ -455,6 +497,12 @@ class SyncEngine {
     Map<String, dynamic> object, {
     String? authorPubkey,
   }) async {
+    if (channel == 'hello' || channel == 'dmhello') {
+      try {
+        await _ingestDmHello(object, authorPubkey: authorPubkey);
+      } catch (_) {}
+      return;
+    }
     if (!Rooms.isValid(room)) return;
     try {
       await _ingestChannel(room, channel, object, authorPubkey: authorPubkey);
@@ -511,7 +559,24 @@ class SyncEngine {
         await retryLocked();
       case 'keydist':
         final status = await crypto.ingestKeyDist(room, object);
-        if (status == 'ok') await retryLocked();
+        lastKeyDistStatus = status;
+        if (status == 'ok') {
+          await retryLocked();
+        } else if (status == 'decrypt-failed' || status == 'no-bundle') {
+          // Broken pairwise session / missing bundle: ask the
+          // sender to re-answer as a prekey message (their keyreq
+          // handler resets the session) and re-publish my bundle.
+          final from = object['from'];
+          if (from is String) {
+            unawaited(
+              crypto.requestKeys(
+                room,
+                from,
+                dist: object['dist'] as String?,
+              ),
+            );
+          }
+        }
       case 'keyreq':
         await crypto.ingestKeyReq(room, object);
     }
@@ -635,10 +700,121 @@ class SyncEngine {
 
   /// Retry locked placeholders whose sender key may have arrived.
   /// Optionally re-ask senders for keys (boot / bundle refresh).
-  Future<void> retryLocked({bool requestKeys = false}) async {
+  final Map<String, int> _lastHelloAt = {};
+
+  /// Announce a DM to the peer's inbox (PWA publishDmHello): the
+  /// peer may not know this room exists, so without a hello our
+  /// bundle/keydist publish to topics they never subscribed to.
+  /// Rate-limited 60s per peer (hello reply ping-pong guard).
+  Future<void> sendDmHello(String peerPub) async {
+    if (_pubkey.isEmpty || peerPub.length != 64 || peerPub == _pubkey) return;
+    final room = Rooms.dmRoomId(_pubkey, peerPub);
+    if (room == null) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - (_lastHelloAt[peerPub] ?? 0) < 60000) return;
+    _lastHelloAt[peerPub] = now;
+    final p = profile();
+    final hello = <String, dynamic>{
+      'v': 1,
+      'from': _pubkey,
+      'fromId': _deviceId,
+      'name': p.displayName,
+      'code': p.code ?? '',
+      'prov': false,
+      'country': '',
+      'room': room,
+      'ts': now,
+    };
+    final trunc = peerPub.substring(0, 24);
+    final helloLeg = mqtt?.publishTopic('dm-inbox/$trunc/hello', hello);
+    if (helloLeg != null) unawaited(helloLeg);
+    final relay = nostr;
+    if (relay != null) {
+      try {
+        final event = await NostrEvent.sign(
+          secret: identity.secret,
+          kind: 1,
+          tags: [
+            ['g', 'dm-inbox-$trunc'],
+            ['c', 'dmhello'],
+          ],
+          content: jsonEncode(hello),
+        );
+        unawaited(relay.publishEvent(event));
+      } catch (_) {}
+    }
+  }
+
+  /// First-contact hello received: create/subscribe the DM room,
+  /// announce my bundle, heal locked keys, reply hello (rate
+  /// limited). Room must derive from the two keys; stale (>24h)
+  /// backfill hellos never resurrect a deleted DM.
+  Future<void> _ingestDmHello(
+    Map<String, dynamic> hello, {
+    String? authorPubkey,
+  }) async {
+    final from = hello['from'];
+    final room = hello['room'];
+    final ts = hello['ts'];
+    if (from is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(from)) return;
+    if (authorPubkey != null && authorPubkey != from) return;
+    if (room is! String || Rooms.dmRoomId(_pubkey, from) != room) return;
+    if (ts is! num) return;
+    final age = DateTime.now().millisecondsSinceEpoch - ts.toInt();
+    if (age < -3600000 || age >= 86400000) return;
+    final existing = await db.chat(room);
+    if (existing == null) {
+      final name = (hello['name'] as String?)?.trim();
+      await db.insertChatIfAbsent(
+        Chat(
+          id: room,
+          kind: ChatKind.dm,
+          title: (name == null || name.isEmpty) ? 'Someone' : name,
+          code: hello['code'] as String?,
+          peerPubkey: from,
+          lastAt: ts.toInt(),
+        ),
+      );
+      onChanged?.call();
+    }
+    await healRoom(room);
+    unawaited(sendDmHello(from));
+  }
+
+  String? lastKeyDistStatus;
+  int lastLockedCount = 0;
+
+  /// Heal one room now (chat opened / DM created / push wake):
+  /// subscribe, announce my bundle, re-ask for locked keys, pull.
+  /// Without this a DM created after boot got no bundle until the
+  /// 60s timer and locked messages were never re-asked.
+  Future<void> healRoom(String room) async {
+    if (!Rooms.isValid(room)) return;
+    await mqtt?.subscribeRooms([room]);
+    await nostr?.subscribeRooms([room]);
+    unawaited(crypto.publishBundle(room));
+    final chat = await db.chat(room);
+    final peer = chat?.peerPubkey;
+    if (Rooms.isDm(room) && peer != null) unawaited(sendDmHello(peer));
+    await retryLocked(requestKeys: true, room: room);
+    await pullRoom(room);
+    await retryLocked(room: room);
+  }
+
+  String get cryptoDiagnostics {
+    final c = crypto;
+    final extra = c is SignalCrypto ? c.diagnostics : 'crypto: ready=${c.isReady}';
+    return 'Locked messages: $lastLockedCount'
+        '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
+        '$extra';
+  }
+
+  Future<void> retryLocked({bool requestKeys = false, String? room}) async {
     if (!crypto.isReady) return;
     var changed = false;
-    for (final message in await db.lockedMessages()) {
+    final locked = await db.lockedMessages(chatId: room);
+    if (room == null) lastLockedCount = locked.length;
+    for (final message in locked) {
       final from = message.senderPubkey;
       if (from == null || message.envelopeSkm == null) continue;
       final inner = await crypto.decryptEnvelope(message.chatId, {
@@ -714,6 +890,7 @@ class SyncEngine {
       }
       return false;
     }
+    final knownChat = await db.chat(room);
     await db.insertChatIfAbsent(
       Chat(
         id: room,
@@ -722,6 +899,14 @@ class SyncEngine {
         lastAt: message.createdAt,
       ),
     );
+    if (knownChat == null && Rooms.isValid(room)) {
+      // First-contact room learned from server/FCM pull: join its
+      // live channels and announce my bundle so the peer can
+      // distribute sender keys to me (native has no dm-hello).
+      unawaited(mqtt?.subscribeRooms([room]) ?? Future.value());
+      unawaited(nostr?.subscribeRooms([room]) ?? Future.value());
+      unawaited(crypto.publishBundle(room));
+    }
     final existingChat = await db.chat(room);
     if (existingChat != null && existingChat.left) return false;
     final isOpen = openChatId?.call() == room;

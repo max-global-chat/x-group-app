@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'nostr_event.dart';
+import 'secp256k1.dart';
 import 'transports_config.dart';
 
 /// Native Nostr relay leg — the third transport beside server
@@ -63,6 +64,7 @@ const nostrChannelFor = {
   'keybundle': 'keybundle',
   'keydist': 'keydist',
   'keyreq': 'keyreq',
+  'dmhello': 'dmhello',
 };
 final nativeChannelFor = {
   for (final e in nostrChannelFor.entries) e.value: e.key,
@@ -72,24 +74,34 @@ final nativeChannelFor = {
 /// dedicated messages/keydist filters for the first 10 DMs (a DM
 /// has no other discovery channel; shared limits must not crowd
 /// it out — PWA nostrFilters). Limits mirror the PWA.
-List<Map<String, dynamic>> nostrFilters(List<String> rooms) {
+List<Map<String, dynamic>> nostrFilters(
+  List<String> rooms, {
+  String? myPub24,
+}) {
   final valid = rooms.where(Rooms.isValid).toList();
-  if (valid.isEmpty) return const [];
-  final dms = valid.where(Rooms.isDm).take(10).toList();
   final filters = <Map<String, dynamic>>[];
+  // DM inbox: first-contact hello discovery (PWA dmhello filter).
+  if (myPub24 != null && myPub24.length == 24) {
+    filters.add({
+      'kinds': [1],
+      '#g': ['dm-inbox-$myPub24'],
+      '#c': ['dmhello'],
+      'limit': 20,
+    });
+  }
+  if (valid.isEmpty) return filters;
+  final dms = valid.where(Rooms.isDm).take(10).toList();
   for (final dm in dms) {
-    filters.add({
-      'kinds': [1],
-      '#g': [dm],
-      '#c': ['messages'],
-      'limit': 100,
-    });
-    filters.add({
-      'kinds': [1],
-      '#g': [dm],
-      '#c': ['keydist'],
-      'limit': 100,
-    });
+    // Dedicated per-DM filters incl. keybundle/keyreq: shared
+    // limits crowded out DM key material behind group bundles.
+    for (final chan in ['messages', 'keydist', 'keybundle', 'keyreq']) {
+      filters.add({
+        'kinds': [1],
+        '#g': [dm],
+        '#c': [chan],
+        'limit': 100,
+      });
+    }
   }
   const limits = {
     'messages': 200,
@@ -166,6 +178,14 @@ class NostrRelayTransport implements NostrTransport {
   bool _disposed = false;
   final _random = Random();
 
+  String get _myPub24 {
+    try {
+      return Secp256k1.publicKeyHex(secret()).substring(0, 24);
+    } catch (_) {
+      return '';
+    }
+  }
+
   @override
   Stream<(String, String, Map<String, dynamic>, String)> get inbound =>
       _inbound.stream;
@@ -215,7 +235,7 @@ class NostrRelayTransport implements NostrTransport {
   Future<void> subscribeRooms(List<String> rooms) async {
     final before = _rooms.length;
     _rooms.addAll(rooms.where(Rooms.isValid));
-    if (_rooms.length == before) return;
+    if (_rooms.length == before && before != 0) return;
     for (final relay in _relays.values) {
       if (relay.socket != null) _sendReq(relay);
     }
@@ -252,10 +272,10 @@ class NostrRelayTransport implements NostrTransport {
 
   void _sendReq(_Relay relay) {
     final socket = relay.socket;
-    if (socket == null || _rooms.isEmpty) return;
+    if (socket == null) return;
     relay.subAtMs = DateTime.now().millisecondsSinceEpoch;
     try {
-      socket.add(jsonEncode(['REQ', 'xg', ...nostrFilters(_rooms.toList())]));
+      socket.add(jsonEncode(['REQ', 'xg', ...nostrFilters(_rooms.toList(), myPub24: _myPub24)]));
     } catch (_) {
       _onClosed(relay);
     }
@@ -335,15 +355,20 @@ class NostrRelayTransport implements NostrTransport {
   Future<void> _onEvent(_Relay relay, Object? raw) async {
     final event = NostrEvent.tryParse(raw);
     if (event == null || event.kind != 1) return;
-    // Dedupe across relays before paying signature verification.
-    if (!_seenEventIds.add(event.id)) return;
-    if (_seenEventIds.length > 4000) _seenEventIds.clear();
     final room = event.tag('g');
     final chan = event.tag('c');
     if (room == null || chan == null) return;
     final nativeChan = nativeChannelFor[chan];
     if (nativeChan == null) return;
-    if (!_rooms.contains(room)) return; // not a room we belong to
+    final isInbox = chan == 'dmhello' && room == 'dm-inbox-$_myPub24';
+    if (!isInbox && !_rooms.contains(room)) {
+      // Unknown room: drop WITHOUT marking seen, so relay replay
+      // after we join/subscribe can still deliver it.
+      return;
+    }
+    // Dedupe across relays before paying signature verification.
+    if (!_seenEventIds.add(event.id)) return;
+    if (_seenEventIds.length > 4000) _seenEventIds.clear();
     if (!await event.verify()) return; // forged author: drop all
     Object? content;
     try {

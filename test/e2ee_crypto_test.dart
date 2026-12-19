@@ -4,6 +4,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:x_group_app/data/crypto/signal_crypto.dart';
 import 'package:x_group_app/data/database.dart';
 import 'package:x_group_app/data/identity_service.dart';
+import 'package:x_group_app/data/transport/nostr_event.dart';
 
 class FakeSecureStorage extends FlutterSecureStorage {
   final map = <String, String>{};
@@ -172,6 +173,32 @@ void main() {
       await b.db.close();
     },
   );
+
+  test('duplicate keydist (MQTT+relay) dedupes, diagnostics clean', () async {
+    final a = await makePeer();
+    final b = await makePeer();
+    final dm = Rooms.dmRoomId(a.pub, b.pub)!;
+    await a.crypto.publishBundle(dm);
+    await route(dm, a, b);
+    await b.crypto.publishBundle(dm);
+    // B's bundle -> A: A sends distribution to B. Capture it and
+    // deliver the SAME keydist object twice (two transports).
+    final items = List.of(b.out);
+    b.out.clear();
+    for (final (channel, object) in items) {
+      if (channel == 'keybundle') await a.crypto.ingestBundle(dm, object);
+    }
+    final dists = a.out.where((e) => e.$1 == 'keydist').toList();
+    expect(dists, isNotEmpty);
+    final first = await b.crypto.ingestKeyDist(dm, dists.first.$2);
+    final second = await b.crypto.ingestKeyDist(dm, dists.first.$2);
+    expect(first, 'ok');
+    expect(second, 'duplicate');
+    expect(b.crypto.keyDistFailed, 0);
+    expect(b.crypto.diagnostics, contains('keydist ok/failed: 1/0'));
+    await a.db.close();
+    await b.db.close();
+  });
 
   test('24h epoch rotates lazily on send', () async {
     final a = await makePeer();

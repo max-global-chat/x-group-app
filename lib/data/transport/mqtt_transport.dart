@@ -29,6 +29,14 @@ abstract interface class MqttTransport {
     String channel,
     Map<String, dynamic> object,
   );
+
+  /// DM-inbox hello (PWA first-contact discovery): subscribe to
+  /// `dm-inbox/<myPub24>/hello`, publish to a peer's inbox topic.
+  Future<void> subscribeInbox(String myPub24);
+  Future<bool> publishTopic(String topic, Map<String, dynamic> object);
+
+  /// Fired after (re)connect + resubscribe: bundle republish hook.
+  set onConnected(void Function()? callback);
   Future<void> dispose();
 }
 
@@ -47,6 +55,7 @@ const mqttChannels = [
   'keybundle',
   'keydist',
   'keyreq',
+  'hello',
 ];
 
 class MqttClientTransport implements MqttTransport {
@@ -67,6 +76,12 @@ class MqttClientTransport implements MqttTransport {
   MqttServerClient? _client;
   final Set<String> _rooms = {};
   final Map<int, Completer<bool>> _pendingAcks = {};
+  String? _inboxTopic;
+  bool _connecting = false;
+  void Function()? _onConnected;
+
+  @override
+  set onConnected(void Function()? callback) => _onConnected = callback;
 
   @override
   Stream<(String room, String channel, Map<String, dynamic> object)>
@@ -83,14 +98,48 @@ class MqttClientTransport implements MqttTransport {
       await subscribeRooms(rooms);
       return;
     }
-    for (final broker in brokers) {
-      try {
-        await _connectTo(broker);
-        if (connected) return;
-      } catch (_) {
-        // Try the next broker; server leg still carries delivery.
+    if (_connecting) return;
+    _connecting = true;
+    try {
+      for (final broker in brokers) {
+        try {
+          await _connectTo(broker);
+          if (connected) return;
+        } catch (_) {
+          // Try the next broker; server leg still carries delivery.
+        }
       }
+    } finally {
+      _connecting = false;
     }
+  }
+
+  @override
+  Future<void> subscribeInbox(String myPub24) async {
+    _inboxTopic = 'dm-inbox/$myPub24/hello';
+    final client = _client;
+    if (client != null && connected) {
+      client.subscribe(_inboxTopic!, MqttQos.atLeastOnce);
+    }
+  }
+
+  @override
+  Future<bool> publishTopic(String topic, Map<String, dynamic> object) async {
+    final client = _client;
+    if (client == null || !connected) return false;
+    final builder = MqttClientPayloadBuilder()..addString(jsonEncode(object));
+    final payload = builder.payload;
+    if (payload == null) return false;
+    final id = client.publishMessage(topic, MqttQos.atLeastOnce, payload);
+    final completer = Completer<bool>();
+    _pendingAcks[id] = completer;
+    return completer.future.timeout(
+      const Duration(seconds: 8),
+      onTimeout: () {
+        _pendingAcks.remove(id);
+        return false;
+      },
+    );
   }
 
   Future<void> _connectTo(String broker) async {
@@ -134,6 +183,10 @@ class MqttClientTransport implements MqttTransport {
       }
     });
     await subscribeRooms(_rooms.toList());
+    if (_inboxTopic != null) {
+      client.subscribe(_inboxTopic!, MqttQos.atLeastOnce);
+    }
+    _onConnected?.call();
   }
 
   void _handle(String topic, MqttMessage payload) {

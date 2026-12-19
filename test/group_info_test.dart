@@ -60,6 +60,20 @@ class FakeMqtt implements MqttTransport {
     String channel,
     Map<String, dynamic> object,
   ) => publish(room, object, channel: channel);
+  @override
+  Future<void> subscribeInbox(String myPub24) async {}
+  @override
+  Future<bool> publishTopic(String topic, Map<String, dynamic> object) async {
+    final slash = topic.lastIndexOf('/');
+    return publish(
+      topic.substring(0, slash),
+      object,
+      channel: topic.substring(slash + 1),
+    );
+  }
+
+  @override
+  set onConnected(void Function()? callback) {}
 
   @override
   Future<void> dispose() => controller.close();
