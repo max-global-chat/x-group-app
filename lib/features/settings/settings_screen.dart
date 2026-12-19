@@ -525,6 +525,9 @@ class _DiagnosticsSectionState extends State<_DiagnosticsSection> {
   String _info = 'Tap refresh';
   Future<void> _load() async {
     final state = widget.state;
+    // Diagnostics refresh also retries the token fetch, so the
+    // screen shows the live result/error, not a stale snapshot.
+    await state.push?.register();
     final notif = await state.permissions.status(AppPermission.notifications);
     final enabled = await state.notifications.areEnabled();
     final battery = await state.permissions.status(AppPermission.battery);
@@ -556,6 +559,17 @@ class _DiagnosticsSectionState extends State<_DiagnosticsSection> {
           leading: const Icon(Icons.refresh),
           title: const Text('Refresh diagnostics'),
           onTap: _load,
+        ),
+        ListTile(
+          leading: const Icon(Icons.battery_saver),
+          title: const Text('Allow battery unrestricted'),
+          subtitle: const Text(
+            'So closed-app alerts are not delayed by the phone',
+          ),
+          onTap: () async {
+            await state.permissions.request(AppPermission.battery);
+            await _load();
+          },
         ),
         ListTile(
           leading: const Icon(Icons.send),

@@ -294,7 +294,11 @@ class AppState extends ChangeNotifier {
           'not wake this phone.';
     }
     return 'Firebase configured: ${p.configured ? 'yes' : 'no'}\n'
-        'FCM token on this phone: ${p.tokenPresent ? 'yes' : 'no'}\n'
+        'FCM token on this phone: ${p.tokenPresent ? 'yes' : 'no'}'
+        '${p.lastTokenError != null ? '\nToken error: ${p.lastTokenError}' : ''}\n'
+        'Push supported: ${p.supported ?? 'unknown'}, '
+        'permission: ${p.authorizationStatus ?? 'unknown'}, '
+        'token attempts: ${p.tokenAttempts}\n'
         'Registered with server: '
         '${p.lastRegistrationOk == null
             ? 'not yet'

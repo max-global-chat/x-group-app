@@ -48,6 +48,75 @@ Future<void> fcmBackgroundHandler(RemoteMessage message) async {
   );
 }
 
+/// Injectable messaging surface so token logic is unit-testable
+/// with a fake (19 Dec: token silently stayed null on the user's
+/// phone — register() alone never delivered a token and any
+/// failure was swallowed).
+abstract class MessagingGateway {
+  Future<void> initialize();
+  void onBackground();
+  Future<bool> isSupported();
+  Future<String> authorizationStatus();
+  Future<void> requestPermission();
+  Future<void> register();
+  Future<String?> getToken();
+  Stream<String> get onRegistered;
+  Stream<String> get onTokenRefresh;
+  Stream<String?> get onWakeRoom;
+}
+
+class _FirebaseGateway implements MessagingGateway {
+  FirebaseMessaging get _m => FirebaseMessaging.instance;
+  @override
+  Future<void> initialize() => Firebase.initializeApp();
+  @override
+  void onBackground() =>
+      FirebaseMessaging.onBackgroundMessage(fcmBackgroundHandler);
+  @override
+  Future<bool> isSupported() => _m.isSupported();
+  @override
+  Future<String> authorizationStatus() async =>
+      (await _m.getNotificationSettings()).authorizationStatus.name;
+  @override
+  Future<void> requestPermission() async {
+    await _m.requestPermission(alert: true, badge: true, sound: true);
+  }
+
+  @override
+  Future<void> register() => _m.register();
+  @override
+  // getToken is deprecated in favour of register/onRegistered,
+  // but onRegistered does not replay an existing registration,
+  // so getToken is the reliable every-open fetch (fallback).
+  // ignore: deprecated_member_use
+  Future<String?> getToken() => _m.getToken();
+  @override
+  Stream<String> get onRegistered => _m.onRegistered;
+  @override
+  // ignore: deprecated_member_use
+  Stream<String> get onTokenRefresh => _m.onTokenRefresh;
+  @override
+  Stream<String?> get onWakeRoom {
+    late StreamController<String?> c;
+    StreamSubscription<String?>? a, b;
+    c = StreamController<String?>(
+      onListen: () {
+        a = FirebaseMessaging.onMessage
+            .map((m) => m.data['room'] as String?)
+            .listen(c.add, onError: c.addError);
+        b = FirebaseMessaging.onMessageOpenedApp
+            .map((m) => m.data['room'] as String?)
+            .listen(c.add, onError: c.addError);
+      },
+      onCancel: () async {
+        await a?.cancel();
+        await b?.cancel();
+      },
+    );
+    return c.stream;
+  }
+}
+
 class FcmPushService implements PushService {
   FcmPushService({
     required this.api,
@@ -56,7 +125,12 @@ class FcmPushService implements PushService {
     this.rooms,
     this.secret,
     this.pubkey,
-  });
+    MessagingGateway? gateway,
+    this.tokenTimeout = const Duration(seconds: 15),
+  }) : gateway = gateway ?? _FirebaseGateway();
+
+  final MessagingGateway gateway;
+  final Duration tokenTimeout;
 
   final ApiClient api;
   final String Function() deviceId;
@@ -85,6 +159,22 @@ class FcmPushService implements PushService {
   List<String> registeredRooms = const [];
   String? lastRegistrationError;
 
+  /// Exact token-fetch failure (code/message, never the token).
+  String? lastTokenError;
+  String? authorizationStatus;
+  bool? supported;
+  DateTime? lastTokenAttemptAt;
+  int tokenAttempts = 0;
+  bool _listenersAttached = false;
+
+  static String describeError(Object e) {
+    if (e is FirebaseException) {
+      return '${e.plugin}/${e.code}: ${e.message ?? ''}'.trim();
+    }
+    if (e is TimeoutException) return 'timeout: ${e.message ?? ''}'.trim();
+    return '$e';
+  }
+
   bool get configured => _configured;
 
   @override
@@ -93,51 +183,97 @@ class FcmPushService implements PushService {
       : 'Local only — add google-services.json (Firebase project) '
             'for closed-app push; see docs/FCM.md';
 
-  /// Returns true when Firebase config is present and push is live.
+  /// Returns true when Firebase config is present.
+  /// Every open: initialize, background handler FIRST, read/request
+  /// permission, register() AND getToken() with timeout —
+  /// onRegistered alone does not replay an existing registration
+  /// (root cause of token:no on v0.8), and an uncaught register()
+  /// failure previously aborted init silently. Errors are captured
+  /// for diagnostics and retried with backoff.
   Future<bool> tryInit() async {
     try {
-      await Firebase.initializeApp();
+      await gateway.initialize().timeout(tokenTimeout);
     } catch (e) {
-      // No google-services.json / GoogleService-Info.plist yet.
-      debugPrint('FCM not configured: $e');
+      lastTokenError = 'initializeApp ${describeError(e)}';
+      debugPrint('FCM not configured: $lastTokenError');
       _configured = false;
       return false;
     }
     _configured = true;
-    FirebaseMessaging.onBackgroundMessage(fcmBackgroundHandler);
-    final messaging = FirebaseMessaging.instance;
-    // Permission is asked once in the first-open flow; here we
-    // only read status so FCM never double-prompts.
-    await messaging.setForegroundNotificationPresentationOptions(
-      alert: false,
-      badge: false,
-      sound: false,
-    );
-    FirebaseMessaging.onMessage.listen((message) {
-      // Foreground: decrypt-on-device path, no FCM-displayed text.
-      unawaited(onWake(message.data['room'] as String?));
-    });
-    FirebaseMessaging.onMessageOpenedApp.listen((message) {
-      unawaited(onWake(message.data['room'] as String?));
-    });
-    // Modern registration API (firebase_messaging 17):
-    // register() + onRegistered stream (fires on refresh too).
-    messaging.onRegistered.listen((fresh) {
-      token = fresh;
-      _registeredKey = null; // force re-register with the new token
-      unawaited(refreshRegistration());
-    });
-    await messaging.register();
-    // Token may arrive via onRegistered; also try now and retry
-    // with backoff so first-open registration cannot silently fail.
-    unawaited(refreshRegistration());
-    _scheduleRetry();
+    try {
+      gateway.onBackground();
+    } catch (e) {
+      lastTokenError = 'onBackgroundMessage ${describeError(e)}';
+    }
+    if (!_listenersAttached) {
+      _listenersAttached = true;
+      gateway.onRegistered.listen(_acceptToken, onError: _tokenStreamError);
+      gateway.onTokenRefresh.listen(_acceptToken, onError: _tokenStreamError);
+      gateway.onWakeRoom.listen((room) => unawaited(onWake(room)));
+    }
+    await fetchToken();
     return true;
+  }
+
+  void _tokenStreamError(Object e) {
+    lastTokenError = 'token stream ${describeError(e)}';
+    _scheduleRetry();
+  }
+
+  void _acceptToken(String fresh) {
+    if (fresh.isEmpty) return;
+    if (fresh != token) _registeredKey = null;
+    token = fresh;
+    lastTokenError = null;
+    unawaited(refreshRegistration());
+  }
+
+  /// Fetch the token now (every open / diagnostics refresh).
+  Future<void> fetchToken() async {
+    if (!_configured) return;
+    tokenAttempts++;
+    lastTokenAttemptAt = DateTime.now();
+    try {
+      supported = await gateway.isSupported().timeout(tokenTimeout);
+      authorizationStatus = await gateway
+          .authorizationStatus()
+          .timeout(tokenTimeout);
+      if (authorizationStatus == 'notDetermined') {
+        await gateway.requestPermission().timeout(tokenTimeout);
+        authorizationStatus = await gateway
+            .authorizationStatus()
+            .timeout(tokenTimeout);
+      }
+    } catch (e) {
+      lastTokenError = 'settings ${describeError(e)}';
+    }
+    try {
+      await gateway.register().timeout(tokenTimeout);
+    } catch (e) {
+      lastTokenError = 'register ${describeError(e)}';
+    }
+    try {
+      final fetched = await gateway.getToken().timeout(tokenTimeout);
+      if (fetched != null && fetched.isNotEmpty) {
+        _acceptToken(fetched);
+        return;
+      }
+      lastTokenError ??=
+          'getToken returned null (supported=$supported, '
+          'permission=$authorizationStatus; check Google Play services)';
+    } catch (e) {
+      lastTokenError = 'getToken ${describeError(e)}';
+    }
+    if (!tokenPresent) _scheduleRetry();
   }
 
   @override
   Future<void> register() async {
-    if (!_configured) await tryInit();
+    if (!_configured) {
+      await tryInit();
+    } else {
+      await fetchToken();
+    }
     await refreshRegistration();
   }
 
@@ -152,7 +288,10 @@ class FcmPushService implements PushService {
     );
     _retryTimer = Timer(delay, () {
       _retryAttempt++;
-      unawaited(refreshRegistration());
+      unawaited(() async {
+        if (!tokenPresent) await fetchToken();
+        await refreshRegistration();
+      }());
       _scheduleRetry();
     });
   }
@@ -164,7 +303,9 @@ class FcmPushService implements PushService {
       return;
     }
     final interest = rooms?.call() ?? (rooms: <String>[], muted: <String>[]);
-    final sortedRooms = [...interest.rooms]..sort();
+    // Always register (even 0 chats): 'saved' interest + signed
+    // pubkey proof lets first-contact DMs wake this phone.
+    final sortedRooms = {...interest.rooms, 'saved'}.toList()..sort();
     final sortedMuted = [...interest.muted]..sort();
     final key = '$current|${sortedRooms.join(',')}|${sortedMuted.join(',')}';
     if (key == _registeredKey) return;
