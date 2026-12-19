@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,6 +6,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:x_group_app/data/transport/nostr_event.dart';
 import 'package:x_group_app/data/transport/nostr_transport.dart';
 import 'package:x_group_app/data/transport/transports_config.dart';
+
+Future<void> waitUntil(bool Function() condition, {int seconds = 10}) async {
+  final deadline = DateTime.now().add(Duration(seconds: seconds));
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      throw TimeoutException('condition not met in ${seconds}s');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+  }
+}
 
 void main() {
   group('transports.json merge (PWA rules)', () {
@@ -171,6 +182,7 @@ void main() {
       final transport = NostrRelayTransport(
         secret: () => secret,
         relays: ['ws://127.0.0.1:${server.port}'],
+        fetchTransports: false,
       );
       addTearDown(transport.dispose);
       final inbound = <(String, String, Map<String, dynamic>, String)>[];
@@ -178,8 +190,8 @@ void main() {
       addTearDown(sub.cancel);
 
       await transport.connect(['gc-abcdefghij']);
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-      expect(transport.connectedRelays, 1);
+      await waitUntil(() => transport.connectedRelays == 1);
+      await waitUntil(() => frames.where((f) => f[0] == 'REQ').isNotEmpty);
       expect(frames.where((f) => f[0] == 'REQ').length, 1);
 
       final ok = await transport.publishChannel('gc-abcdefghij', 'reactions', {
@@ -195,7 +207,8 @@ void main() {
       expect(event.tag('g'), 'gc-abcdefghij');
       expect(await event.verify(), isTrue);
 
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await waitUntil(() => inbound.isNotEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
       expect(inbound.length, 1); // duplicate echo collapsed
       expect(inbound.single.$2, 'reactions'); // mapped back
       expect(inbound.single.$3['emoji'], '👍');
@@ -205,13 +218,14 @@ void main() {
       final transport = NostrRelayTransport(
         secret: () => secret,
         relays: ['ws://127.0.0.1:${server.port}'],
+        fetchTransports: false,
       );
       addTearDown(transport.dispose);
       final inbound = <dynamic>[];
       final sub = transport.inbound.listen(inbound.add);
       addTearDown(sub.cancel);
       await transport.connect(['gc-abcdefghij']);
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await waitUntil(() => transport.connectedRelays == 1);
 
       final forged = await NostrEvent.sign(
         secret: List<int>.filled(32, 9),
@@ -245,10 +259,11 @@ void main() {
       final transport = NostrRelayTransport(
         secret: () => secret,
         relays: ['ws://127.0.0.1:${server.port}'],
+        fetchTransports: false,
       );
       addTearDown(transport.dispose);
       await transport.connect(['gc-abcdefghij']);
-      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await waitUntil(() => transport.connectedRelays == 1);
       final ok = await transport.publishChannel('gc-abcdefghij', 'messages', {
         'id': 'big',
         'body': 'x' * 100001,

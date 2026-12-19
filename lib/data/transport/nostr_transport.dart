@@ -133,7 +133,12 @@ class NostrRelayTransport implements NostrTransport {
     required this.secret,
     List<String>? relays,
     this.onRelaysChanged,
+    this.fetchTransports = true,
   }) : _relayUrls = relays ?? TransportsConfig.defaultRelays;
+
+  /// transports.json refresh on connect (off in tests: no real
+  /// network, no surprise extra relays).
+  final bool fetchTransports;
 
   /// Device Nostr secret (keystore-held by IdentityService).
   final List<int> Function() secret;
@@ -185,16 +190,18 @@ class NostrRelayTransport implements NostrTransport {
     // transports.json refresh in background: merged list replaces
     // the fallback, new relays connect, removed ones are left
     // alone while connected (local reality wins — PWA rule).
-    unawaited(
-      TransportsConfig.fetch().then((merged) {
-        if (merged == null || _disposed) return;
-        _relayUrls = merged.relays;
-        for (final url in _relayUrls) {
-          if (!_relays.containsKey(url)) unawaited(_connectRelay(url));
-        }
-        onRelaysChanged?.call();
-      }),
-    );
+    if (fetchTransports) {
+      unawaited(
+        TransportsConfig.fetch().then((merged) {
+          if (merged == null || _disposed) return;
+          _relayUrls = merged.relays;
+          for (final url in _relayUrls) {
+            if (!_relays.containsKey(url)) unawaited(_connectRelay(url));
+          }
+          onRelaysChanged?.call();
+        }),
+      );
+    }
     for (final url in _relayUrls) {
       unawaited(_connectRelay(url));
     }
