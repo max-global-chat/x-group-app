@@ -577,6 +577,7 @@ class Profile {
     this.username,
     this.code,
     this.photo,
+    this.bio,
   });
   final String displayName;
   final String? username;
@@ -584,6 +585,9 @@ class Profile {
 
   /// Data URL (<=30k chars, PWA shape) or null.
   final String? photo;
+
+  /// Short profile bio (<=160 chars, phase-2 onboarding).
+  final String? bio;
 }
 
 /// Poll payload, PWA wire shape (type:'poll'). Validation mirrors

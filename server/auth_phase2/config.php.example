@@ -1,0 +1,36 @@
+<?php
+/* Auth phase 2 — ADD these keys to the existing private
+ * config.php ON THE SERVER (public_html/api/config.php).
+ * Never commit real values; this file is placeholders only.
+ *
+ * - google_*_client_id: OAuth client IDs from Google Cloud
+ *   Console (docs/AUTH.md setup). Client IDs are not secret,
+ *   but the server audience allow-list lives here so only the
+ *   owner's clients are accepted. No client SECRET is needed
+ *   for ID-token verification.
+ * - smtp_*: Hostinger mailbox for verification/reset/support
+ *   mail. Create a dedicated mailbox (e.g. no-reply@ your
+ *   domain) in hPanel > Emails; host smtp.hostinger.com,
+ *   port 465 (SSL) or 587 (STARTTLS). smtp_pass is a real
+ *   secret: private config only.
+ * - admin_email: where bug-report tickets are emailed.
+ * - auth_hmac_secret: long random string (OTP/lockout HMACs).
+ * - auth_wrap_master_key: base64 of 32 random bytes, ONLY if
+ *   enabling opt-in Google recovery (docs/AUTH.md trade-off).
+ *   Generate on the server: php -r "echo base64_encode(random_bytes(32));"
+ * - app_base_url: public app origin for email links.
+ */
+return array(
+    'google_web_client_id' => 'REPLACE-WITH-WEB-CLIENT-ID.apps.googleusercontent.com',
+    'google_android_client_id' => 'REPLACE-WITH-ANDROID-CLIENT-ID.apps.googleusercontent.com',
+    'google_ios_client_id' => '',
+    'smtp_host' => 'smtp.hostinger.com',
+    'smtp_port' => 465,
+    'smtp_user' => 'no-reply@example.com',
+    'smtp_pass' => 'REPLACE-WITH-MAILBOX-PASSWORD',
+    'smtp_from' => 'no-reply@example.com',
+    'admin_email' => 'support@example.com',
+    'auth_hmac_secret' => 'REPLACE-WITH-A-LONG-RANDOM-STRING',
+    'auth_wrap_master_key' => '',
+    'app_base_url' => 'https://x-group.is-a.dev',
+);

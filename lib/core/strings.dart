@@ -71,12 +71,13 @@ class AppStrings {
             'identity comes back if you delete the app or change '
             'phones. The server cannot read the backup.';
   String get noOtp => hindi
-      ? 'कोई OTP या ईमेल नहीं आता। पासवर्ड भूल जाएँ तो सिर्फ़ '
-            'रिकवरी कोड काम करता है — वह खाता बनाते समय एक बार '
-            'दिखाया जाता है। उसे सुरक्षित रखें।'
-      : 'No OTP or email is sent. If you forget your password, '
-            'only your recovery code works — it is shown once when '
-            'you create the account. Keep it safe.';
+      ? 'फ़ोन नंबर कभी नहीं माँगा जाता। ईमेल OTP कोड से पासवर्ड रीसेट '
+            'हो सकता है, पर एन्क्रिप्टेड बैकअप सिर्फ़ रिकवरी कोड '
+            '(या चालू हो तो Google रिकवरी) से खुलता है।'
+      : 'No phone number is ever asked. An email OTP code can reset your '
+            'password, but the encrypted backup opens only with '
+            'your recovery code (or Google recovery if you turned '
+            'it on). Keep the code safe.';
   String get createSteps => hindi
       ? '1) यूज़रनेम चुनें  2) पासवर्ड बनाएँ (8+ अक्षर)  '
             '3) रिकवरी कोड सुरक्षित रखें'
@@ -86,10 +87,8 @@ class AppStrings {
       ? 'यूज़रनेम, रिकवरी कोड और नया पासवर्ड डालें। OTP नहीं आएगा। '
             'पासवर्ड और कोड दोनों खो जाएँ तो बैकअप नहीं खुलेगा — '
             'फिर नया खाता/पहचान बनानी होगी।'
-      : 'Enter your username, recovery code and a new password. '
-            'No OTP will arrive. If you lose both password and '
-            'code, the backup cannot be opened — you would start '
-            'with a new account/identity.';
+      : 'Reset by email OTP code/link, or with your recovery code. '
+            'Email reset alone cannot open the encrypted backup.';
   String usernameSaved(String u) =>
       hindi ? '@$u सुरक्षित हो गया है।' : '@$u is saved.';
   String usernamePending(String u) => hindi

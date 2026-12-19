@@ -6,10 +6,13 @@ import '../../data/database.dart';
 import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/permission_service.dart';
+import '../auth/account_screen.dart';
+import '../auth/onboarding_screen.dart';
 import '../auth/sign_in_screen.dart';
 import '../group/avatar_crop.dart';
 import '../group/group_avatar.dart';
 import '../privacy/privacy_settings_screen.dart';
+import '../help/help_screen.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key, required this.state});
@@ -53,8 +56,8 @@ class SettingsScreen extends StatelessWidget {
               ),
               subtitle: Text(
                 state.accountUsername == null
-                    ? 'Optional, no OTP — password + recovery code '
-                          'restore your identity'
+                    ? 'Optional — Google, or username/email + password. '
+                          'No phone number.'
                     : 'Tap to sign out',
               ),
               onTap: () async {
@@ -88,6 +91,31 @@ class SettingsScreen extends StatelessWidget {
                 onTap: () => _regenCode(context),
               ),
               ListTile(
+                leading: const Icon(Icons.devices),
+                title: const Text('Account, devices & email'),
+                subtitle: const Text(
+                  'Active devices, change email, Google recovery, '
+                  'deactivate, delete (7-day grace)',
+                ),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => AccountScreen(state: state),
+                  ),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.qr_code),
+                title: const Text('Profile, bio & invite link'),
+                subtitle: const Text(
+                  'Photo/avatar, bio, x-group.is-a.dev/u/username QR',
+                ),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => OnboardingScreen(state: state),
+                  ),
+                ),
+              ),
+              ListTile(
                 leading: const Icon(Icons.delete_outline),
                 title: const Text('Delete account'),
                 subtitle: const Text(
@@ -116,10 +144,11 @@ class SettingsScreen extends StatelessWidget {
               leading: const Icon(Icons.help_outline),
               title: Text(state.strings.helpFeedback),
               subtitle: const Text(
-                'x-group.is-a.dev — unlimited messages, no phone '
-                'number, no account needed.',
+                'Searchable FAQ and bug reports with ticket numbers.',
               ),
-              onTap: () => _about(context),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => HelpScreen(state: state)),
+              ),
             ),
             ListTile(
               leading: Image.asset('assets/logo.png', width: 40, height: 40),
@@ -202,7 +231,10 @@ class SettingsScreen extends StatelessWidget {
             ListTile(
               leading: const Icon(Icons.photo_camera),
               title: const Text('Change photo'),
-              subtitle: const Text(ImageTargets.profileGuidance),
+              subtitle: const Text(
+                'Square-cropped to 512×512 WebP automatically. '
+                'Up to 5 changes an hour.',
+              ),
               onTap: () async {
                 final picked = await ImagePicker().pickImage(
                   source: ImageSource.gallery,
@@ -223,11 +255,7 @@ class SettingsScreen extends StatelessWidget {
                 );
                 if (compressed == null) {
                   if (context.mounted) {
-                    _snack(
-                      context,
-                      'That file is not a photo we can read. '
-                      'Try a JPG or PNG.',
-                    );
+                    _snack(context, 'That file is not a photo we can read.');
                   }
                   return;
                 }

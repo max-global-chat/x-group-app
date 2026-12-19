@@ -40,7 +40,23 @@ String sanitizedLog(Object? value, {int maxLen = 240}) {
 /// server-adjusted time, clamped so a hostile/broken health
 /// response cannot shift us by hours.
 class ClockSkew {
-  ClockSkew({this.maxSkewMs = 5 * 60 * 1000});
+  ClockSkew({this.maxSkewMs = 60 * 60 * 1000});
+
+  /// Auth UI: warn when the phone clock is far off server time.
+  static const warnThreshold = Duration(minutes: 5);
+  factory ClockSkew.fromServerTime(int serverEpochSec, [DateTime? now]) {
+    final localMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    return ClockSkew()..observe(serverEpochSec * 1000, localMs, first: true);
+  }
+
+  Duration get offset => Duration(milliseconds: _offsetMs);
+  bool get needsWarning => offset.abs() > warnThreshold;
+  DateTime serverNow([DateTime? now]) => (now ?? DateTime.now()).add(offset);
+  String get warning =>
+      'Your phone clock looks off by '
+      '${offset.abs().inMinutes} minutes. Sign-in codes and '
+      'sessions use server time — set date & time to automatic '
+      'if sign-in keeps failing.';
   final int maxSkewMs;
   int _offsetMs = 0;
   int get offsetMs => _offsetMs;
