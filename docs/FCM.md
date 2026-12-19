@@ -1,9 +1,15 @@
 # Firebase Cloud Messaging — setup (owner, ~10 min, free)
 
-App + server code are ready (slice 8, 19 Dec 2026). Closed-app
-push goes live when the owner adds the Firebase config; until
-then the app builds/runs with local notifications only and
-diagnostics + `/api/health` (`fcm:false`) say so honestly.
+App + server code are ready (slice 8, 19 Dec 2026).
+**19 Dec 2026: Android client config installed and committed**
+— project `x-group-c57f3`, package `dev.xgroup.app`
+(`android/app/google-services.json`; client config, not a
+secret). The google-services Gradle plugin now applies in CI
+and `Firebase.initializeApp()` has its config. Closed-app push
+still needs steps 4–6 below (service-account key on the
+Hostinger server only — never in git — server deploy, and the
+closed-app phone proof); diagnostics + `/api/health`
+(`fcm:false`) say so honestly until then.
 
 ## Design (privacy)
 - Server sends **data-only** FCM messages: `{room, kind:"wake"}`.
@@ -23,11 +29,11 @@ diagnostics + `/api/health` (`fcm:false`) say so honestly.
 ## Owner steps
 1. console.firebase.google.com → Add project (free Spark plan,
    no card). Name: X Group.
-2. Add Android app: package `dev.xgroup.app`. Download
-   `google-services.json` → `android/app/google-services.json`
-   (gitignored by default; commit deliberately or inject in CI).
-   The Gradle google-services plugin applies automatically only
-   when the file exists — builds without it keep working.
+2. ~~Add Android app~~ DONE 19 Dec 2026: package
+   `dev.xgroup.app`, `google-services.json` committed at
+   `android/app/google-services.json`. The Gradle
+   google-services plugin applies automatically when the file
+   exists — builds without it keep working.
 3. (iOS later) Add iOS app, `GoogleService-Info.plist` →
    `ios/Runner/`, upload APNs key in Firebase console.
 4. Firebase console → Project settings → Service accounts →

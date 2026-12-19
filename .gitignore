@@ -44,6 +44,9 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
-# Firebase config added by owner (docs/FCM.md)
-android/app/google-services.json
+# Firebase Android client config is committed deliberately
+# (project x-group-c57f3; client config, not a secret — docs/FCM.md).
+# iOS plist and any service-account private key stay out of git.
 ios/Runner/GoogleService-Info.plist
+**/*service-account*.json
+**/fcm-service-account*.json
