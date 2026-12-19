@@ -22,6 +22,8 @@ import '../group/group_avatar.dart';
 import '../group/group_info_screen.dart';
 import 'chat_gallery_screen.dart';
 import 'attach_cards.dart';
+import '../privacy/report_dialog.dart';
+import '../../data/privacy/app_lock_service.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.state, required this.chat});
@@ -42,6 +44,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Map<String, List<EventRsvp>> _eventRsvps = const {};
   Message? _replyTo;
   int _memberCount = 0;
+  int _pendingCount = 0;
   bool _iAmAdmin = false;
   final _recorder = VoiceRecorder();
   final _player = VoicePlayer();
@@ -51,6 +54,7 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _hasMore = false;
   bool _loadingOlder = false;
   bool _initialLoaded = false;
+  bool _viewOnceNext = false;
 
   /// Live chat row (name/logo/muted/left change under us).
   Chat get _chat =>
@@ -111,6 +115,7 @@ class _ChatScreenState extends State<ChatScreen> {
         final byTs = a.createdAt.compareTo(b.createdAt);
         return byTs != 0 ? byTs : a.id.compareTo(b.id);
       });
+    final pending = await widget.state.pendingForChat(widget.chat.id);
     final reactions = await widget.state.reactions(widget.chat.id);
     final pinned = await widget.state.pinned(widget.chat.id);
     // One query for all polls (was N+1 per poll per load).
@@ -130,6 +135,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     if (!mounted) return;
     setState(() {
+      _pendingCount = pending;
       _messages = messages;
       if (!_initialLoaded) _hasMore = page.hasMore;
       _reactions = reactions;
@@ -196,66 +202,77 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _attachSheet() async {
     final choice = await showModalBottomSheet<String>(
       context: context,
-      builder: (context) => SafeArea(
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.photo),
-                title: const Text('Photo / video'),
-                subtitle: const Text(ImageTargets.mediaGuidance),
-                onTap: () => Navigator.pop(context, 'media'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.attach_file),
-                title: const Text('File'),
-                onTap: () => Navigator.pop(context, 'file'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.camera_alt),
-                title: const Text('Camera'),
-                onTap: () => Navigator.pop(context, 'camera'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.mic),
-                title: const Text('Voice note'),
-                onTap: () => Navigator.pop(context, 'mic'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.poll),
-                title: const Text('Poll'),
-                onTap: () => Navigator.pop(context, 'poll'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.checklist),
-                title: const Text('Checklist / tasks'),
-                onTap: () => Navigator.pop(context, 'checklist'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.location_on),
-                title: const Text('Location'),
-                onTap: () => Navigator.pop(context, 'location'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.emoji_emotions_outlined),
-                title: const Text('Sticker'),
-                subtitle: const Text('Recent, favourites, make your own'),
-                onTap: () => Navigator.pop(context, 'sticker'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.contact_page_outlined),
-                title: const Text('Contact'),
-                subtitle: const Text('Share an X Group contact card'),
-                onTap: () => Navigator.pop(context, 'contact'),
-              ),
-              ListTile(
-                leading: const Icon(Icons.event_outlined),
-                title: const Text('Event'),
-                subtitle: const Text('Plan something, collect RSVPs'),
-                onTap: () => Navigator.pop(context, 'event'),
-              ),
-            ],
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.timer_outlined),
+                  title: const Text('View once'),
+                  subtitle: const Text(
+                    'Photo/video can be opened once, then it disappears',
+                  ),
+                  value: _viewOnceNext,
+                  onChanged: (v) => setSheetState(() => _viewOnceNext = v),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.photo),
+                  title: const Text('Photo / video'),
+                  subtitle: const Text(ImageTargets.mediaGuidance),
+                  onTap: () => Navigator.pop(context, 'media'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.attach_file),
+                  title: const Text('File'),
+                  onTap: () => Navigator.pop(context, 'file'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.camera_alt),
+                  title: const Text('Camera'),
+                  onTap: () => Navigator.pop(context, 'camera'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.mic),
+                  title: const Text('Voice note'),
+                  onTap: () => Navigator.pop(context, 'mic'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.poll),
+                  title: const Text('Poll'),
+                  onTap: () => Navigator.pop(context, 'poll'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.checklist),
+                  title: const Text('Checklist / tasks'),
+                  onTap: () => Navigator.pop(context, 'checklist'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.location_on),
+                  title: const Text('Location'),
+                  onTap: () => Navigator.pop(context, 'location'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.emoji_emotions_outlined),
+                  title: const Text('Sticker'),
+                  subtitle: const Text('Recent, favourites, make your own'),
+                  onTap: () => Navigator.pop(context, 'sticker'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.contact_page_outlined),
+                  title: const Text('Contact'),
+                  subtitle: const Text('Share an X Group contact card'),
+                  onTap: () => Navigator.pop(context, 'contact'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.event_outlined),
+                  title: const Text('Event'),
+                  subtitle: const Text('Plan something, collect RSVPs'),
+                  onTap: () => Navigator.pop(context, 'event'),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -267,7 +284,9 @@ class _ChatScreenState extends State<ChatScreen> {
         await perms.request(AppPermission.photos);
         await perms.request(AppPermission.videos);
         final picked = await ImagePicker().pickMedia();
-        if (picked != null) await _sendPicked(picked.path, picked.name);
+        if (picked != null) {
+          await _sendPicked(picked.path, picked.name, viewOnce: _viewOnceNext);
+        }
       case 'file':
         final result = await FilePicker.platform.pickFiles();
         final f = result?.files.single;
@@ -280,7 +299,9 @@ class _ChatScreenState extends State<ChatScreen> {
           return;
         }
         final shot = await ImagePicker().pickImage(source: ImageSource.camera);
-        if (shot != null) await _sendPicked(shot.path, shot.name);
+        if (shot != null) {
+          await _sendPicked(shot.path, shot.name, viewOnce: _viewOnceNext);
+        }
       case 'poll':
         await _createPoll();
       case 'checklist':
@@ -824,6 +845,83 @@ class _ChatScreenState extends State<ChatScreen> {
               'Compare it with the other person to be sure you are '
               'talking to the right device.',
             ),
+            const Divider(),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.timer_outlined),
+              title: const Text('Disappearing messages'),
+              subtitle: Text(
+                GroupMetaProtocol.disappearLabel(_chat.disappearMs),
+              ),
+              onTap: () async {
+                Navigator.pop(context);
+                await _disappearSheet();
+              },
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(_chat.lockedChat ? Icons.lock_open : Icons.lock),
+              title: Text(_chat.lockedChat ? 'Unlock chat' : 'Lock chat'),
+              onTap: () async {
+                Navigator.pop(context);
+                try {
+                  await widget.state.setChatLocked(_chat, !_chat.lockedChat);
+                } on StateError catch (e) {
+                  _snack(e.message);
+                }
+                await _load();
+              },
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Media visibility'),
+              subtitle: Text(switch (_chat.mediaVisibility) {
+                'show' => 'Show in gallery',
+                'hide' => 'Keep only in X Group',
+                _ => 'Use app default',
+              }),
+              onTap: () async {
+                Navigator.pop(context);
+                await _mediaSettingsSheet();
+              },
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.download_outlined),
+              title: const Text('Auto-download media'),
+              subtitle: Text(switch (_chat.autoDownload) {
+                'always' => 'Always',
+                'never' => 'Never — tap to download',
+                _ => 'Use app default',
+              }),
+              onTap: () async {
+                Navigator.pop(context);
+                await _mediaSettingsSheet();
+              },
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.block),
+              title: Text(
+                widget.state.isBlockedChat(_chat) ? 'Unblock' : 'Block',
+              ),
+              onTap: () async {
+                Navigator.pop(context);
+                await confirmBlock(context, widget.state, _chat);
+                await _load();
+              },
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.report_outlined),
+              title: const Text('Report'),
+              onTap: () async {
+                Navigator.pop(context);
+                await showReportDialog(context, widget.state, chat: _chat);
+                await _load();
+              },
+            ),
           ],
         ),
         actions: [
@@ -844,7 +942,110 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Future<void> _sendPicked(String path, String name) async {
+  Future<void> _mediaSettingsSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const ListTile(title: Text('Media in this chat')),
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 16),
+                child: Text('Gallery visibility'),
+              ),
+              RadioGroup<String>(
+                groupValue: _chat.mediaVisibility,
+                onChanged: (v) async {
+                  await widget.state.setMediaVisibility(_chat, v!);
+                  setSheetState(() {});
+                  await _load();
+                },
+                child: Column(
+                  children: [
+                    for (final (value, label) in const [
+                      ('default', 'Use app default'),
+                      ('show', 'Show in gallery'),
+                      ('hide', 'Keep only in X Group'),
+                    ])
+                      RadioListTile<String>(value: value, title: Text(label)),
+                  ],
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 16),
+                child: Text('Auto-download'),
+              ),
+              RadioGroup<String>(
+                groupValue: _chat.autoDownload,
+                onChanged: (v) async {
+                  await widget.state.setChatAutoDownload(_chat, v!);
+                  setSheetState(() {});
+                  await _load();
+                },
+                child: Column(
+                  children: [
+                    for (final (value, label) in const [
+                      ('default', 'Use app default'),
+                      ('always', 'Always'),
+                      ('never', 'Never — tap to download'),
+                    ])
+                      RadioListTile<String>(value: value, title: Text(label)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await _load();
+  }
+
+  Future<void> _disappearSheet() async {
+    final choice = await showModalBottomSheet<int>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text('Disappearing messages'),
+              subtitle: Text(
+                'New messages disappear after the timer. '
+                'Older messages stay.',
+              ),
+            ),
+            for (final ms in GroupMetaProtocol.disappearValues)
+              ListTile(
+                title: Text(GroupMetaProtocol.disappearLabel(ms)),
+                trailing: _chat.disappearMs == ms
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () => Navigator.pop(context, ms),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || choice == _chat.disappearMs) return;
+    await widget.state.setDmDisappear(_chat, choice);
+    _snack(
+      choice == 0
+          ? 'Disappearing messages off.'
+          : 'New messages will disappear after '
+                '${GroupMetaProtocol.disappearLabel(choice)}.',
+    );
+    await _load();
+  }
+
+  Future<void> _sendPicked(
+    String path,
+    String name, {
+    bool viewOnce = false,
+  }) async {
     var file = File(path);
     var sendName = name;
     // Photos: auto-resize/compress like WhatsApp, show size.
@@ -870,15 +1071,26 @@ class _ChatScreenState extends State<ChatScreen> {
     final size = await file.length();
     path = file.path;
     name = sendName;
-    await widget.state.sendAttachment(
-      widget.chat,
-      sourcePath: path,
-      fileName: name,
-      mimeType: lookupMimeType(name),
-      size: size,
-      caption: _composer.text.trim(),
-      replyTo: _replyTo,
-    );
+    try {
+      await widget.state.sendAttachment(
+        widget.chat,
+        sourcePath: path,
+        fileName: name,
+        mimeType: lookupMimeType(name),
+        size: size,
+        caption: _composer.text.trim(),
+        replyTo: _replyTo,
+        viewOnce: viewOnce,
+      );
+    } on ArgumentError catch (e) {
+      _snack(e.message.toString());
+      return;
+    } on StateError catch (e) {
+      _snack(e.message);
+      return;
+    } finally {
+      if (mounted) setState(() => _viewOnceNext = false);
+    }
     _composer.clear();
     setState(() => _replyTo = null);
     await _load();
@@ -891,6 +1103,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _mediaBubble(Message m) {
+    if (m.viewOnce) return _viewOnceBubble(m);
     if (!m.hasMedia) return const SizedBox.shrink();
     if (m.isSticker) {
       if (m.mediaOnDevice) {
@@ -1033,6 +1246,28 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  Widget _viewOnceBubble(Message m) {
+    final opened = m.viewOnceOpened;
+    final label = m.mine
+        ? opened
+              ? 'View once · opened'
+              : 'View once · sent'
+        : opened
+        ? 'View once · opened'
+        : 'View once ${m.isImage ? 'photo' : 'video'} · tap to view';
+    return InkWell(
+      onTap: m.mine || opened ? null : () => _openViewOnce(m),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(opened ? Icons.timer_off_outlined : Icons.timer_outlined),
+          const SizedBox(width: 8),
+          Flexible(child: Text(label)),
+        ],
+      ),
+    );
+  }
+
   /// Tick ladder: clock pending/sending, ! failed (tap retry),
   /// one tick sent, double delivered, double blue read/played.
   Widget _ticks(Message m) {
@@ -1056,6 +1291,71 @@ class _ChatScreenState extends State<ChatScreen> {
       onTap: m.status.isQueued ? () => widget.state.retryMessage(m) : null,
       child: Icon(icon, size: 15, color: color, semanticLabel: label),
     );
+  }
+
+  Future<void> _openViewOnce(Message m) async {
+    var message = m;
+    if (!message.mediaOnDevice) {
+      final ok = await widget.state.downloadMedia(message);
+      if (!ok) {
+        _snack('Download failed — will retry.');
+        return;
+      }
+      await _load();
+      message = _messages.where((x) => x.id == m.id).firstOrNull ?? message;
+      if (!message.mediaOnDevice) return;
+    }
+    if (!mounted) return;
+    // Screenshot/recents protection while it is on screen.
+    await SecureWindow.setSecure(true);
+    if (!mounted) return;
+    try {
+      if (message.isImage) {
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) => Dialog.fullscreen(
+            backgroundColor: Colors.black,
+            child: Stack(
+              children: [
+                Center(
+                  child: Image.file(
+                    File(message.mediaPath!),
+                    fit: BoxFit.contain,
+                  ),
+                ),
+                if (message.body.isNotEmpty)
+                  Positioned(
+                    left: 16,
+                    right: 16,
+                    bottom: 32,
+                    child: Text(
+                      message.body,
+                      style: const TextStyle(color: Colors.white),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                Positioned(
+                  top: 8,
+                  right: 8,
+                  child: IconButton(
+                    icon: const Icon(Icons.close, color: Colors.white),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      } else {
+        await OpenFilex.open(message.mediaPath!);
+      }
+    } finally {
+      await SecureWindow.setSecure(widget.state.appLock.enabled);
+      // Burn this copy + opened receipt to the sender.
+      await widget.state.consumeViewOnce(message);
+      await _load();
+    }
   }
 
   Future<void> _startRecording({bool lock = false}) async {
@@ -1353,6 +1653,12 @@ class _ChatScreenState extends State<ChatScreen> {
                 title: const Text('Delete for me'),
                 onTap: () => Navigator.pop(context, 'me'),
               ),
+              if (!message.mine && !message.deleted)
+                ListTile(
+                  leading: const Icon(Icons.report_outlined),
+                  title: const Text('Report'),
+                  onTap: () => Navigator.pop(context, 'report'),
+                ),
             ],
           ),
         ),
@@ -1383,6 +1689,13 @@ class _ChatScreenState extends State<ChatScreen> {
         _snack('Sticker added to favourites.');
       } else if (choice == 'me') {
         await widget.state.deleteMessageForMe(message);
+      } else if (choice == 'report') {
+        await showReportDialog(
+          context,
+          widget.state,
+          chat: _chat,
+          message: message,
+        );
       }
     } on StateError catch (e) {
       _snack(e.message);
@@ -1495,7 +1808,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   ],
                 ),
               ),
-              if (_chat.kind == ChatKind.group && _chat.disappearMs > 0)
+              if (_chat.disappearMs > 0)
                 const Icon(Icons.timer, size: 18, color: Colors.white70),
             ],
           ),
@@ -1503,7 +1816,41 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
-          if (_chat.left)
+          if (_pendingCount > 0)
+            MaterialBanner(
+              leading: const Icon(Icons.schedule_send),
+              content: Text(
+                '$_pendingCount message${_pendingCount == 1 ? '' : 's'} '
+                'waiting to send. They retry automatically — '
+                'check your connection if this stays.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () async {
+                    await widget.state.retryOutbox();
+                    await _load();
+                  },
+                  child: const Text('Retry now'),
+                ),
+              ],
+            ),
+          if (widget.state.isBlockedChat(_chat))
+            MaterialBanner(
+              content: const Text(
+                'You blocked this person. They cannot message '
+                'you and are not told.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () async {
+                    await confirmBlock(context, widget.state, _chat);
+                    await _load();
+                  },
+                  child: const Text('Unblock'),
+                ),
+              ],
+            )
+          else if (_chat.left)
             const MaterialBanner(
               content: Text(
                 'You left this group. You will not receive new '
@@ -1818,6 +2165,7 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             )
           else if (!_chat.left &&
+              !widget.state.isBlockedChat(_chat) &&
               _chat.joinState != 'waiting' &&
               _chat.joinState != 'declined' &&
               _chat.joinState != 'removed' &&

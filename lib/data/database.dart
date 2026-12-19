@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import 'group_meta.dart';
+import 'privacy/privacy_database.dart';
 import 'models.dart';
 
 /// Local-first SQLite store. Chats/messages live on the phone until the
@@ -123,6 +124,23 @@ class AppDatabase {
           await addColumn('messages', 'contact_json TEXT');
           await addColumn('messages', 'event_json TEXT');
           await _createCardTables(db);
+          // Privacy/Status (worker6): locked/blocked chats,
+          // view-once + receipts on messages, own tables.
+          await addColumn('chats', 'locked_chat INTEGER NOT NULL DEFAULT 0');
+          await addColumn('chats', 'blocked INTEGER NOT NULL DEFAULT 0');
+          await addColumn(
+            'chats',
+            "auto_download TEXT NOT NULL DEFAULT 'default'",
+          );
+          for (final col in [
+            'view_once INTEGER NOT NULL DEFAULT 0',
+            'view_once_opened INTEGER NOT NULL DEFAULT 0',
+            'delivered_at INTEGER',
+            'read_at INTEGER',
+          ]) {
+            await addColumn('messages', col);
+          }
+          await createPrivacyTables(db);
         }
         if (oldVersion < 6) {
           for (final col in [
@@ -175,7 +193,10 @@ class AppDatabase {
             media_visibility TEXT NOT NULL DEFAULT 'default',
             auto_download TEXT NOT NULL DEFAULT 'default',
             left_group INTEGER NOT NULL DEFAULT 0,
-            join_state TEXT NOT NULL DEFAULT 'joined')''');
+            join_state TEXT NOT NULL DEFAULT 'joined',
+            locked_chat INTEGER NOT NULL DEFAULT 0,
+            blocked INTEGER NOT NULL DEFAULT 0,
+            auto_download TEXT NOT NULL DEFAULT 'default')''');
         batch.execute('''
           CREATE TABLE messages(
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -194,7 +215,10 @@ class AppDatabase {
             media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT,
             poll_json TEXT, thumb_path TEXT, media_chunks TEXT,
             sticker INTEGER NOT NULL DEFAULT 0,
-            contact_json TEXT, event_json TEXT)''');
+            contact_json TEXT, event_json TEXT,
+            view_once INTEGER NOT NULL DEFAULT 0,
+            view_once_opened INTEGER NOT NULL DEFAULT 0,
+            delivered_at INTEGER, read_at INTEGER)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -219,6 +243,7 @@ class AppDatabase {
         await _createMediaSyncTables(db);
         await _createCardTables(db);
         await _createHeldTable(db);
+        await createPrivacyTables(db);
       },
     );
     return AppDatabase(db);
@@ -880,6 +905,7 @@ class AppDatabase {
           'contact_json': null,
           'event_json': null,
           'poll_json': null,
+          'view_once_opened': 1,
         },
         where: 'id = ?',
         whereArgs: [messageId],
@@ -928,6 +954,7 @@ class AppDatabase {
         'media_transfers',
         'event_rsvps',
         'held_messages',
+        'reports',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -1574,6 +1601,7 @@ extension AppDatabaseE2ee on AppDatabase {
           'reply_to_sender': message.replyToSender,
           'reply_to_snippet': message.replyToSnippet,
           'duration_ms': message.durationMs,
+          'view_once': message.viewOnce ? 1 : 0,
           'poll_json': message.poll == null
               ? null
               : jsonEncode(message.poll!.toJson()),
@@ -1680,10 +1708,31 @@ extension AppDatabaseMediaSync on AppDatabase {
         : MessageStatus.read;
     final msg = await messageById(r.messageId);
     if (msg == null || !msg.mine) return null;
-    if (target.rank <= msg.status.rank) return null;
+    if (target.rank <= msg.status.rank) {
+      // Tick already there; still stamp first delivered/read time.
+      await _db.update(
+        'messages',
+        {
+          if (r.kind == 'delivered' && msg.deliveredAt == null)
+            'delivered_at': r.ts,
+          if (r.kind != 'delivered' && msg.readAt == null) 'read_at': r.ts,
+        },
+        where: 'id = ?',
+        whereArgs: [r.messageId],
+      );
+      return null;
+    }
     await _db.update(
       'messages',
-      {'status': target.name},
+      {
+        'status': target.name,
+        if (r.kind == 'delivered' && msg.deliveredAt == null)
+          'delivered_at': r.ts,
+        if (r.kind != 'delivered') ...{
+          'read_at': r.ts,
+          if (msg.deliveredAt == null) 'delivered_at': r.ts,
+        },
+      },
       where: 'id = ?',
       whereArgs: [r.messageId],
     );

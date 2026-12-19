@@ -47,6 +47,8 @@ class Chat {
     this.autoDownload = 'default',
     this.left = false,
     this.joinState = 'joined',
+    this.lockedChat = false,
+    this.blocked = false,
   });
 
   final String id;
@@ -76,6 +78,13 @@ class Chat {
   final bool left;
   final String joinState;
 
+  /// Locked-chats folder (this device only): hidden from the
+  /// main list + search, generic notifications, PIN/biometric
+  /// to open the folder. [blocked] mirrors blocked_people for a
+  /// DM peer so send/receive gates are one row read.
+  final bool lockedChat;
+  final bool blocked;
+
   Map<String, Object?> toMap() => {
     'id': id,
     'kind': kind.name,
@@ -97,6 +106,8 @@ class Chat {
     'auto_download': autoDownload,
     'left_group': left ? 1 : 0,
     'join_state': joinState,
+    'locked_chat': lockedChat ? 1 : 0,
+    'blocked': blocked ? 1 : 0,
   };
 
   factory Chat.fromMap(Map<String, Object?> m) => Chat(
@@ -120,6 +131,8 @@ class Chat {
     autoDownload: (m['auto_download'] as String?) ?? 'default',
     left: ((m['left_group'] as int?) ?? 0) == 1,
     joinState: (m['join_state'] as String?) ?? 'joined',
+    lockedChat: ((m['locked_chat'] as int?) ?? 0) == 1,
+    blocked: ((m['blocked'] as int?) ?? 0) == 1,
   );
 
   Chat copyWith({
@@ -140,6 +153,8 @@ class Chat {
     String? autoDownload,
     bool? left,
     String? joinState,
+    bool? lockedChat,
+    bool? blocked,
   }) => Chat(
     id: id,
     kind: kind,
@@ -161,6 +176,8 @@ class Chat {
     autoDownload: autoDownload ?? this.autoDownload,
     left: left ?? this.left,
     joinState: joinState ?? this.joinState,
+    lockedChat: lockedChat ?? this.lockedChat,
+    blocked: blocked ?? this.blocked,
   );
 }
 
@@ -206,6 +223,10 @@ class Message {
     this.isSticker = false,
     this.contact,
     this.event,
+    this.viewOnce = false,
+    this.viewOnceOpened = false,
+    this.deliveredAt,
+    this.readAt,
   });
 
   final String id; // client UUID = idempotency key
@@ -278,6 +299,20 @@ class Message {
   /// Signal envelope; cleared with the delivery copy on download.
   final String? mediaChunks;
   final PollData? poll;
+
+  /// View-once media: receiver may open it once, then the copy
+  /// on their phone is scrubbed; the sender's copy is scrubbed
+  /// once delivery is confirmed and [viewOnceOpened] flips when
+  /// the receiver's opened-receipt arrives. Honest limit: a
+  /// modified client / another camera can still capture it.
+  final bool viewOnce;
+  final bool viewOnceOpened;
+
+  /// Receipts for MY messages (null = not yet / receipts off on
+  /// the other side). Group receipts keep the latest reporter;
+  /// per-person detail lives in receipts.
+  final int? deliveredAt;
+  final int? readAt;
   bool get isPoll => poll != null;
 
   /// Sticker: media image rendered large/transparent (web
@@ -340,6 +375,10 @@ class Message {
     'sticker': isSticker ? 1 : 0,
     'contact_json': contact == null ? null : jsonEncode(contact!.toJson()),
     'event_json': event == null ? null : jsonEncode(event!.toJson()),
+    'view_once': viewOnce ? 1 : 0,
+    'view_once_opened': viewOnceOpened ? 1 : 0,
+    'delivered_at': deliveredAt,
+    'read_at': readAt,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -390,6 +429,10 @@ class Message {
     isSticker: ((m['sticker'] as int?) ?? 0) == 1,
     contact: ContactCard.fromStored(m['contact_json'] as String?),
     event: EventData.fromStored(m['event_json'] as String?),
+    viewOnce: ((m['view_once'] as int?) ?? 0) == 1,
+    viewOnceOpened: ((m['view_once_opened'] as int?) ?? 0) == 1,
+    deliveredAt: m['delivered_at'] as int?,
+    readAt: m['read_at'] as int?,
   );
 
   Message copyWith({
@@ -408,6 +451,9 @@ class Message {
     PollData? poll,
     String? sender,
     EventData? event,
+    bool? viewOnceOpened,
+    int? deliveredAt,
+    int? readAt,
   }) => Message(
     id: id,
     chatId: chatId,
@@ -449,6 +495,10 @@ class Message {
     isSticker: isSticker,
     contact: contact,
     event: event ?? this.event,
+    viewOnce: viewOnce,
+    viewOnceOpened: viewOnceOpened ?? this.viewOnceOpened,
+    deliveredAt: deliveredAt ?? this.deliveredAt,
+    readAt: readAt ?? this.readAt,
   );
 }
 

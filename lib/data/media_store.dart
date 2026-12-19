@@ -128,6 +128,14 @@ class MediaStore {
     return freed;
   }
 
+  /// Delete one on-device media file (view-once scrub, status
+  /// expiry). Missing file is fine.
+  Future<void> deleteFile(String path) async {
+    try {
+      await File(path).delete();
+    } catch (_) {}
+  }
+
   static String formatBytes(int bytes) {
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';

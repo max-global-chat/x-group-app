@@ -18,6 +18,7 @@ import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
 import '../home/home_screen.dart';
+import '../privacy/report_dialog.dart';
 import '../search/search_screen.dart';
 import 'avatar_crop.dart';
 import 'group_avatar.dart';
@@ -1826,31 +1827,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   Future<void> _reportDialog(GroupInfoData data) async {
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Report group'),
-        content: const Text(
-          'X Group has no central moderation server, so there is '
-          'no one to send a report to. Leaving the group stops '
-          'its messages reaching this phone, and deleting it '
-          'removes it completely.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () {
-              Navigator.pop(context);
-              unawaited(_confirmLeave(data));
-            },
-            child: const Text('Leave group'),
-          ),
-        ],
-      ),
-    );
+    // Real report: saved on-device, sent E2EE to group admins,
+    // optional block of a member happens via message report.
+    final filed = await showReportDialog(context, state, chat: data.chat);
+    if (filed && mounted) {
+      final leave = await _confirm(
+        'Leave this group too?',
+        'Leaving stops its messages reaching this phone.',
+        'Leave group',
+      );
+      if (leave) await _confirmLeave(data);
+    }
   }
 
   Future<bool> _confirm(String title, String body, String action) async {
@@ -2037,6 +2024,43 @@ class _MediaTabState extends State<_MediaTab> {
             _ => 'Use the app default',
           }),
           onTap: () => _mediaVisibilitySheet(chat),
+        ),
+        ListTile(
+          leading: const Icon(Icons.download_outlined),
+          title: const Text('Auto-download media'),
+          subtitle: Text(switch (chat.autoDownload) {
+            'always' => 'Always',
+            'never' => 'Never — tap to download',
+            _ => 'Use the app default',
+          }),
+          onTap: () async {
+            final choice = await showModalBottomSheet<String>(
+              context: context,
+              builder: (context) => SafeArea(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final (value, label) in const [
+                      ('default', 'Use app default'),
+                      ('always', 'Always'),
+                      ('never', 'Never — tap to download'),
+                    ])
+                      ListTile(
+                        title: Text(label),
+                        trailing: chat.autoDownload == value
+                            ? const Icon(Icons.check)
+                            : null,
+                        onTap: () => Navigator.pop(context, value),
+                      ),
+                  ],
+                ),
+              ),
+            );
+            if (choice != null) {
+              await widget.state.setChatAutoDownload(chat, choice);
+              await widget.onChanged();
+            }
+          },
         ),
         ListTile(
           leading: const Icon(Icons.lock),

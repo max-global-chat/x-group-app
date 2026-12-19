@@ -4,6 +4,8 @@ import '../../app/app_state.dart';
 import '../../data/models.dart';
 import '../chat/chat_screen.dart';
 import '../group/group_avatar.dart';
+import '../privacy/lock_screen.dart';
+import '../privacy/report_dialog.dart';
 
 String _timeLabel(int ms) {
   if (ms == 0) return '';
@@ -24,19 +26,27 @@ class HomeScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final chats = state.chats;
+    // Locked chats live in their folder, never in this list.
+    final chats = state.visibleChats;
+    final lockedCount = state.lockedChats.length;
     final strings = state.strings;
-    if (chats.isEmpty) {
+    if (chats.isEmpty && lockedCount == 0) {
       return Center(child: Text(strings.noChats));
     }
     return ListView.builder(
-      // Fixed row height + modest cache: smooth scroll on
-      // low-end phones with hundreds of chats.
-      itemExtent: 72,
       cacheExtent: 720,
-      itemCount: chats.length,
+      itemCount: chats.length + (lockedCount > 0 ? 1 : 0),
       itemBuilder: (context, i) {
-        final chat = chats[i];
+        if (lockedCount > 0 && i == 0) {
+          return ListTile(
+            minTileHeight: 56,
+            leading: const Icon(Icons.lock),
+            title: const Text('Locked chats'),
+            trailing: Badge(label: Text('$lockedCount')),
+            onTap: () => openLockedChats(context, state, onOpenChat),
+          );
+        }
+        final chat = chats[i - (lockedCount > 0 ? 1 : 0)];
         return Semantics(
           button: true,
           label:
@@ -141,6 +151,7 @@ class HomeScreen extends StatelessWidget {
               ],
             ),
             onTap: () => onOpenChat(chat),
+            onLongPress: () => _chatMenu(context, state, chat),
           ),
         );
       },
@@ -159,4 +170,138 @@ Future<void> openChat(BuildContext context, AppState state, Chat chat) async {
     ),
   );
   await state.reloadChats();
+}
+
+/// Long-press chat menu: lock/unlock, mute, favourite, block.
+Future<void> _chatMenu(BuildContext context, AppState state, Chat chat) async {
+  final choice = await showModalBottomSheet<String>(
+    context: context,
+    builder: (context) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(title: Text(chat.title)),
+          ListTile(
+            leading: Icon(chat.lockedChat ? Icons.lock_open : Icons.lock),
+            title: Text(chat.lockedChat ? 'Unlock chat' : 'Lock chat'),
+            subtitle: const Text('Hidden behind your PIN'),
+            onTap: () => Navigator.pop(context, 'lock'),
+          ),
+          ListTile(
+            leading: Icon(chat.muted ? Icons.volume_up : Icons.volume_off),
+            title: Text(chat.muted ? 'Unmute' : 'Mute'),
+            onTap: () => Navigator.pop(context, 'mute'),
+          ),
+          ListTile(
+            leading: Icon(chat.favorite ? Icons.star : Icons.star_border),
+            title: Text(chat.favorite ? 'Unfavourite' : 'Favourite'),
+            onTap: () => Navigator.pop(context, 'fav'),
+          ),
+          if (chat.kind == ChatKind.dm)
+            ListTile(
+              leading: const Icon(Icons.block),
+              title: Text(state.isBlockedChat(chat) ? 'Unblock' : 'Block'),
+              onTap: () => Navigator.pop(context, 'block'),
+            ),
+        ],
+      ),
+    ),
+  );
+  if (choice == null || !context.mounted) return;
+  try {
+    switch (choice) {
+      case 'lock':
+        await state.setChatLocked(chat, !chat.lockedChat);
+      case 'mute':
+        await state.setChatMuted(chat, !chat.muted);
+      case 'fav':
+        await state.setChatFavorite(chat, !chat.favorite);
+      case 'block':
+        await confirmBlock(context, state, chat);
+    }
+  } on StateError catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.message)));
+    }
+  }
+}
+
+/// Locked-chats folder: PIN/biometric (plus two-step when on)
+/// before any locked chat title is shown.
+Future<void> openLockedChats(
+  BuildContext context,
+  AppState state,
+  void Function(Chat) onOpenChat,
+) async {
+  if (!state.appLock.hasPin) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Set an app PIN first (Settings > Privacy).'),
+      ),
+    );
+    return;
+  }
+  final ok = await confirmWithPin(
+    context,
+    state,
+    title: 'Locked chats',
+    requireTwoStep: true,
+  );
+  if (!ok || !context.mounted) return;
+  await Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => _LockedChatsScreen(state: state, onOpenChat: onOpenChat),
+    ),
+  );
+}
+
+class _LockedChatsScreen extends StatelessWidget {
+  const _LockedChatsScreen({required this.state, required this.onOpenChat});
+  final AppState state;
+  final void Function(Chat) onOpenChat;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Locked chats')),
+      body: AnimatedBuilder(
+        animation: state,
+        builder: (context, _) {
+          final chats = state.lockedChats;
+          if (chats.isEmpty) {
+            return const Center(child: Text('No locked chats.'));
+          }
+          return ListView.builder(
+            itemCount: chats.length,
+            itemBuilder: (context, i) {
+              final chat = chats[i];
+              return ListTile(
+                minTileHeight: 72,
+                leading: chat.kind == ChatKind.saved
+                    ? const CircleAvatar(child: Icon(Icons.bookmark))
+                    : GroupAvatar(
+                        name: chat.title,
+                        logo: chat.logo,
+                        radius: 26,
+                      ),
+                title: Text(chat.title),
+                subtitle: Text(
+                  chat.lastMessage.isEmpty ? '' : chat.lastMessage,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: chat.unread > 0
+                    ? Badge(label: Text('${chat.unread}'))
+                    : const Icon(Icons.lock, size: 16),
+                onTap: () => onOpenChat(chat),
+                onLongPress: () => _chatMenu(context, state, chat),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
 }
