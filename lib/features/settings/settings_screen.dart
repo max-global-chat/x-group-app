@@ -3,6 +3,9 @@ import 'package:image_picker/image_picker.dart';
 
 import '../../app/app_state.dart';
 import '../../data/database.dart';
+import '../../data/device_first.dart';
+import '../admin/admin_screen.dart';
+import '../explore/explore_screen.dart';
 import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/permission_service.dart';
@@ -130,6 +133,32 @@ class SettingsScreen extends StatelessWidget {
             _PrivacySection(state: state),
             _PermissionsSection(state: state),
             _StorageSection(state: state),
+            ListTile(
+              leading: const Icon(Icons.explore),
+              title: const Text('Explore groups'),
+              subtitle: const Text(
+                'Public groups by category. Private groups '
+                'never appear here.',
+              ),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ExploreScreen(state: state),
+                ),
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.admin_panel_settings),
+              title: const Text('Owner dashboard'),
+              subtitle: const Text(
+                'Super Admin only. Counts and metadata — '
+                'encrypted messages cannot be read here.',
+              ),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => AdminScreen(state: state),
+                ),
+              ),
+            ),
             _DiagnosticsSection(state: state),
             const ListTile(
               leading: Icon(Icons.lock),
@@ -550,6 +579,43 @@ class _StorageSectionState extends State<_StorageSection> {
             await state.setAutoDownloadMedia(v);
           },
         ),
+        SwitchListTile(
+          title: const Text('Save to gallery'),
+          subtitle: const Text(
+            'Photos, audio and video also save to the '
+            '"X Group" album. Off keeps them only inside '
+            'the app (private storage).',
+          ),
+          value: state.deviceFirst.saveToGallery,
+          onChanged: (v) => state.setSaveToGallery(v),
+        ),
+        const ListTile(
+          title: Text('Auto-download by network'),
+          subtitle: Text(
+            'Chats live on your phone. The server only relays '
+            'encrypted messages, then deletes its copy once '
+            'your phone has them.',
+          ),
+        ),
+        for (final network in [NetworkKind.wifi, NetworkKind.mobile]) ...[
+          ListTile(
+            title: Text(
+              network == NetworkKind.wifi ? 'On Wi-Fi' : 'On mobile data',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+          for (final kind in MediaKind.values)
+            SwitchListTile(
+              title: Text(switch (kind) {
+                MediaKind.photo => 'Photos',
+                MediaKind.audio => 'Audio',
+                MediaKind.video => 'Video',
+                MediaKind.document => 'Documents',
+              }),
+              value: state.deviceFirst.shouldAutoDownload(kind, network),
+              onChanged: (v) => state.setAutoDownloadCell(network, kind, v),
+            ),
+        ],
         for (final r in _rows)
           ListTile(
             title: Text(_titles[r.chatId] ?? r.chatId),

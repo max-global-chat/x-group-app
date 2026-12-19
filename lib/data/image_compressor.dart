@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:image/image.dart' as img;
 
+import 'device_first.dart';
+
 /// WhatsApp-style image sizing: the user picks ANY photo; the app
 /// resizes + compresses it automatically to the target below and
 /// tells them the resulting size. Nothing is rejected for being
@@ -24,6 +26,10 @@ abstract final class ImageTargets {
 
   /// Chat photo: readable but light on data/storage.
   static const media = ImageTarget(maxDimension: 1600, maxBytes: 900000);
+
+  /// 4G/3G adaptive WebP caps (see AdaptiveQuality).
+  static ImageTarget adaptive(AdaptiveQuality q) =>
+      ImageTarget(maxDimension: q.maxDimension, maxBytes: q.maxBytes);
   static const mediaGuidance =
       'Photos are resized to at most 1600px and ~900 KB before '
       'sending, like WhatsApp. Files are sent as-is.';
@@ -41,14 +47,16 @@ class CompressedImage {
     required this.width,
     required this.height,
     required this.originalBytes,
-    this.mime = 'image/jpeg',
+    this.mimeType = 'image/jpeg',
   });
   final Uint8List bytes;
   final int width;
   final int height;
   final int originalBytes;
-  final String mime;
-  String get dataUrl => 'data:$mime;base64,${base64Encode(bytes)}';
+  final String mimeType;
+  String get mime => mimeType;
+  bool get isWebP => mimeType == 'image/webp';
+  String get dataUrl => 'data:$mimeType;base64,${base64Encode(bytes)}';
   String get sizeLabel => formatSize(bytes.length);
   static String formatSize(int bytes) => bytes < 1024
       ? '$bytes B'
@@ -97,6 +105,61 @@ abstract final class ImageCompressor {
       width: image.width,
       height: image.height,
       originalBytes: input.length,
+    );
+  }
+
+  /// WebP compression with a hard byte cap (adaptive 4G/3G):
+  /// quality steps down, then dimensions, until it fits. Falls
+  /// back to JPEG only if WebP encoding itself fails.
+  static CompressedImage? compressWebP(
+    List<int> input,
+    AdaptiveQuality quality,
+  ) {
+    final decoded = img.decodeImage(Uint8List.fromList(input));
+    if (decoded == null) return null;
+    var image = img.bakeOrientation(decoded);
+    var dimension = quality.maxDimension;
+    for (var round = 0; round < 6; round++) {
+      final resized = (image.width > dimension || image.height > dimension)
+          ? img.copyResize(
+              image,
+              width: image.width >= image.height ? dimension : null,
+              height: image.height > image.width ? dimension : null,
+              interpolation: img.Interpolation.average,
+            )
+          : image;
+      for (final q in [quality.webpQuality, 68, 58, 48, 38, 28]) {
+        if (q > quality.webpQuality) continue;
+        try {
+          final bytes = img.encodeWebP(
+            resized,
+            lossless: false,
+            quality: q,
+            method: 4,
+          );
+          if (bytes.length <= quality.maxBytes) {
+            return CompressedImage(
+              bytes: bytes,
+              width: resized.width,
+              height: resized.height,
+              originalBytes: input.length,
+              mimeType: 'image/webp',
+            );
+          }
+        } catch (_) {
+          return compress(input, ImageTargets.adaptive(quality));
+        }
+      }
+      dimension = (dimension * 0.75).round();
+      image = resized;
+    }
+    final bytes = img.encodeWebP(image, lossless: false, quality: 24);
+    return CompressedImage(
+      bytes: bytes,
+      width: image.width,
+      height: image.height,
+      originalBytes: input.length,
+      mimeType: 'image/webp',
     );
   }
 }
@@ -177,7 +240,7 @@ extension AvatarCompressor on ImageCompressor {
             width: dimension,
             height: dimension,
             originalBytes: input.length,
-            mime: 'image/webp',
+            mimeType: 'image/webp',
           );
         }
       }
@@ -188,7 +251,7 @@ extension AvatarCompressor on ImageCompressor {
           width: dimension,
           height: dimension,
           originalBytes: input.length,
-          mime: 'image/webp',
+          mimeType: 'image/webp',
         );
       }
       dimension = (dimension * 0.8).round().clamp(512, 1024);

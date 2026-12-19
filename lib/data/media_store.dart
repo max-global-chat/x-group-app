@@ -5,6 +5,8 @@ import 'package:path/path.dart' as p;
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 
+import 'gallery_saver.dart';
+
 /// On-device media store — the WhatsApp model the user asked for:
 /// chats and media live on the USER'S phone storage, not ours.
 /// The server/Blossom only carry a delivery copy; once a file is
@@ -92,6 +94,35 @@ class MediaStore {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Device-first save: private app storage ALWAYS (the chat's
+  /// own copy), plus the gallery album when Save-to-Gallery is
+  /// ON. OFF = private app storage only. Returns both locations.
+  Future<({File file, String? galleryUri})> saveReceived({
+    required String chatId,
+    required String messageId,
+    required String fileName,
+    required List<int> bytes,
+    String? mimeType,
+    bool saveToGallery = true,
+    GallerySaver? gallerySaver,
+  }) async {
+    final file = await saveBytes(
+      chatId: chatId,
+      messageId: messageId,
+      fileName: fileName,
+      bytes: bytes,
+    );
+    String? galleryUri;
+    if (saveToGallery) {
+      galleryUri = await (gallerySaver ?? GallerySaver()).saveBytes(
+        bytes: bytes,
+        fileName: fileName,
+        mimeType: mimeType,
+      );
+    }
+    return (file: file, galleryUri: galleryUri);
   }
 
   /// Bytes per chat folder + total, for the storage dashboard.
