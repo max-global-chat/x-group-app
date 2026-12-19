@@ -107,8 +107,8 @@ class _ChatScreenState extends State<ChatScreen> {
         final picked = await ImagePicker().pickMedia();
         if (picked != null) await _sendPicked(picked.path, picked.name);
       case 'file':
-        final files = await FilePicker.pickFiles();
-        final f = files.isEmpty ? null : files.single;
+        final result = await FilePicker.platform.pickFiles();
+        final f = result?.files.single;
         if (f?.path != null) await _sendPicked(f!.path!, f.name);
       case 'camera':
         // First-use permission, only now.
