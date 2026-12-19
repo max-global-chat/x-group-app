@@ -2,7 +2,28 @@ import 'dart:convert';
 
 enum ChatKind { group, dm, saved }
 
-enum MessageStatus { pending, sending, sent, failed }
+/// Tick ladder (monotonic, never regresses): pending (clock,
+/// in durable outbox) -> sending -> sent (one tick, a transport
+/// confirmed) -> delivered (double tick, peer device filed it)
+/// -> read (double blue tick, peer opened the chat; for voice
+/// notes a 'played' receipt also lands here). failed = outbox
+/// exhausted its backoff ladder; tap to retry.
+enum MessageStatus { pending, sending, sent, delivered, read, failed }
+
+extension MessageStatusRank on MessageStatus {
+  int get rank => switch (this) {
+    MessageStatus.pending => 0,
+    MessageStatus.sending => 1,
+    MessageStatus.failed => 1,
+    MessageStatus.sent => 2,
+    MessageStatus.delivered => 3,
+    MessageStatus.read => 4,
+  };
+  bool get isQueued =>
+      this == MessageStatus.pending ||
+      this == MessageStatus.sending ||
+      this == MessageStatus.failed;
+}
 
 class Chat {
   const Chat({
@@ -23,6 +44,7 @@ class Chat {
     this.disappearMs = 0,
     this.favorite = false,
     this.mediaVisibility = 'default',
+    this.autoDownload = 'default',
     this.left = false,
     this.joinState = 'joined',
   });
@@ -50,6 +72,7 @@ class Chat {
   final int disappearMs;
   final bool favorite;
   final String mediaVisibility; // default|show|hide (this device)
+  final String autoDownload; // default|always|never (per-chat override)
   final bool left;
   final String joinState;
 
@@ -71,6 +94,7 @@ class Chat {
     'disappear_ms': disappearMs,
     'favorite': favorite ? 1 : 0,
     'media_visibility': mediaVisibility,
+    'auto_download': autoDownload,
     'left_group': left ? 1 : 0,
     'join_state': joinState,
   };
@@ -93,6 +117,7 @@ class Chat {
     disappearMs: (m['disappear_ms'] as int?) ?? 0,
     favorite: ((m['favorite'] as int?) ?? 0) == 1,
     mediaVisibility: (m['media_visibility'] as String?) ?? 'default',
+    autoDownload: (m['auto_download'] as String?) ?? 'default',
     left: ((m['left_group'] as int?) ?? 0) == 1,
     joinState: (m['join_state'] as String?) ?? 'joined',
   );
@@ -112,6 +137,7 @@ class Chat {
     int? disappearMs,
     bool? favorite,
     String? mediaVisibility,
+    String? autoDownload,
     bool? left,
     String? joinState,
   }) => Chat(
@@ -132,6 +158,7 @@ class Chat {
     disappearMs: disappearMs ?? this.disappearMs,
     favorite: favorite ?? this.favorite,
     mediaVisibility: mediaVisibility ?? this.mediaVisibility,
+    autoDownload: autoDownload ?? this.autoDownload,
     left: left ?? this.left,
     joinState: joinState ?? this.joinState,
   );
@@ -173,6 +200,8 @@ class Message {
     this.mediaIv,
     this.mediaTag,
     this.mediaHash,
+    this.thumbPath,
+    this.mediaChunks,
     this.poll,
   });
 
@@ -236,6 +265,15 @@ class Message {
   final String? mediaIv;
   final String? mediaTag;
   final String? mediaHash;
+
+  /// On-device lazy thumbnail (images): generated once, decoded
+  /// instead of the full camera file while scrolling.
+  final String? thumbPath;
+
+  /// Chunked large-file manifest JSON (see chunked_media.dart):
+  /// per-chunk url/key/iv/tag/hash. Travels ONLY inside the
+  /// Signal envelope; cleared with the delivery copy on download.
+  final String? mediaChunks;
   final PollData? poll;
   bool get isPoll => poll != null;
   bool get isVoice =>
@@ -286,6 +324,8 @@ class Message {
     'media_tag': mediaTag,
     'media_hash': mediaHash,
     'poll_json': poll == null ? null : jsonEncode(poll!.toJson()),
+    'thumb_path': thumbPath,
+    'media_chunks': mediaChunks,
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -295,7 +335,10 @@ class Message {
     body: m['body']! as String,
     createdAt: m['created_at']! as int,
     mine: ((m['mine'] as int?) ?? 1) == 1,
-    status: MessageStatus.values.byName((m['status'] as String?) ?? 'pending'),
+    status: MessageStatus.values.firstWhere(
+      (v) => v.name == m['status'],
+      orElse: () => MessageStatus.pending,
+    ),
     locked: ((m['locked'] as int?) ?? 0) == 1,
     senderPubkey: m['sender_pubkey'] as String?,
     senderId: m['sender_id'] as String?,
@@ -328,9 +371,14 @@ class Message {
     mediaTag: m['media_tag'] as String?,
     mediaHash: m['media_hash'] as String?,
     poll: PollData.fromStored(m['poll_json'] as String?),
+    thumbPath: m['thumb_path'] as String?,
+    mediaChunks: m['media_chunks'] as String?,
   );
 
   Message copyWith({
+    MessageStatus? status,
+    String? thumbPath,
+    String? mediaChunks,
     String? mediaPath,
     String? mediaUrl,
     String? mediaData,
@@ -349,7 +397,7 @@ class Message {
     body: body ?? this.body,
     createdAt: createdAt,
     mine: mine,
-    status: status,
+    status: status ?? this.status,
     locked: locked,
     senderPubkey: senderPubkey,
     senderId: senderId,
@@ -377,6 +425,8 @@ class Message {
     mediaIv: clearDelivery ? null : mediaIv,
     mediaTag: clearDelivery ? null : mediaTag,
     mediaHash: clearDelivery ? null : mediaHash,
+    thumbPath: thumbPath ?? this.thumbPath,
+    mediaChunks: clearDelivery ? null : (mediaChunks ?? this.mediaChunks),
     poll: poll ?? this.poll,
   );
 }

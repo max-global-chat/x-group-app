@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
@@ -9,6 +7,8 @@ import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/permission_service.dart';
 import '../auth/sign_in_screen.dart';
+import '../group/avatar_crop.dart';
+import '../group/group_avatar.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key, required this.state});
@@ -23,14 +23,12 @@ class SettingsScreen extends StatelessWidget {
         builder: (context, _) => ListView(
           children: [
             ListTile(
-              leading: state.profile.photo != null
-                  ? CircleAvatar(
-                      radius: 26,
-                      backgroundImage: MemoryImage(
-                        base64Decode(state.profile.photo!.split(',').last),
-                      ),
-                    )
-                  : Image.asset('assets/logo.png', width: 52, height: 52),
+              leading: GroupAvatar(
+                name: state.profile.displayName,
+                logo: state.profile.photo,
+                radius: 26,
+                pending: state.pendingAvatars.contains('profile'),
+              ),
               title: Text(state.profile.displayName),
               subtitle: Text(
                 [
@@ -208,11 +206,19 @@ class SettingsScreen extends StatelessWidget {
                 final picked = await ImagePicker().pickImage(
                   source: ImageSource.gallery,
                 );
-                if (picked == null) return;
+                if (picked == null || !context.mounted) return;
                 final bytes = await picked.readAsBytes();
-                final compressed = ImageCompressor.compress(
+                if (!context.mounted) return;
+                final crop = await showAvatarCrop(
+                  context,
                   bytes,
-                  ImageTargets.profile,
+                  title: 'Crop profile photo',
+                );
+                if (crop == null) return;
+                final compressed = AvatarCompressor.squareAvatar(
+                  bytes,
+                  maxBytes: ImageTargets.profile.maxBytes,
+                  crop: crop,
                 );
                 if (compressed == null) {
                   if (context.mounted) {
@@ -224,12 +230,17 @@ class SettingsScreen extends StatelessWidget {
                   }
                   return;
                 }
-                await state.setProfilePhoto(compressed.dataUrl);
+                try {
+                  await state.setProfilePhoto(compressed.dataUrl);
+                } on StateError catch (e) {
+                  if (context.mounted) _snack(context, e.message);
+                  return;
+                }
                 if (context.mounted) {
                   _snack(
                     context,
                     'Profile photo saved '
-                    '(${compressed.width}×${compressed.height}, '
+                    '(${compressed.width}×${compressed.height} WebP, '
                     '${compressed.sizeLabel}).',
                   );
                 }
@@ -492,6 +503,15 @@ class _StorageSectionState extends State<_StorageSection> {
           ),
           value: state.lowRamMode,
           onChanged: (v) => state.setLowRamMode(v),
+        ),
+        SwitchListTile(
+          title: const Text('Notification digest'),
+          subtitle: const Text(
+            'Batch bursts into one summary per chat '
+            '(5 messages or 60 seconds)',
+          ),
+          value: state.digestNotifications,
+          onChanged: (v) => state.setDigestNotifications(v),
         ),
         SwitchListTile(
           title: const Text('Auto-download media'),

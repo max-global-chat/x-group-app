@@ -273,6 +273,73 @@ class NotificationService {
     if (badgeCount > 0) await setBadge(badgeCount);
   }
 
+  /// Digest summary: one notification for a burst in a chat,
+  /// inbox-style lines (preview toggle honoured by caller
+  /// passing generic lines when preview is off).
+  Future<void> showDigest({
+    required String chatId,
+    required String title,
+    required List<String> lines,
+    int badgeCount = 0,
+  }) async {
+    await init();
+    final count = lines.length;
+    await _plugin.show(
+      idForChat(chatId),
+      title,
+      '$count new messages',
+      NotificationDetails(
+        android: AndroidNotificationDetails(
+          channelIdFor(sound: sound, vibrate: vibrate),
+          'Messages',
+          channelDescription: 'New chat messages',
+          importance: Importance.high,
+          priority: Priority.high,
+          playSound: sound,
+          enableVibration: vibrate,
+          number: badgeCount > 0 ? badgeCount : null,
+          category: AndroidNotificationCategory.message,
+          visibility: NotificationVisibility.private,
+          groupKey: groupKey,
+          groupAlertBehavior: GroupAlertBehavior.children,
+          actions: chatId != 'saved'
+              ? const [
+                  AndroidNotificationAction(
+                    actionReply,
+                    'Reply',
+                    inputs: [AndroidNotificationActionInput(label: 'Reply…')],
+                    semanticAction: SemanticAction.reply,
+                  ),
+                  AndroidNotificationAction(
+                    actionMarkRead,
+                    'Mark read',
+                    semanticAction: SemanticAction.markAsRead,
+                  ),
+                  AndroidNotificationAction(
+                    actionMute,
+                    'Mute',
+                    semanticAction: SemanticAction.mute,
+                  ),
+                ]
+              : const [],
+          styleInformation: InboxStyleInformation(
+            lines.take(6).toList(),
+            contentTitle: title,
+            summaryText: '$count new messages',
+          ),
+        ),
+        iOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: sound,
+          badgeNumber: badgeCount,
+          threadIdentifier: chatId,
+        ),
+      ),
+      payload: chatId,
+    );
+  }
+
   Future<void> cancelForChat(String chatId) async {
     _lines.remove(chatId);
     _lastAlertAt.remove(chatId);
