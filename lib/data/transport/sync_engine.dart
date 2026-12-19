@@ -9,6 +9,7 @@ import '../models.dart';
 import '../media_store.dart';
 import '../notification_service.dart';
 import '../crypto/signal_crypto.dart';
+import '../group_roles.dart';
 import '../group_service.dart';
 import 'blossom_client.dart';
 import 'envelope.dart';
@@ -129,16 +130,19 @@ class SyncEngine {
     var remaining = legs.length;
     for (final leg in legs) {
       unawaited(
-        leg.then((ok) {
-          if (ok && !completer.isCompleted) completer.complete(true);
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }, onError: (_) {
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }),
+        leg.then(
+          (ok) {
+            if (ok && !completer.isCompleted) completer.complete(true);
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+          onError: (_) {
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+        ),
       );
     }
     return completer.future;
@@ -569,11 +573,7 @@ class SyncEngine {
           final from = object['from'];
           if (from is String) {
             unawaited(
-              crypto.requestKeys(
-                room,
-                from,
-                dist: object['dist'] as String?,
-              ),
+              crypto.requestKeys(room, from, dist: object['dist'] as String?),
             );
           }
         }
@@ -809,7 +809,9 @@ class SyncEngine {
 
   String get cryptoDiagnostics {
     final c = crypto;
-    final extra = c is SignalCrypto ? c.diagnostics : 'crypto: ready=${c.isReady}';
+    final extra = c is SignalCrypto
+        ? c.diagnostics
+        : 'crypto: ready=${c.isReady}';
     return 'Locked messages: $lastLockedCount'
         '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
         '$extra';
@@ -915,6 +917,27 @@ class SyncEngine {
     }
     final existingChat = await db.chat(room);
     if (existingChat != null && existingChat.left) return false;
+    // Moderation event-apply: banned/removed/announcement/
+    // slow/@all/automod are enforced on receipt, not just in
+    // the sender's UI. Held messages go to the approve queue
+    // (never rendered/notified) instead of the chat.
+    if (Rooms.isGroup(room) && !message.locked) {
+      final verdict = await groups.evaluateInbound(room, message);
+      if (verdict.verdict == AutomodVerdict.block) return false;
+      if (verdict.verdict == AutomodVerdict.hold) {
+        await db.holdMessage(message, verdict.reason);
+        if (message.senderId != null) {
+          await db.noteMemberSeen(
+            room,
+            memberId: message.senderId!,
+            name: message.sender,
+            pubkey: message.senderPubkey,
+            atMs: message.createdAt,
+          );
+        }
+        return true;
+      }
+    }
     final isOpen = openChatId?.call() == room;
     final inserted = await db.insertIncoming(message, countUnread: !isOpen);
     if (!inserted) return false;

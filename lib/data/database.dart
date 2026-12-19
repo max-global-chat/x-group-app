@@ -12,7 +12,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 7;
+  static const _version = 8;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -107,6 +107,13 @@ class AppDatabase {
             await db.execute(sql);
           }
         }
+        if (oldVersion < 8) {
+          await addColumn(
+            'members_seen',
+            'joined_at INTEGER NOT NULL DEFAULT 0',
+          );
+          await _createHeldTable(db);
+        }
         if (oldVersion < 7) {
           await addColumn('messages', 'poll_json TEXT');
           await _createPollTables(db);
@@ -185,6 +192,7 @@ class AppDatabase {
         await _createGroupTables(db);
         await _createSlice6Tables(db);
         await _createPollTables(db);
+        await _createHeldTable(db);
       },
     );
     return AppDatabase(db);
@@ -396,6 +404,7 @@ class AppDatabase {
         name TEXT NOT NULL DEFAULT '', username TEXT, code TEXT,
         country TEXT NOT NULL DEFAULT '', pubkey TEXT,
         last_seen INTEGER NOT NULL DEFAULT 0,
+        joined_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(chat_id, member_id))''');
     await db.execute('''
       CREATE TABLE IF NOT EXISTS join_requests(
@@ -463,6 +472,7 @@ class AppDatabase {
     final old = rows.isEmpty ? null : rows.first;
     String keep(String? next, Object? prev) =>
         (next != null && next.isNotEmpty) ? next : (prev as String? ?? '');
+    final prevJoinedAt = (old?['joined_at'] as int?) ?? 0;
     await _db.insert('members_seen', {
       'chat_id': chatId,
       'member_id': memberId,
@@ -480,6 +490,7 @@ class AppDatabase {
       'last_seen': at > ((old?['last_seen'] as int?) ?? 0)
           ? at
           : old?['last_seen'],
+      'joined_at': prevJoinedAt > 0 ? prevJoinedAt : at,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
@@ -642,6 +653,7 @@ class AppDatabase {
         'reactions',
         'side_outbox',
         'poll_votes',
+        'held_messages',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -902,7 +914,124 @@ class AppDatabase {
     whereArgs: [messageId],
   );
 
+  static Future<void> _createHeldTable(Database db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS held_messages(
+      id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+      sender_id TEXT, sender TEXT NOT NULL DEFAULT '',
+      sender_pubkey TEXT, body TEXT NOT NULL DEFAULT '',
+      media_name TEXT, reason TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL DEFAULT 0,
+      held_at INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_held_chat '
+      'ON held_messages(chat_id, held_at DESC)',
+    );
+  }
+
+  /// Automod approve queue (this device): a held message is
+  /// NOT in `messages`, so it never renders/notifies until a
+  /// moderator approves it here. Bounded per group.
+  Future<void> holdMessage(Message message, String reason) async {
+    await _db.insert('held_messages', {
+      'id': message.id,
+      'chat_id': message.chatId,
+      'sender_id': message.senderId,
+      'sender': message.sender,
+      'sender_pubkey': message.senderPubkey,
+      'body': message.body,
+      'media_name': message.mediaName,
+      'reason': reason,
+      'created_at': message.createdAt,
+      'held_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await _db.rawDelete(
+      'DELETE FROM held_messages WHERE chat_id = ? AND id NOT IN '
+      '(SELECT id FROM held_messages WHERE chat_id = ? '
+      'ORDER BY held_at DESC LIMIT 200)',
+      [message.chatId, message.chatId],
+    );
+  }
+
+  Future<List<HeldMessage>> heldMessages(String chatId) async {
+    final rows = await _db.query(
+      'held_messages',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+      orderBy: 'held_at DESC',
+    );
+    return rows.map(HeldMessage.fromMap).toList();
+  }
+
+  Future<HeldMessage?> heldMessage(String id) async {
+    final rows = await _db.query(
+      'held_messages',
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    return rows.isEmpty ? null : HeldMessage.fromMap(rows.first);
+  }
+
+  Future<void> deleteHeldMessage(String id) =>
+      _db.delete('held_messages', where: 'id = ?', whereArgs: [id]);
+
+  /// Sender's recent message times in a chat (slow-mode /
+  /// automod rate checks, sender- and receiver-side).
+  Future<List<int>> senderMessageTimes(
+    String chatId,
+    String senderId, {
+    int limit = 50,
+  }) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['created_at'],
+      where: 'chat_id = ? AND sender_id = ? AND deleted = 0',
+      whereArgs: [chatId, senderId],
+      orderBy: 'created_at DESC',
+      limit: limit,
+    );
+    return [for (final r in rows) (r['created_at'] as int?) ?? 0];
+  }
+
   Future<void> close() => _db.close();
+}
+
+/// One automod-held message awaiting moderator approval.
+class HeldMessage {
+  const HeldMessage({
+    required this.id,
+    required this.chatId,
+    this.senderId,
+    required this.sender,
+    this.senderPubkey,
+    required this.body,
+    this.mediaName,
+    required this.reason,
+    required this.createdAt,
+    required this.heldAt,
+  });
+  final String id;
+  final String chatId;
+  final String? senderId;
+  final String sender;
+  final String? senderPubkey;
+  final String body;
+  final String? mediaName;
+  final String reason;
+  final int createdAt;
+  final int heldAt;
+
+  factory HeldMessage.fromMap(Map<String, Object?> m) => HeldMessage(
+    id: m['id']! as String,
+    chatId: m['chat_id']! as String,
+    senderId: m['sender_id'] as String?,
+    sender: (m['sender'] as String?) ?? '',
+    senderPubkey: m['sender_pubkey'] as String?,
+    body: (m['body'] as String?) ?? '',
+    mediaName: m['media_name'] as String?,
+    reason: (m['reason'] as String?) ?? '',
+    createdAt: (m['created_at'] as int?) ?? 0,
+    heldAt: (m['held_at'] as int?) ?? 0,
+  );
 }
 
 extension AppDatabaseStorage on AppDatabase {

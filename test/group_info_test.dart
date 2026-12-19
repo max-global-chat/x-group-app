@@ -734,7 +734,7 @@ void main() {
       scrollable: find.byType(Scrollable).first,
     );
     expect(find.text('You'), findsOneWidget);
-    expect(find.text('Admin'), findsOneWidget);
+    expect(find.text('Owner'), findsOneWidget);
     expect(find.text('Bala'), findsOneWidget);
     expect(find.textContaining('@bala'), findsOneWidget);
     expect(find.text('Add members'), findsOneWidget);

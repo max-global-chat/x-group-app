@@ -11,6 +11,7 @@ import '../data/crypto/signal_crypto.dart';
 import '../data/database.dart';
 import '../data/identity_service.dart';
 import '../data/group_meta.dart';
+import '../data/group_roles.dart';
 import '../data/group_service.dart';
 import '../data/media_store.dart';
 import '../data/models.dart';
@@ -421,6 +422,34 @@ class AppState extends ChangeNotifier {
       'memberCount': 1,
       'memberCountTs': now,
       'memberCountBy': identity.deviceId ?? '',
+      'roles': [
+        {
+          'id': identity.deviceId ?? '',
+          'name': profile.displayName,
+          'role': 'owner',
+          'by': identity.deviceId ?? '',
+          'at': now,
+        },
+      ],
+      'rolesTs': now,
+      'rolesBy': identity.deviceId ?? '',
+      'audit': [
+        {
+          'id': 'a_create_$now',
+          'at': now,
+          'actor': identity.deviceId ?? '',
+          'actorName': profile.displayName,
+          'action': 'role',
+          'target': identity.deviceId ?? '',
+          'targetName': profile.displayName,
+          'detail': 'Owner',
+        },
+      ],
+      'auditTs': now,
+      'auditBy': identity.deviceId ?? '',
+      'topics': <dynamic>[],
+      'topicsTs': now,
+      'topicsBy': identity.deviceId ?? '',
       'e2ee': false,
       'e2eeTs': now,
     });
@@ -453,6 +482,32 @@ class AppState extends ChangeNotifier {
     }
     final existing = await db.chat(roomId);
     if (existing != null && !existing.left) return existing;
+    // Strict cap + ban, when this phone already knows the meta
+    // (rejoin / previously seen). Unknown groups resolve via
+    // retained meta after joining ('full'/'banned' states).
+    final knownMeta = await db.groupMetaJson(roomId);
+    if (knownMeta != null) {
+      final safety = GroupSafety.fromMeta(knownMeta['safety']);
+      if (safety.isBanned(identity.deviceId ?? '')) {
+        throw StateError('You were banned from this group.');
+      }
+      final alreadyMember = existing != null && existing.joinState == 'joined';
+      if (!GroupRoles.canJoin(
+        memberCount: groups.memberCountOf(knownMeta),
+        alreadyMember: alreadyMember,
+      )) {
+        throw StateError(
+          'This group is full '
+          '(${GroupRoles.maxMembers} members).',
+        );
+      }
+      // Rejoining after removal clears the local removed state;
+      // the signed removal still blocks messages sent before
+      // this rejoin on other phones until approval/meta update.
+      if (safety.stateFor(identity.deviceId ?? '') == 'removed') {
+        // fall through: joinState checking resolves from meta
+      }
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final chat =
         (existing ??
@@ -583,18 +638,13 @@ class AppState extends ChangeNotifier {
 
   Future<List<Message>> messages(String chatId) => db.messages(chatId);
 
-  Future<void> _requireCanSend(Chat chat) async {
+  Future<void> _requireCanSend(Chat chat, {String text = ''}) async {
     if (chat.kind != ChatKind.group) return;
-    final meta = await groups.metaFor(chat.id);
-    final safety = GroupSafety.fromMeta(meta['safety']);
-    if (safety.raw['announcement'] == true &&
-        !groups.isAdmin(meta, identity.deviceId ?? '')) {
-      throw StateError('Only group admins can send messages here.');
-    }
+    await groups.requireCanSend(chat.id, text: text);
   }
 
   Future<Message> sendText(Chat chat, String text, {Message? replyTo}) async {
-    await _requireCanSend(chat);
+    await _requireCanSend(chat, text: text);
     final message = Message(
       id: Ids.newId('msg'),
       chatId: chat.id,
