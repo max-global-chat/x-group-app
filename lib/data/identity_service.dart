@@ -69,6 +69,36 @@ class IdentityService {
     return _publicKeyHex!;
   }
 
+  /// Hex secret for the encrypted recovery bundle ONLY. Caller
+  /// must encrypt immediately; never log or persist plaintext.
+  String get secretHex =>
+      secret.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+
+  /// Replace identity from a decrypted recovery bundle. Validates
+  /// before writing; caller restarts sync/crypto afterwards.
+  Future<bool> importIdentity({
+    required String nostrSkHex,
+    String? deviceId,
+  }) async {
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(nostrSkHex)) return false;
+    final bytes = <int>[
+      for (var i = 0; i < 64; i += 2)
+        int.parse(nostrSkHex.substring(i, i + 2), radix: 16),
+    ];
+    if (!Secp256k1.isValidSecret(bytes)) return false;
+    await _storage.write(key: _secretKey, value: base64Encode(bytes));
+    _secret = bytes;
+    _publicKeyHex = Secp256k1.publicKeyHex(bytes);
+    if (deviceId != null &&
+        deviceId.startsWith('u_') &&
+        deviceId.length > 2 &&
+        deviceId.length <= 64) {
+      _deviceId = deviceId;
+      await _storage.write(key: _deviceIdKey, value: deviceId);
+    }
+    return true;
+  }
+
   String get fingerprint {
     final hex = _publicKeyHex ?? '';
     if (hex.length < 16) return hex;

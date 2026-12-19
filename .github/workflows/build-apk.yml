@@ -39,6 +39,27 @@ jobs:
         run: |
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+      # Release AAB+APK always built (debug-signed when no secrets,
+      # for size/R8 verification only — never distributed).
+      - name: Build release AAB + APK (R8) and size report
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          flutter build appbundle --release
+          flutter build apk --release --split-per-abi
+          {
+            echo "## Size report"
+            ls -lh build/app/outputs/bundle/release/*.aab build/app/outputs/flutter-apk/*release*.apk
+            flutter build apk --release --target-platform android-arm64 --analyze-size 2>&1 | tail -30 || true
+          } | tee size-report.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x-group-release-aab
+          path: |
+            build/app/outputs/bundle/release/app-release.aab
+            size-report.txt
       - name: Build release APK (split per ABI, if signing configured)
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}

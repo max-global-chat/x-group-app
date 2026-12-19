@@ -15,12 +15,20 @@ class XGroupApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'X Group',
-      debugShowCheckedModeBanner: false,
-      theme: xGroupTheme(Brightness.light),
-      darkTheme: xGroupTheme(Brightness.dark),
-      home: _Root(state: state),
+    return AnimatedBuilder(
+      animation: state,
+      builder: (context, _) => MaterialApp(
+        title: 'X Group',
+        debugShowCheckedModeBanner: false,
+        theme: xGroupTheme(Brightness.light),
+        darkTheme: xGroupTheme(Brightness.dark),
+        themeMode: switch (state.themeMode) {
+          'light' => ThemeMode.light,
+          'dark' => ThemeMode.dark,
+          _ => ThemeMode.system,
+        },
+        home: _Root(state: state),
+      ),
     );
   }
 }

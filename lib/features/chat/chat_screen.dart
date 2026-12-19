@@ -33,6 +33,7 @@ class _ChatScreenState extends State<ChatScreen> {
   List<Message> _messages = const [];
   List<Reaction> _reactions = const [];
   List<Message> _pinned = const [];
+  Map<String, List<PollVote>> _pollVotes = const {};
   Message? _replyTo;
   int _memberCount = 0;
   bool _iAmAdmin = false;
@@ -79,6 +80,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final messages = await widget.state.messages(widget.chat.id);
     final reactions = await widget.state.reactions(widget.chat.id);
     final pinned = await widget.state.pinned(widget.chat.id);
+    final pollVotes = <String, List<PollVote>>{};
+    for (final m in messages.where((m) => m.isPoll)) {
+      pollVotes[m.id] = await widget.state.pollVotes(m);
+    }
     var memberCount = _memberCount;
     var iAmAdmin = _iAmAdmin;
     if (widget.chat.kind == ChatKind.group) {
@@ -93,6 +98,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _messages = messages;
       _reactions = reactions;
       _pinned = pinned;
+      _pollVotes = pollVotes;
       _memberCount = memberCount;
       _iAmAdmin = iAmAdmin;
     });
@@ -144,6 +150,11 @@ class _ChatScreenState extends State<ChatScreen> {
               onTap: () => Navigator.pop(context, 'mic'),
             ),
             ListTile(
+              leading: const Icon(Icons.poll),
+              title: const Text('Poll'),
+              onTap: () => Navigator.pop(context, 'poll'),
+            ),
+            ListTile(
               leading: const Icon(Icons.location_on),
               title: const Text('Location'),
               onTap: () => Navigator.pop(context, 'location'),
@@ -173,6 +184,8 @@ class _ChatScreenState extends State<ChatScreen> {
         }
         final shot = await ImagePicker().pickImage(source: ImageSource.camera);
         if (shot != null) await _sendPicked(shot.path, shot.name);
+      case 'poll':
+        await _createPoll();
       case 'mic':
         await _startRecording();
       case 'location':
@@ -192,6 +205,297 @@ class _ChatScreenState extends State<ChatScreen> {
           _snack('Could not get location.');
         }
     }
+  }
+
+  Future<void> _createPoll() async {
+    final question = TextEditingController();
+    final options = [TextEditingController(), TextEditingController()];
+    var allowMultiple = true;
+    var voterVis = 'everyone';
+    var endChoice = 0;
+    final create = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setLocal) => AlertDialog(
+          title: const Text('Create poll'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: question,
+                  maxLength: 255,
+                  decoration: const InputDecoration(labelText: 'Question'),
+                ),
+                for (var i = 0; i < options.length; i++)
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: options[i],
+                          maxLength: 100,
+                          decoration: InputDecoration(
+                            labelText: 'Option ${i + 1}',
+                          ),
+                        ),
+                      ),
+                      if (options.length > 2)
+                        IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () => setLocal(() => options.removeAt(i)),
+                        ),
+                    ],
+                  ),
+                if (options.length < 12)
+                  TextButton.icon(
+                    onPressed: () =>
+                        setLocal(() => options.add(TextEditingController())),
+                    icon: const Icon(Icons.add),
+                    label: const Text('Add option'),
+                  ),
+                SwitchListTile(
+                  title: const Text('Allow multiple answers'),
+                  value: allowMultiple,
+                  onChanged: (v) => setLocal(() => allowMultiple = v),
+                ),
+                DropdownButtonFormField<String>(
+                  initialValue: voterVis,
+                  decoration: const InputDecoration(
+                    labelText: 'Who can see who voted',
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'everyone',
+                      child: Text('Everyone'),
+                    ),
+                    DropdownMenuItem(value: 'onlyme', child: Text('Only me')),
+                    DropdownMenuItem(
+                      value: 'nobody',
+                      child: Text('Nobody (anonymous)'),
+                    ),
+                  ],
+                  onChanged: (v) => setLocal(() => voterVis = v ?? 'everyone'),
+                ),
+                DropdownButtonFormField<int>(
+                  initialValue: endChoice,
+                  decoration: const InputDecoration(labelText: 'Ends'),
+                  items: const [
+                    DropdownMenuItem(value: 0, child: Text('No end')),
+                    DropdownMenuItem(value: 3600000, child: Text('In 1 hour')),
+                    DropdownMenuItem(value: 86400000, child: Text('In 1 day')),
+                    DropdownMenuItem(
+                      value: 604800000,
+                      child: Text('In 1 week'),
+                    ),
+                  ],
+                  onChanged: (v) => setLocal(() => endChoice = v ?? 0),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Create'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (create != true || !mounted) return;
+    try {
+      await widget.state.sendPoll(
+        widget.chat,
+        question: question.text,
+        options: options.map((c) => c.text).toList(),
+        allowMultiple: allowMultiple,
+        voterVis: voterVis,
+        endAt: endChoice == 0
+            ? 0
+            : DateTime.now().millisecondsSinceEpoch + endChoice,
+      );
+      await _load();
+    } catch (e) {
+      _snack('$e'.replaceFirst('Invalid argument(s): ', ''));
+    }
+  }
+
+  Widget _pollBubble(Message m) {
+    final poll = m.poll!;
+    final votes = _pollVotes[m.id] ?? const <PollVote>[];
+    final counts = List<int>.filled(poll.options.length, 0);
+    var totalVotes = 0;
+    for (final v in votes) {
+      for (final idx in v.options) {
+        if (idx >= 0 && idx < counts.length) {
+          counts[idx]++;
+          totalVotes++;
+        }
+      }
+    }
+    final ended = poll.endedAtTime(DateTime.now().millisecondsSinceEpoch);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '📊 ${poll.question}',
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 8),
+        for (var i = 0; i < poll.options.length; i++)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: InkWell(
+              onTap: ended
+                  ? null
+                  : () async {
+                      await widget.state.toggleVote(widget.chat, m, i);
+                      await _load();
+                    },
+              child: Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  border: Border.all(color: XColors.burntOrange),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(child: Text(poll.options[i])),
+                        Text(
+                          '${counts[i]} · ${totalVotes == 0 ? 0 : (100 * counts[i] / totalVotes).round()}%',
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    LinearProgressIndicator(
+                      value: totalVotes == 0 ? 0 : counts[i] / totalVotes,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        Text(
+          '$totalVotes votes · ${votes.length} voters'
+          '${poll.anonymous ? ' · Anonymous' : ''}'
+          '${ended ? ' · Poll ended' : ''}',
+          style: const TextStyle(fontSize: 12),
+        ),
+        Row(
+          children: [
+            if (poll.canViewVotes(isCreator: m.mine))
+              TextButton(
+                onPressed: () => _viewVotes(m, votes),
+                child: const Text('View votes'),
+              ),
+            if (m.mine && !ended)
+              TextButton(
+                onPressed: () async {
+                  await widget.state.endPoll(widget.chat, m);
+                  await _load();
+                },
+                child: const Text('End poll'),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Future<void> _viewVotes(Message m, List<PollVote> votes) async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Votes'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: votes.isEmpty
+              ? const Text('No votes yet.')
+              : ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final v in votes)
+                      ListTile(
+                        title: Text(v.byName),
+                        subtitle: Text(
+                          v.options
+                              .where((i) => i < m.poll!.options.length)
+                              .map((i) => m.poll!.options[i])
+                              .join(', '),
+                        ),
+                      ),
+                  ],
+                ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _dmInfo() async {
+    final safety = await widget.state.safetyNumber(_chat);
+    final changed = await widget.state.identityChangedFor(_chat);
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(_chat.title),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (_chat.username != null) Text('@${_chat.username}'),
+            if (_chat.code != null) Text('Code ${_chat.code}'),
+            const SizedBox(height: 12),
+            if (changed)
+              const Text(
+                '⚠️ Safety number changed — confirm with this person '
+                'that this is still their device.',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            const SizedBox(height: 8),
+            const Text('Safety number'),
+            SelectableText(
+              safety ??
+                  'Waiting for their encryption key. It appears once '
+                      'you exchange messages.',
+              style: const TextStyle(fontFamily: 'monospace'),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Compare it with the other person to be sure you are '
+              'talking to the right device.',
+            ),
+          ],
+        ),
+        actions: [
+          if (changed)
+            TextButton(
+              onPressed: () async {
+                await widget.state.confirmIdentity(_chat);
+                if (context.mounted) Navigator.pop(context);
+              },
+              child: const Text('Confirm identity'),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _sendPicked(String path, String name) async {
@@ -552,6 +856,8 @@ class _ChatScreenState extends State<ChatScreen> {
                         GroupInfoScreen(state: widget.state, chat: _chat),
                   ),
                 )
+              : _chat.kind == ChatKind.dm
+              ? _dmInfo
               : null,
           child: Row(
             children: [
@@ -733,7 +1039,8 @@ class _ChatScreenState extends State<ChatScreen> {
                                   )
                                 else ...[
                                   _mediaBubble(m),
-                                  if (m.body.isNotEmpty)
+                                  if (m.isPoll && !m.deleted) _pollBubble(m),
+                                  if (m.body.isNotEmpty && !m.isPoll)
                                     Text(
                                       m.body,
                                       style: m.locked

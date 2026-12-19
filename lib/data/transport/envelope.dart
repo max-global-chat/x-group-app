@@ -140,6 +140,28 @@ abstract final class Envelope {
     'expiresAt': ?message.expiresAt,
   };
 
+  /// Poll object, PWA createPoll shape.
+  static Map<String, dynamic> plainPoll({
+    required Message message,
+    required String fromId,
+    required String name,
+    String? code,
+    String? username,
+  }) => {
+    'v': 1,
+    'id': message.id,
+    'type': 'poll',
+    'username': ?username,
+    ...message.poll!.toJson(),
+    'fromId': fromId,
+    'name': name,
+    'code': code ?? '',
+    'country': '',
+    'ts': message.createdAt,
+    '_room': message.chatId,
+    'expiresAt': ?message.expiresAt,
+  };
+
   static Future<NostrEvent> signedEvent({
     required List<int> secret,
     required String room,
@@ -237,11 +259,12 @@ abstract final class Envelope {
       'file' ||
       'file-offer' ||
       'document' => text.isNotEmpty ? text : '📎 ${raw['fileName'] ?? 'File'}',
-      'poll' => '📊 Poll',
+      'poll' => (raw['question'] as String?) ?? '📊 Poll',
       'notice' => text,
       _ => text.isNotEmpty ? text : 'Message',
     };
     if (type == 'text' && body.isEmpty) return null;
+    if (type == 'poll' && PollData.fromWire(raw) == null) return null;
     final own =
         (authorPubkey != null && authorPubkey == myPubkey) ||
         (fromId.isNotEmpty && fromId == myDeviceId);
@@ -282,6 +305,7 @@ abstract final class Envelope {
         replyToSender: _replyField(raw, 'sender'),
         replyToSnippet: _replyField(raw, 'snippet'),
         expiresAt: _validExpiresAt(raw['expiresAt'], ts),
+        poll: type == 'poll' ? PollData.fromWire(raw) : null,
       ),
       ownEcho: own,
       senderUsername: raw['username'] is String

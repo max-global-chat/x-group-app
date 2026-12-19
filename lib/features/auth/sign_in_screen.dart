@@ -19,11 +19,14 @@ class _SignInScreenState extends State<SignInScreen> {
   bool _busy = false;
   bool _showPassword = false;
   String? _error;
+  String _mode = 'signin'; // signin|create|forgot
+  final _code = TextEditingController();
 
   @override
   void dispose() {
     _username.dispose();
     _password.dispose();
+    _code.dispose();
     super.dispose();
   }
 
@@ -34,13 +37,59 @@ class _SignInScreenState extends State<SignInScreen> {
       _error = null;
     });
     try {
-      await widget.state.signIn(_username.text.trim(), _password.text);
-      _password.clear();
+      String outcome;
+      if (_mode == 'create') {
+        final code = await widget.state.createAccount(
+          _username.text.trim(),
+          _password.text,
+        );
+        _password.clear();
+        if (!mounted) return;
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) => AlertDialog(
+            title: const Text('Your recovery code'),
+            content: SelectableText(
+              '$code\n\nSave it somewhere safe. It is shown once. '
+              'Without your password AND this code, your backup '
+              'cannot be opened.',
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('I saved it'),
+              ),
+            ],
+          ),
+        );
+        outcome = 'Account created.';
+      } else if (_mode == 'forgot') {
+        outcome = await widget.state.forgotPassword(
+          _username.text.trim(),
+          _code.text.trim(),
+          _password.text,
+        );
+        _password.clear();
+        _code.clear();
+      } else {
+        outcome = await widget.state.signIn(
+          _username.text.trim(),
+          _password.text,
+        );
+        _password.clear();
+      }
       if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(outcome)));
       Navigator.of(context).pop(true);
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() => _error = e.message);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '$e'.replaceFirst('Bad state: ', ''));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -49,17 +98,30 @@ class _SignInScreenState extends State<SignInScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Sign in')),
+      appBar: AppBar(
+        title: Text(switch (_mode) {
+          'create' => 'Create account',
+          'forgot' => 'Forgot password',
+          _ => 'Sign in',
+        }),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
           Image.asset('assets/logo.png', height: 96),
           const SizedBox(height: 16),
-          const Text(
-            'Sign in to restore your X Group identity on this phone. '
-            'No account? You can keep using X Group without one.',
-            textAlign: TextAlign.center,
-          ),
+          Text(switch (_mode) {
+            'create' =>
+              'Create a free account so your identity survives '
+                  'deleting the app. Your backup is encrypted on '
+                  'this phone — the server cannot read it.',
+            'forgot' =>
+              'Enter your username, recovery code and a new '
+                  'password. Your identity is restored on this phone.',
+            _ =>
+              'Sign in to restore your X Group identity on this phone. '
+                  'No account? You can keep using X Group without one.',
+          }, textAlign: TextAlign.center),
           const SizedBox(height: 24),
           TextField(
             controller: _username,
@@ -74,7 +136,7 @@ class _SignInScreenState extends State<SignInScreen> {
             autofillHints: const [AutofillHints.password],
             onSubmitted: (_) => _submit(),
             decoration: InputDecoration(
-              labelText: 'Password',
+              labelText: _mode == 'forgot' ? 'New password' : 'Password',
               suffixIcon: IconButton(
                 icon: Icon(
                   _showPassword ? Icons.visibility_off : Icons.visibility,
@@ -84,6 +146,30 @@ class _SignInScreenState extends State<SignInScreen> {
               ),
             ),
           ),
+          if (_mode == 'forgot') ...[
+            const SizedBox(height: 12),
+            TextField(
+              controller: _code,
+              autocorrect: false,
+              decoration: const InputDecoration(
+                labelText: 'Recovery code',
+                hintText: 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX',
+              ),
+            ),
+          ],
+          if (_mode == 'signin')
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: _busy
+                    ? null
+                    : () => setState(() {
+                        _mode = 'forgot';
+                        _error = null;
+                      }),
+                child: const Text('Forgot password'),
+              ),
+            ),
           if (_error != null) ...[
             const SizedBox(height: 12),
             Text(
@@ -94,8 +180,39 @@ class _SignInScreenState extends State<SignInScreen> {
           const SizedBox(height: 20),
           FilledButton(
             onPressed: _busy ? null : _submit,
-            child: Text(_busy ? 'Signing in…' : 'Sign in'),
+            child: Text(
+              _busy
+                  ? 'Please wait…'
+                  : switch (_mode) {
+                      'create' => 'Create account',
+                      'forgot' => 'Reset password',
+                      _ => 'Sign in',
+                    },
+            ),
           ),
+          TextButton(
+            onPressed: _busy
+                ? null
+                : () => setState(() {
+                    _mode = _mode == 'create' ? 'signin' : 'create';
+                    _error = null;
+                  }),
+            child: Text(
+              _mode == 'create'
+                  ? 'Already have an account? Sign in'
+                  : 'New here? Create account',
+            ),
+          ),
+          if (_mode != 'signin')
+            TextButton(
+              onPressed: _busy
+                  ? null
+                  : () => setState(() {
+                      _mode = 'signin';
+                      _error = null;
+                    }),
+              child: const Text('Back to sign in'),
+            ),
           TextButton(
             onPressed: _busy ? null : () => Navigator.of(context).pop(false),
             child: const Text('Continue without account'),

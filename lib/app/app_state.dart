@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
 import '../core/ids.dart';
+import '../data/account_service.dart';
 import '../data/api_client.dart';
+import '../data/crypto/signal_crypto.dart';
 import '../data/database.dart';
 import '../data/identity_service.dart';
 import '../data/group_meta.dart';
@@ -66,6 +69,32 @@ class AppState extends ChangeNotifier {
   String? openChatId;
   bool showPreview = true;
   bool autoDownloadMedia = true;
+
+  /// Settings parity (slice 7), persisted on-device.
+  String themeMode = 'system'; // system|light|dark
+  bool notifSound = true;
+  bool notifVibrate = true;
+  bool directoryFindable = false;
+  bool hideOnline = false;
+  bool enterSend = true;
+  bool? hasRecoveryCode;
+  String? lastBackupAt;
+  SignalCrypto? _crypto;
+  SignalCrypto get crypto =>
+      _crypto ??= SignalCrypto(db: db, identity: identity)
+        ..onIdentityChanged = (pub) {
+          unawaited(
+            db.setSetting(
+              'identity_changed:$pub',
+              '${DateTime.now().millisecondsSinceEpoch}',
+            ),
+          );
+          notifyListeners();
+        };
+  String? _accountPassword; // session memory only
+  List<int>? _bundleKey;
+  Map<String, dynamic>? _recoveryWrap;
+  bool _recoveryBlocked = false;
   bool ready = false;
 
   /// Slice 6 awareness: room -> (id -> (name, expiryMs)).
@@ -101,7 +130,15 @@ class AppState extends ChangeNotifier {
       displayName: await db.setting('display_name') ?? 'You',
       username: await db.setting('username'),
       code: await db.setting('code'),
+      photo: await db.setting('profile_photo'),
     );
+    themeMode = await db.setting('theme_mode') ?? 'system';
+    notifSound = (await db.setting('notif_sound')) != '0';
+    notifVibrate = (await db.setting('notif_vibrate')) != '0';
+    directoryFindable = (await db.setting('directory_findable')) == '1';
+    hideOnline = (await db.setting('hide_online')) == '1';
+    enterSend = (await db.setting('enter_send')) != '0';
+    lastBackupAt = await db.setting('last_backup_at');
     accountUsername = await db.setting('account_username');
     lastChatId = await db.setting('last_chat_id');
     showPreview = (await db.setting('show_preview')) != '0';
@@ -130,6 +167,7 @@ class AppState extends ChangeNotifier {
         mediaStore: mediaStore,
         autoDownloadMedia: autoDownloadMedia,
         groupService: groups,
+        crypto: crypto,
       );
       sync!.onTyping = (room, id, name) {
         (_typers[room] ??= {})[id] = (
@@ -505,6 +543,7 @@ class AppState extends ChangeNotifier {
       displayName: name.trim(),
       username: profile.username,
       code: profile.code,
+      photo: profile.photo,
     );
     await db.setSetting('display_name', profile.displayName);
     notifyListeners();
@@ -626,17 +665,602 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<AuthResult> signIn(String username, String password) async {
-    final result = await api.login(username, password);
+  // ---- settings parity ----
+  Future<void> setThemeMode(String value) async {
+    themeMode = value;
+    await db.setSetting('theme_mode', value);
+    notifyListeners();
+  }
+
+  Future<void> setNotifSound(bool v) async {
+    notifSound = v;
+    notifications.sound = v;
+    await db.setSetting('notif_sound', v ? '1' : '0');
+    notifyListeners();
+  }
+
+  Future<void> setNotifVibrate(bool v) async {
+    notifVibrate = v;
+    notifications.vibrate = v;
+    await db.setSetting('notif_vibrate', v ? '1' : '0');
+    notifyListeners();
+  }
+
+  Future<void> setPrivacy({bool? findable, bool? hideOnlineValue}) async {
+    if (findable != null) {
+      directoryFindable = findable;
+      await db.setSetting('directory_findable', findable ? '1' : '0');
+    }
+    if (hideOnlineValue != null) {
+      hideOnline = hideOnlineValue;
+      await db.setSetting('hide_online', hideOnlineValue ? '1' : '0');
+    }
+    notifyListeners();
+  }
+
+  Future<void> setEnterSend(bool v) async {
+    enterSend = v;
+    await db.setSetting('enter_send', v ? '1' : '0');
+    notifyListeners();
+  }
+
+  Future<void> setProfilePhoto(String? dataUrl) async {
+    if (dataUrl != null &&
+        (dataUrl.length > 30000 || !dataUrl.startsWith('data:image/'))) {
+      throw ArgumentError('That photo is too large.');
+    }
+    profile = Profile(
+      displayName: profile.displayName,
+      username: profile.username,
+      code: profile.code,
+      photo: dataUrl,
+    );
+    await db.setSetting('profile_photo', dataUrl);
+    notifyListeners();
+  }
+
+  /// Claim/change @username with signed proof (PWA flow). Pending
+  /// name persists on-device if the server is unreachable.
+  Future<String> claimUsername(String raw) async {
+    final reason = Usernames.validate(raw);
+    if (reason != null) {
+      throw ArgumentError(switch (reason) {
+        'reserved' => 'That username is reserved.',
+        'too_short' => 'Username needs at least 3 characters.',
+        'too_long' => 'Username can be at most 20 characters.',
+        _ => 'Use lowercase letters, digits, dots and underscores.',
+      });
+    }
+    final username = Usernames.normalize(raw);
+    if (profile.username == username) return username;
+    final available = await api.usernameAvailable(username);
+    if (available == false) {
+      throw StateError('@$username is already taken.');
+    }
+    final change = profile.username != null;
+    final proof = await NostrEvent.sign(
+      secret: identity.secret,
+      kind: 1,
+      tags: const [
+        ['c', 'username'],
+      ],
+      content: jsonEncode({
+        'action': change ? 'username-change' : 'username-claim',
+        'username': change ? profile.username : username,
+        if (change) 'newUsername': username,
+        'ts': DateTime.now().millisecondsSinceEpoch,
+      }),
+    );
+    try {
+      await api.claimUsername(
+        username: username,
+        proof: proof.toJson(),
+        change: change,
+      );
+    } on ApiException catch (e) {
+      // Offline: keep pending, claim later; never silently lose it.
+      await db.setSetting('username_pending', username);
+      throw StateError(
+        available == null
+            ? 'Could not reach the server — @$username is saved on this phone and will be claimed when you are back online.'
+            : e.message,
+      );
+    }
+    profile = Profile(
+      displayName: profile.displayName,
+      username: username,
+      code: profile.code,
+      photo: profile.photo,
+    );
+    await db.setSetting('username', username);
+    await db.setSetting('username_pending', null);
+    notifyListeners();
+    return username;
+  }
+
+  // ---- polls ----
+  Future<Message> sendPoll(
+    Chat chat, {
+    required String question,
+    required List<String> options,
+    bool allowMultiple = true,
+    String voterVis = 'everyone',
+    int endAt = 0,
+  }) async {
+    await _requireCanSend(chat);
+    final poll = PollData.fromWire({
+      'question': question,
+      'options': options,
+      'allowMultiple': allowMultiple,
+      'voterVis': voterVis,
+      'endAt': endAt,
+    });
+    if (poll == null) {
+      throw ArgumentError('A poll needs a question and 2–12 options.');
+    }
+    final seen = <String>{};
+    for (final o in poll.options) {
+      if (!seen.add(o.toLowerCase())) {
+        throw ArgumentError('Poll options must be different.');
+      }
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final message = Message(
+      id: Ids.newId('msg'),
+      chatId: chat.id,
+      sender: profile.displayName,
+      senderId: identity.deviceId,
+      senderPubkey: identity.publicKeyHex,
+      body: poll.question,
+      createdAt: now,
+      expiresAt: chat.disappearMs > 0 ? now + chat.disappearMs : null,
+      status: chat.kind == ChatKind.saved
+          ? MessageStatus.sent
+          : MessageStatus.pending,
+      poll: poll,
+    );
+    if (chat.kind == ChatKind.saved) {
+      await db.insertIncoming(message, countUnread: false);
+    } else {
+      await db.insertOutgoing(message);
+    }
+    await reloadChats();
+    unawaited(sync?.flushOutbox() ?? Future.value());
+    return message;
+  }
+
+  Future<List<PollVote>> pollVotes(Message poll) =>
+      db.pollVotes(poll.chatId, poll.id);
+
+  Future<String> _myVoteKey(Message poll) async {
+    if (!(poll.poll?.anonymous ?? false)) return identity.deviceId ?? '';
+    final key = 'poll_anon:${poll.id}';
+    var token = await db.setting(key);
+    if (token == null || token.isEmpty) {
+      token = 'anon-${Ids.newId('x').substring(2)}';
+      await db.setSetting(key, token);
+    }
+    return token;
+  }
+
+  Future<bool> myVotedFor(Message poll, int optionIdx) async {
+    final mine = await db.pollVote(
+      poll.chatId,
+      poll.id,
+      await _myVoteKey(poll),
+    );
+    return mine?.options.contains(optionIdx) ?? false;
+  }
+
+  Future<void> toggleVote(Chat chat, Message poll, int optionIdx) async {
+    if (poll.poll == null ||
+        poll.poll!.endedAtTime(DateTime.now().millisecondsSinceEpoch)) {
+      return;
+    }
+    final key = await _myVoteKey(poll);
+    final mine = await db.pollVote(chat.id, poll.id, key);
+    final has = mine?.options.contains(optionIdx) ?? false;
+    final event = {
+      'kind': 'vote',
+      'v': 1,
+      'id': 'v_${Ids.newId('x').substring(2)}',
+      'pollId': poll.id,
+      'optionIdx': optionIdx,
+      'remove': has,
+      'byId': key,
+      'anonToken': poll.poll!.anonymous,
+      'byName': poll.poll!.anonymous ? 'Anonymous' : profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'votes', event);
+    } else {
+      // Local-only (saved/tests): apply through the same rules.
+      final options = has
+          ? (mine!.options.where((o) => o != optionIdx).toList())
+          : poll.poll!.allowMultiple
+          ? ({...?mine?.options, optionIdx}.toList()..sort())
+          : [optionIdx];
+      await db.savePollVote(
+        PollVote(
+          chatId: chat.id,
+          pollId: poll.id,
+          byId: key,
+          byName: event['byName'] as String,
+          options: options,
+          ts: event['ts'] as int,
+        ),
+      );
+    }
+    notifyListeners();
+  }
+
+  Future<void> endPoll(Chat chat, Message poll) async {
+    if (!poll.mine || poll.poll == null) return;
+    final event = {
+      'kind': 'poll-end',
+      'v': 1,
+      'id': 'pe_${Ids.newId('x').substring(2)}',
+      'pollId': poll.id,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'votes', event);
+    } else {
+      await db.updatePoll(
+        poll.id,
+        poll.poll!.copyWith(ended: true, endedTs: event['ts'] as int),
+      );
+    }
+    notifyListeners();
+  }
+
+  // ---- safety numbers / identity change ----
+  Future<String?> safetyNumber(Chat chat) async {
+    final peer = chat.peerPubkey;
+    if (peer == null || peer.isEmpty) return null;
+    return crypto.safetyNumber(peer);
+  }
+
+  Future<bool> identityChangedFor(Chat chat) async {
+    final peer = chat.peerPubkey;
+    if (peer == null) return false;
+    return await db.setting('identity_changed:$peer') != null;
+  }
+
+  Future<void> confirmIdentity(Chat chat) async {
+    final peer = chat.peerPubkey;
+    if (peer != null) await db.setSetting('identity_changed:$peer', null);
+    notifyListeners();
+  }
+
+  // ---- account & recovery ----
+  Future<Map<String, dynamic>> _buildBundle() async {
+    await identity.ensureIdentity();
+    final signal = await crypto.exportSignalIdentity();
+    if (signal == null) {
+      throw StateError('Encryption is not ready yet. Try again in a moment.');
+    }
+    final groups = <Map<String, dynamic>>[];
+    final dms = <Map<String, dynamic>>[];
+    for (final c in await db.chats()) {
+      if (c.kind == ChatKind.group && !c.left) {
+        groups.add({
+          'id': c.id,
+          'name': c.title,
+          'logo': c.logo ?? '',
+          'joinedAt': c.createdAt,
+        });
+      } else if (c.kind == ChatKind.dm && c.peerPubkey != null) {
+        dms.add({
+          'peerPub': c.peerPubkey,
+          'roomId': c.id,
+          'name': c.title,
+          'logo': '',
+          'code': c.code ?? '',
+          'country': '',
+          'joinedAt': c.lastAt,
+          if (c.username != null) 'username': c.username,
+        });
+      }
+    }
+    return {
+      'kind': 'x-group-recovery',
+      'v': 1,
+      'exportedAt': DateTime.now().millisecondsSinceEpoch,
+      'identity': {
+        'v': 2,
+        'kind': 'x-group-identity',
+        'app': 'X Group',
+        'nostrSk': identity.secretHex,
+        'signal': signal,
+        'profile': {
+          'name': profile.displayName,
+          if (profile.username != null) 'username': profile.username,
+          'deviceId': identity.deviceId,
+          if (profile.photo != null) 'photo': profile.photo,
+          if (profile.code != null)
+            'code': {'code': profile.code, 'seq': 1, 'provisional': false},
+        },
+      },
+      'groups': groups.take(100).toList(),
+      'dms': dms.take(200).toList(),
+      'settings': {
+        'gc_theme': themeMode == 'dark' ? 'dark' : 'light',
+        'gc_notif_v1': showPreview ? '1' : '0',
+        'gc_enter_send_v1': enterSend ? '1' : '0',
+        'gc_auto_download_v1': autoDownloadMedia ? '1' : '0',
+        'gc_directory_findable_v1': directoryFindable ? '1' : '0',
+        'gc_hide_online_v1': hideOnline ? '1' : '0',
+      },
+    };
+  }
+
+  Future<String> _encryptBundle(
+    String password, {
+    String? recoveryCode,
+    Map<String, dynamic>? plain,
+  }) async {
+    final bundle = plain ?? await _buildBundle();
+    final enc = await RecoveryCrypto.encryptEnvelope(
+      jsonEncode(bundle),
+      password: password,
+      recoveryCode: recoveryCode,
+      existingKey: _bundleKey,
+      existingRecoveryWrap: _recoveryWrap,
+    );
+    _bundleKey = enc.bundleKey;
+    _recoveryWrap = enc.recoveryWrap;
+    return enc.envelope;
+  }
+
+  Future<void> _applyBundle(Map<String, dynamic> bundle) async {
+    if (bundle['kind'] != 'x-group-recovery') {
+      throw const FormatException('bad bundle');
+    }
+    final id = bundle['identity'];
+    if (id is! Map) throw const FormatException('bad bundle');
+    final prof = id['profile'] is Map ? id['profile'] as Map : const {};
+    final okIdentity = await identity.importIdentity(
+      nostrSkHex: (id['nostrSk'] as String?) ?? '',
+      deviceId: prof['deviceId'] as String?,
+    );
+    if (!okIdentity) throw const FormatException('bad identity');
+    final signal = id['signal'];
+    if (signal is Map) {
+      final ok = await crypto.importSignalIdentity(
+        Map<String, dynamic>.from(signal),
+      );
+      if (!ok) throw const FormatException('bad signal identity');
+    }
+    profile = Profile(
+      displayName: (prof['name'] as String?)?.trim().isNotEmpty == true
+          ? (prof['name'] as String).trim()
+          : profile.displayName,
+      username: (prof['username'] as String?) ?? profile.username,
+      code: prof['code'] is Map
+          ? (prof['code'] as Map)['code'] as String?
+          : profile.code,
+      photo: (prof['photo'] as String?) ?? profile.photo,
+    );
+    await db.setSetting('display_name', profile.displayName);
+    await db.setSetting('username', profile.username);
+    await db.setSetting('code', profile.code);
+    await db.setSetting('profile_photo', profile.photo);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final groups = bundle['groups'];
+    if (groups is List) {
+      for (final g in groups.take(100)) {
+        if (g is Map &&
+            g['id'] is String &&
+            RegExp(r'^gc-[a-z0-9]{10}$').hasMatch(g['id'] as String)) {
+          await db.insertChatIfAbsent(
+            Chat(
+              id: g['id'] as String,
+              kind: ChatKind.group,
+              title: (g['name'] as String?) ?? 'Group',
+              logo: (g['logo'] as String?)?.isEmpty == true
+                  ? null
+                  : g['logo'] as String?,
+              lastAt: now,
+              createdAt: (g['joinedAt'] as num?)?.toInt() ?? now,
+            ),
+          );
+        }
+      }
+    }
+    final dms = bundle['dms'];
+    if (dms is List) {
+      for (final d in dms.take(200)) {
+        if (d is Map &&
+            d['peerPub'] is String &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(d['peerPub'] as String) &&
+            d['roomId'] is String) {
+          await db.insertChatIfAbsent(
+            Chat(
+              id: d['roomId'] as String,
+              kind: ChatKind.dm,
+              title: (d['name'] as String?) ?? 'X Group user',
+              username: d['username'] as String?,
+              code: (d['code'] as String?)?.isEmpty == true
+                  ? null
+                  : d['code'] as String?,
+              peerPubkey: d['peerPub'] as String,
+              lastAt: now,
+            ),
+          );
+        }
+      }
+    }
+    await reloadChats();
+    unawaited(sync?.syncNow() ?? Future.value());
+  }
+
+  Future<void> _backupNow() async {
+    if (_accountPassword == null || _recoveryBlocked) return;
+    final envelope = await _encryptBundle(_accountPassword!);
+    await api.uploadBundle(envelope);
+    lastBackupAt = '${DateTime.now().millisecondsSinceEpoch}';
+    await db.setSetting('last_backup_at', lastBackupAt);
+  }
+
+  /// Sign in + restore identity/groups/DMs from encrypted bundle.
+  /// Returns a plain-language outcome for the UI.
+  Future<String> signIn(String username, String password) async {
+    final result = await api.login(
+      username.trim(),
+      password,
+      deviceId: identity.deviceId,
+      pubkey: identity.publicKeyHex,
+    );
     accountUsername = result.username;
+    hasRecoveryCode = result.hasRecoveryCode;
+    await db.setSetting('account_username', result.username);
+    final bundleText = result.bundle;
+    if (bundleText is String && bundleText.isNotEmpty) {
+      try {
+        final dec = await RecoveryCrypto.decryptEnvelope(
+          bundleText,
+          password,
+          'password',
+        );
+        _bundleKey = dec.bundleKey;
+        _recoveryWrap = dec.recoveryWrap;
+        final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
+        await _applyBundle(plain);
+        _accountPassword = password;
+        _recoveryBlocked = false;
+        notifyListeners();
+        return 'Identity restored on this phone.';
+      } catch (_) {
+        _recoveryBlocked = true;
+        notifyListeners();
+        return 'Signed in, but the saved backup could not be opened with this password. Nothing was changed.';
+      }
+    }
+    _accountPassword = password;
+    _recoveryBlocked = false;
+    try {
+      await _backupNow();
+    } catch (_) {}
+    notifyListeners();
+    return 'Signed in. Your identity is backed up (encrypted).';
+  }
+
+  /// Create account; returns the one-time recovery code to show.
+  Future<String> createAccount(String username, String password) async {
+    if (password.length < 8) {
+      throw ArgumentError('Password needs at least 8 characters.');
+    }
+    final code = RecoveryCrypto.generateRecoveryCode();
+    final envelope = await _encryptBundle(password, recoveryCode: code);
+    final result = await api.register(
+      username.trim(),
+      password,
+      bundle: envelope,
+      recoveryCode: code,
+      deviceId: identity.deviceId,
+      pubkey: identity.publicKeyHex,
+    );
+    accountUsername = result.username;
+    hasRecoveryCode = true;
+    _accountPassword = password;
+    _recoveryBlocked = false;
     await db.setSetting('account_username', result.username);
     notifyListeners();
-    return result;
+    return code;
   }
 
   Future<void> signOut() async {
     await api.logout();
     accountUsername = null;
+    _accountPassword = null;
+    _bundleKey = null;
+    _recoveryWrap = null;
+    await db.setSetting('account_username', null);
+    notifyListeners();
+  }
+
+  Future<void> changeAccountPassword(String current, String next) async {
+    if (next.length < 8) {
+      throw ArgumentError('Password needs at least 8 characters.');
+    }
+    final envelope = await _encryptBundle(next);
+    await api.changePassword(
+      currentPassword: current,
+      newPassword: next,
+      bundle: envelope,
+    );
+    _accountPassword = next;
+    notifyListeners();
+  }
+
+  /// Regenerate recovery code; returns it for one-time display.
+  Future<String> regenerateRecoveryCode() async {
+    final password = _accountPassword;
+    if (password == null) {
+      throw StateError('Sign in again to create a new recovery code.');
+    }
+    final code = RecoveryCrypto.generateRecoveryCode();
+    final envelope = await _encryptBundle(password, recoveryCode: code);
+    await api.setRecoveryCode(code, bundle: envelope);
+    hasRecoveryCode = true;
+    notifyListeners();
+    return code;
+  }
+
+  /// Forgot password: code opens bundle on-device, re-wrap under
+  /// new password, server revokes old sessions.
+  Future<String> forgotPassword(
+    String username,
+    String recoveryCode,
+    String newPassword,
+  ) async {
+    if (newPassword.length < 8) {
+      throw ArgumentError('Password needs at least 8 characters.');
+    }
+    final step1 = await api.forgotBundle(username.trim(), recoveryCode);
+    Map<String, dynamic>? plain;
+    final bundleText = step1.bundle;
+    if (bundleText is String && bundleText.isNotEmpty) {
+      final dec = await RecoveryCrypto.decryptEnvelope(
+        bundleText,
+        recoveryCode,
+        'recovery',
+      );
+      _bundleKey = dec.bundleKey;
+      _recoveryWrap = dec.recoveryWrap;
+      plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
+    }
+    final envelope = plain == null
+        ? null
+        : await _encryptBundle(newPassword, plain: plain);
+    final result = await api.forgotReset(
+      username: username.trim(),
+      recoveryCode: recoveryCode,
+      newPassword: newPassword,
+      bundle: envelope,
+      deviceId: identity.deviceId,
+      pubkey: identity.publicKeyHex,
+    );
+    accountUsername = result.username;
+    hasRecoveryCode = true;
+    _accountPassword = newPassword;
+    _recoveryBlocked = false;
+    await db.setSetting('account_username', result.username);
+    if (plain != null) await _applyBundle(plain);
+    notifyListeners();
+    return 'Password reset. Identity restored on this phone.';
+  }
+
+  Future<void> deleteAccount() async {
+    await api.deleteAccount();
+    accountUsername = null;
+    _accountPassword = null;
+    _bundleKey = null;
+    _recoveryWrap = null;
     await db.setSetting('account_username', null);
     notifyListeners();
   }

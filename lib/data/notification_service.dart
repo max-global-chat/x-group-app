@@ -10,6 +10,8 @@ class NotificationService {
     : _plugin = plugin ?? FlutterLocalNotificationsPlugin();
   final FlutterLocalNotificationsPlugin _plugin;
   void Function(String chatId)? onTapChat;
+  bool sound = true;
+  bool vibrate = true;
   bool _ready = false;
   String? _launchChatId;
   static const channelId = 'messages_v2';
@@ -102,8 +104,8 @@ class NotificationService {
           channelDescription: _channel.description,
           importance: Importance.high,
           priority: Priority.high,
-          playSound: true,
-          enableVibration: true,
+          playSound: sound,
+          enableVibration: vibrate,
           number: badgeCount > 0 ? badgeCount : null,
           category: AndroidNotificationCategory.message,
           visibility: NotificationVisibility.private,
@@ -111,7 +113,7 @@ class NotificationService {
         iOS: DarwinNotificationDetails(
           presentAlert: true,
           presentBadge: true,
-          presentSound: true,
+          presentSound: sound,
           badgeNumber: badgeCount,
         ),
       ),

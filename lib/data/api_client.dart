@@ -14,10 +14,32 @@ class ApiException implements Exception {
 }
 
 class AuthResult {
-  const AuthResult({required this.username, required this.token, this.bundle});
+  const AuthResult({
+    required this.username,
+    required this.token,
+    this.bundle,
+    this.hasRecoveryCode,
+    this.hasRecoveryWrap,
+    this.bundleUpdatedAt,
+  });
   final String username;
   final String token;
-  final Object? bundle; // encrypted identity backup; server cannot read it
+
+  /// Encrypted identity backup (string); server cannot read it.
+  final Object? bundle;
+  final bool? hasRecoveryCode;
+  final bool? hasRecoveryWrap;
+  final int? bundleUpdatedAt;
+
+  factory AuthResult.fromJson(Map<String, dynamic> body, String fallback) =>
+      AuthResult(
+        username: (body['username'] as String?) ?? fallback,
+        token: (body['token'] as String?) ?? '',
+        bundle: body['bundle'],
+        hasRecoveryCode: body['hasRecoveryCode'] as bool?,
+        hasRecoveryWrap: body['hasRecoveryWrap'] as bool?,
+        bundleUpdatedAt: (body['bundleUpdatedAt'] as num?)?.toInt(),
+      );
 }
 
 /// Client for the existing X Group backend (Hostinger PHP/MySQL).
@@ -75,38 +97,133 @@ class ApiClient {
   }
 
   /// POST /api/auth/login — optional account recovery, app works without it.
-  Future<AuthResult> login(String username, String password) async {
+  Future<AuthResult> login(
+    String username,
+    String password, {
+    String? deviceId,
+    String? pubkey,
+  }) async {
     final body = await _json(
       _client.post(
         Uri.parse('$baseUrl/auth/login'),
         headers: _headers,
-        body: jsonEncode({'username': username, 'password': password}),
+        body: jsonEncode({
+          'username': username,
+          'password': password,
+          'deviceId': ?deviceId,
+          'pubkey': ?pubkey,
+        }),
       ),
     );
-    final result = AuthResult(
-      username: (body['username'] as String?) ?? username,
-      token: (body['token'] as String?) ?? '',
-      bundle: body['bundle'],
-    );
+    final result = AuthResult.fromJson(body, username);
     token = result.token.isEmpty ? null : result.token;
     return result;
   }
 
   /// POST /api/auth/register
-  Future<AuthResult> register(String username, String password) async {
+  Future<AuthResult> register(
+    String username,
+    String password, {
+    String? bundle,
+    String? recoveryCode,
+    String? deviceId,
+    String? pubkey,
+  }) async {
     final body = await _json(
       _client.post(
         Uri.parse('$baseUrl/auth/register'),
         headers: _headers,
-        body: jsonEncode({'username': username, 'password': password}),
+        body: jsonEncode({
+          'username': username,
+          'password': password,
+          'bundle': ?bundle,
+          'recoveryCode': ?recoveryCode,
+          'deviceId': ?deviceId,
+          'pubkey': ?pubkey,
+        }),
       ),
     );
-    final result = AuthResult(
-      username: (body['username'] as String?) ?? username,
-      token: (body['token'] as String?) ?? '',
-    );
+    final result = AuthResult.fromJson(body, username);
     token = result.token.isEmpty ? null : result.token;
     return result;
+  }
+
+  Future<Map<String, dynamic>> _post(String path, Map<String, dynamic> body) =>
+      _json(
+        _client.post(
+          Uri.parse('$baseUrl$path'),
+          headers: _headers,
+          body: jsonEncode(body),
+        ),
+      );
+
+  /// POST /api/auth/bundle — replace encrypted backup (signed in).
+  Future<void> uploadBundle(String bundle) async {
+    await _post('/auth/bundle', {'bundle': bundle});
+  }
+
+  Future<void> changePassword({
+    required String currentPassword,
+    required String newPassword,
+    String? bundle,
+  }) async {
+    await _post('/auth/change-password', {
+      'currentPassword': currentPassword,
+      'newPassword': newPassword,
+      'bundle': bundle,
+    });
+  }
+
+  Future<void> setRecoveryCode(String recoveryCode, {String? bundle}) async {
+    await _post('/auth/recovery-code', {
+      'recoveryCode': recoveryCode,
+      'bundle': bundle,
+    });
+  }
+
+  /// Forgot step 1: username + recovery code -> encrypted bundle.
+  Future<AuthResult> forgotBundle(String username, String recoveryCode) async {
+    final body = await _post('/auth/forgot/bundle', {
+      'username': username,
+      'recoveryCode': recoveryCode,
+    });
+    return AuthResult.fromJson(body, username);
+  }
+
+  /// Forgot step 2: reset password, revoke all sessions.
+  Future<AuthResult> forgotReset({
+    required String username,
+    required String recoveryCode,
+    required String newPassword,
+    String? bundle,
+    String? deviceId,
+    String? pubkey,
+  }) async {
+    final body = await _post('/auth/forgot', {
+      'username': username,
+      'recoveryCode': recoveryCode,
+      'newPassword': newPassword,
+      'bundle': ?bundle,
+      'deviceId': ?deviceId,
+      'pubkey': ?pubkey,
+    });
+    final result = AuthResult.fromJson(body, username);
+    token = result.token.isEmpty ? null : result.token;
+    return result;
+  }
+
+  Future<void> deleteAccount() async {
+    try {
+      await _json(
+        _client.delete(
+          Uri.parse('$baseUrl/auth/account'),
+          headers: _headers,
+          body: '{}',
+        ),
+      );
+    } finally {
+      token = null;
+    }
   }
 
   Future<void> logout() async {
@@ -142,17 +259,34 @@ class ApiClient {
         .toList();
   }
 
-  /// GET /api/usernames/check?username= — availability for @username claim.
-  Future<bool> usernameAvailable(String username) async {
-    final body = await _json(
-      _client.get(
-        Uri.parse(
-          '$baseUrl/usernames/check',
-        ).replace(queryParameters: {'username': username}),
-        headers: _headers,
-      ),
-    );
-    return body['available'] == true;
+  /// GET /api/usernames/check?u= — availability. Null = unknown
+  /// (offline/503): never shown as available (PWA rule).
+  Future<bool?> usernameAvailable(String username) async {
+    try {
+      final body = await _json(
+        _client.get(
+          Uri.parse(
+            '$baseUrl/usernames/check',
+          ).replace(queryParameters: {'u': username}),
+          headers: _headers,
+        ),
+      );
+      return body['available'] as bool?;
+    } on ApiException {
+      return null;
+    }
+  }
+
+  /// POST /api/usernames/claim|change with signed Nostr proof.
+  Future<void> claimUsername({
+    required String username,
+    required Map<String, dynamic> proof,
+    required bool change,
+  }) async {
+    await _post(change ? '/usernames/change' : '/usernames/claim', {
+      'username': username,
+      'proof': proof,
+    });
   }
 
   /// POST /api/messages — publish one signed envelope to a room.

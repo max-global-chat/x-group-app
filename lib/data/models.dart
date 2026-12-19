@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 enum ChatKind { group, dm, saved }
 
 enum MessageStatus { pending, sending, sent, failed }
@@ -171,6 +173,7 @@ class Message {
     this.mediaIv,
     this.mediaTag,
     this.mediaHash,
+    this.poll,
   });
 
   final String id; // client UUID = idempotency key
@@ -233,6 +236,8 @@ class Message {
   final String? mediaIv;
   final String? mediaTag;
   final String? mediaHash;
+  final PollData? poll;
+  bool get isPoll => poll != null;
   bool get isVoice =>
       (mediaType?.startsWith('audio/') ?? false) || durationMs > 0;
 
@@ -280,6 +285,7 @@ class Message {
     'media_iv': mediaIv,
     'media_tag': mediaTag,
     'media_hash': mediaHash,
+    'poll_json': poll == null ? null : jsonEncode(poll!.toJson()),
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -321,6 +327,7 @@ class Message {
     mediaIv: m['media_iv'] as String?,
     mediaTag: m['media_tag'] as String?,
     mediaHash: m['media_hash'] as String?,
+    poll: PollData.fromStored(m['poll_json'] as String?),
   );
 
   Message copyWith({
@@ -333,10 +340,12 @@ class Message {
     bool? pinned,
     bool? edited,
     int? editedTs,
+    PollData? poll,
+    String? sender,
   }) => Message(
     id: id,
     chatId: chatId,
-    sender: sender,
+    sender: sender ?? this.sender,
     body: body ?? this.body,
     createdAt: createdAt,
     mine: mine,
@@ -368,6 +377,7 @@ class Message {
     mediaIv: clearDelivery ? null : mediaIv,
     mediaTag: clearDelivery ? null : mediaTag,
     mediaHash: clearDelivery ? null : mediaHash,
+    poll: poll ?? this.poll,
   );
 }
 
@@ -417,8 +427,134 @@ class Person {
 }
 
 class Profile {
-  const Profile({required this.displayName, this.username, this.code});
+  const Profile({
+    required this.displayName,
+    this.username,
+    this.code,
+    this.photo,
+  });
   final String displayName;
   final String? username;
   final String? code;
+
+  /// Data URL (<=30k chars, PWA shape) or null.
+  final String? photo;
+}
+
+/// Poll payload, PWA wire shape (type:'poll'). Validation mirrors
+/// the PWA sanitizer: question <=255, 2-12 options <=100 each.
+class PollData {
+  const PollData({
+    required this.question,
+    required this.options,
+    this.allowMultiple = true,
+    this.voterVis = 'everyone',
+    this.endAt = 0,
+    this.ended = false,
+    this.endedTs = 0,
+  });
+  final String question;
+  final List<String> options;
+  final bool allowMultiple;
+
+  /// everyone | onlyme | nobody (legacy hideVoters/anonymous
+  /// mirrors are derived on the wire).
+  final String voterVis;
+  final int endAt;
+  final bool ended;
+  final int endedTs;
+
+  bool get anonymous => voterVis == 'nobody';
+  bool get hideVoters => voterVis != 'everyone';
+  bool endedAtTime(int nowMs) => ended || (endAt > 0 && nowMs >= endAt);
+
+  bool canViewVotes({required bool isCreator}) => switch (voterVis) {
+    'everyone' => true,
+    'onlyme' => isCreator,
+    _ => false,
+  };
+
+  PollData copyWith({String? question, bool? ended, int? endedTs}) => PollData(
+    question: question ?? this.question,
+    options: options,
+    allowMultiple: allowMultiple,
+    voterVis: voterVis,
+    endAt: endAt,
+    ended: ended ?? this.ended,
+    endedTs: endedTs ?? this.endedTs,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'question': question,
+    'options': options,
+    'allowMultiple': allowMultiple,
+    'hideVoters': hideVoters,
+    'anonymous': anonymous,
+    'voterVis': voterVis,
+    'endAt': endAt,
+    'ended': ended,
+    if (endedTs > 0) 'endedTs': endedTs,
+  };
+
+  static PollData? fromWire(Map raw) {
+    final q = raw['question'];
+    final opts = raw['options'];
+    if (q is! String || q.trim().isEmpty || opts is! List) return null;
+    final options = <String>[];
+    for (final o in opts.take(12)) {
+      if (o is! String || o.trim().isEmpty) return null;
+      options.add(
+        o.trim().length > 100 ? o.trim().substring(0, 100) : o.trim(),
+      );
+    }
+    if (options.length < 2) return null;
+    var vis = raw['voterVis'];
+    if (vis != 'everyone' && vis != 'onlyme' && vis != 'nobody') {
+      vis = raw['anonymous'] == true
+          ? 'nobody'
+          : raw['hideVoters'] == true
+          ? 'hidden'
+          : 'everyone';
+    }
+    final endAt = raw['endAt'] is num ? (raw['endAt'] as num).toInt() : 0;
+    return PollData(
+      question: q.trim().length > 255 ? q.trim().substring(0, 255) : q.trim(),
+      options: options,
+      allowMultiple: raw['allowMultiple'] != false,
+      voterVis: vis as String,
+      endAt: endAt < 0 ? 0 : endAt,
+      ended: raw['ended'] == true,
+      endedTs: raw['endedTs'] is num ? (raw['endedTs'] as num).toInt() : 0,
+    );
+  }
+
+  static PollData? fromStored(String? json) {
+    if (json == null || json.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(json);
+      return decoded is Map ? fromWire(decoded) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// One voter's ballot on a poll (PWA pollVotes[pollId][byId]).
+class PollVote {
+  const PollVote({
+    required this.chatId,
+    required this.pollId,
+    required this.byId,
+    required this.byName,
+    required this.options,
+    required this.ts,
+    this.voterPub,
+  });
+  final String chatId;
+  final String pollId;
+  final String byId;
+  final String byName;
+  final List<int> options;
+  final int ts;
+  final String? voterPub;
 }

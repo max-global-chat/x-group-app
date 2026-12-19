@@ -59,6 +59,10 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             // Real keystore when env secrets are present; debug keys
             // otherwise so `flutter run --release` still works locally.
             // A debug-signed release APK must never be distributed.

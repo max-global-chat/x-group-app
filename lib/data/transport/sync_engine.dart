@@ -273,6 +273,14 @@ class SyncEngine {
         mediaTag: enc?.tagB64,
         mediaHash: enc?.hashHex,
       );
+    } else if (message.isPoll) {
+      object = Envelope.plainPoll(
+        message: message,
+        fromId: _deviceId,
+        name: p.displayName,
+        code: p.code,
+        username: p.username,
+      );
     } else {
       object = Envelope.plainText(
         message: message,
@@ -305,7 +313,9 @@ class SyncEngine {
           pushPreview: {
             'from': p.displayName,
             'group': '',
-            'kind': message.hasMedia
+            'kind': message.isPoll
+                ? 'poll'
+                : message.hasMedia
                 ? (message.isImage ? 'photo' : 'file')
                 : 'text',
             'text': message.hasMedia
@@ -437,6 +447,7 @@ class SyncEngine {
       case 'reactions':
       case 'edits':
       case 'pins':
+      case 'votes':
         await _ingestSideEvent(room, channel, object);
       case 'messages':
         final chat = await db.chat(room);
@@ -834,6 +845,10 @@ class SyncEngine {
     Map<String, dynamic> e, {
     required bool mine,
   }) async {
+    if (channel == 'votes') {
+      await _applyVote(room, e, mine: mine);
+      return;
+    }
     final targetId = e['targetId'];
     final byId = e['byId'];
     if (targetId is! String || targetId.isEmpty || targetId.length > 128) {
@@ -870,6 +885,16 @@ class SyncEngine {
         if (!mine && target.mine && byId != _deviceId) return;
         if (ts - target.createdAt > 15 * 60 * 1000) return;
         if (target.editedTs != null && ts <= target.editedTs!) return;
+        if (target.isPoll) {
+          final q = e['question'];
+          if (q is! String || q.trim().isEmpty || q.length > 255) return;
+          if (target.poll!.endedAtTime(ts)) return;
+          await db.updatePoll(
+            targetId,
+            target.poll!.copyWith(question: q.trim()),
+          );
+          return;
+        }
         final text = e['text'];
         if (text is! String || text.trim().isEmpty || text.length > 10000) {
           return;
@@ -880,6 +905,96 @@ class SyncEngine {
         if (kind != 'pin' && kind != 'unpin') return;
         await db.applyPin(targetId, kind == 'pin', ts);
     }
+  }
+
+  /// Poll vote / poll-end (PWA applyVote/applyPollEnd). Votes for
+  /// a not-yet-loaded poll are stored anyway and tally when the
+  /// poll arrives. One ballot per voter key; anonymous polls use
+  /// a per-poll token; a stored voterPub binding stops another
+  /// key moving/removing the ballot.
+  Future<void> _applyVote(
+    String room,
+    Map<String, dynamic> e, {
+    required bool mine,
+  }) async {
+    final pollId = e['pollId'];
+    final byId = e['byId'];
+    if (pollId is! String || pollId.isEmpty || pollId.length > 128) return;
+    if (byId is! String || byId.isEmpty || byId.length > 128) return;
+    final ts = e['ts'] is num
+        ? (e['ts'] as num).toInt()
+        : DateTime.now().millisecondsSinceEpoch;
+    final target = await db.messageById(pollId);
+    if (e['kind'] == 'poll-end') {
+      if (target == null || !target.isPoll || target.deleted) return;
+      if (target.senderId != null && target.senderId != byId) return;
+      if (target.poll!.ended) return;
+      await db.updatePoll(
+        pollId,
+        target.poll!.copyWith(ended: true, endedTs: ts),
+      );
+      return;
+    }
+    if (e['kind'] != 'vote') return;
+    final optionIdx = e['optionIdx'];
+    if (optionIdx is! num) return;
+    final idx = optionIdx.toInt();
+    if (idx < 0 || idx >= 12) return;
+    if (target != null) {
+      if (!target.isPoll || target.deleted) return;
+      if (idx >= target.poll!.options.length) return;
+      // Late vote rejected by its own ts; cast-in-time counts.
+      if (target.poll!.ended &&
+          target.poll!.endedTs > 0 &&
+          ts > target.poll!.endedTs) {
+        return;
+      }
+      if (target.poll!.endAt > 0 && ts > target.poll!.endAt) return;
+    }
+    final voterPub = e['_voterPub'] is String ? e['_voterPub'] as String : null;
+    final existing = await db.pollVote(room, pollId, byId);
+    if (existing?.voterPub != null &&
+        voterPub != null &&
+        existing!.voterPub != voterPub) {
+      return;
+    }
+    if (e['remove'] == true) {
+      if (existing == null) return;
+      final options = existing.options.where((o) => o != idx).toList();
+      await db.savePollVote(
+        PollVote(
+          chatId: room,
+          pollId: pollId,
+          byId: byId,
+          byName: existing.byName,
+          options: options,
+          ts: ts,
+          voterPub: existing.voterPub ?? voterPub,
+        ),
+      );
+      return;
+    }
+    if (voterPub != null) {
+      await db.deletePollVotesByPub(room, pollId, voterPub, byId);
+    }
+    final allowMultiple = target?.poll?.allowMultiple ?? true;
+    final options = allowMultiple
+        ? ({...?existing?.options, idx}.toList()..sort())
+        : [idx];
+    final anonymous = target?.poll?.anonymous ?? e['anonToken'] == true;
+    await db.savePollVote(
+      PollVote(
+        chatId: room,
+        pollId: pollId,
+        byId: byId,
+        byName: anonymous
+            ? 'Anonymous'
+            : ((e['byName'] as String?) ?? existing?.byName ?? 'Someone'),
+        options: options,
+        ts: ts,
+        voterPub: voterPub ?? existing?.voterPub,
+      ),
+    );
   }
 }
 

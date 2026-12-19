@@ -38,6 +38,10 @@ class SignalCrypto implements CryptoService {
   Future<bool> Function(String room, String channel, Map<String, dynamic>)?
   publishChannel;
 
+  /// Fired when a known pubkey presents a NEW Signal identity
+  /// (reinstall or impersonation) — UI warns + safety number.
+  void Function(String pubkey)? onIdentityChanged;
+
   static const _identityKey = 'signal_identity_v1';
   static const epochMs = 24 * 60 * 60 * 1000;
   static const archiveMax = 30;
@@ -295,6 +299,7 @@ class SignalCrypto implements CryptoService {
     }, conflictAlgorithm: ConflictAlgorithm.replace);
 
     if (identityChanged) {
+      onIdentityChanged?.call(pub);
       // Same Nostr key, new Signal identity (reinstall/impersonation):
       // drop the old session so the next distribution is a fresh
       // prekey message; the stored identity is replaced by
@@ -348,6 +353,123 @@ class SignalCrypto implements CryptoService {
       await _publishBundle(room);
     }
     return isNewPubkey ? 'new-member' : 'refresh';
+  }
+
+  /// Identity block for the encrypted recovery bundle (PWA
+  /// exportIdentity shape). Encrypt immediately; never log.
+  Future<Map<String, dynamic>?> exportSignalIdentity() async {
+    if (!await init()) return null;
+    return {
+      'identity': base64Encode(_pair!.serialize()),
+      'regId': _regId,
+      if (_signedPreKey != null)
+        'signedPrekey': {
+          'id': _signedPreKey!.id(),
+          'pub': base64Encode(_signedPreKey!.publicKey()),
+          'sig': base64Encode(_signedPreKey!.signature()),
+          'record': base64Encode(_signedPreKey!.serialize()),
+        },
+      if (_kyberPreKey != null)
+        'kyberPrekey': {
+          'id': _kyberPreKey!.id(),
+          'pub': base64Encode(_kyberPreKey!.getPublicKey().serialize()),
+          'sig': base64Encode(_kyberPreKey!.signature()),
+          'record': base64Encode(_kyberPreKey!.serialize()),
+        },
+    };
+  }
+
+  /// Import identity from a decrypted bundle: validate first,
+  /// wipe old-identity sessions/sender keys, then store. Caller
+  /// must re-init (ready flag reset here).
+  Future<bool> importSignalIdentity(Map<String, dynamic> signal) =>
+      _serialized(() async {
+        try {
+          await LibSignal.init();
+          final pair = IdentityKeyPair.deserialize(
+            bytes: base64Decode(signal['identity'] as String),
+          );
+          final regId = (signal['regId'] as num).toInt();
+          if (regId <= 0) return false;
+          SignedPreKeyRecord? sp;
+          KyberPreKeyRecord? kp;
+          final spRaw = signal['signedPrekey'];
+          if (spRaw is Map && spRaw['record'] is String) {
+            sp = SignedPreKeyRecord.deserialize(
+              bytes: base64Decode(spRaw['record'] as String),
+            );
+          }
+          final kpRaw = signal['kyberPrekey'];
+          if (kpRaw is Map && kpRaw['record'] is String) {
+            kp = KyberPreKeyRecord.deserialize(
+              bytes: base64Decode(kpRaw['record'] as String),
+            );
+          }
+          for (final table in [
+            'signal_sessions',
+            'signal_sender_keys',
+            'signal_identities',
+            'signal_dist_sent',
+            'signal_known',
+            'signal_room_keys',
+            'signal_archive',
+          ]) {
+            await _raw.delete(table);
+          }
+          await _storage.write(
+            key: _identityKey,
+            value: jsonEncode({
+              'identity': base64Encode(pair.serialize()),
+              'regId': regId,
+            }),
+          );
+          if (sp != null) {
+            await _stores.signedPreKey.storeSignedPreKey(sp.id(), sp);
+          }
+          if (kp != null) {
+            await _stores.kyberPreKey.storeKyberPreKey(kp.id(), kp);
+          }
+          _pair = pair;
+          _regId = regId;
+          _signedPreKey = sp;
+          _kyberPreKey = kp;
+          _stores.bindIdentity(_pair!, _regId);
+          await _loadOrCreatePreKeys();
+          _ready = true;
+          return true;
+        } catch (_) {
+          return false;
+        }
+      });
+
+  static String uuidFor(String pubHex) {
+    final b = pubHex.length >= 32 ? pubHex.substring(0, 32) : pubHex;
+    if (b.length < 32) return b;
+    return '${b.substring(0, 8)}-${b.substring(8, 12)}-'
+        '${b.substring(12, 16)}-${b.substring(16, 20)}-${b.substring(20, 32)}';
+  }
+
+  /// 60-digit safety number (libsignal Fingerprint, PWA parity:
+  /// 5200 iterations, version 2, uuid derived from Nostr pubkey).
+  /// Null until the peer bundle is known.
+  Future<String?> safetyNumber(String peerPub) async {
+    if (!await init()) return null;
+    final bundle = await _bundleFor(peerPub);
+    final peerKey = bundle?['identityKey'];
+    if (peerKey is! String || peerKey.isEmpty) return null;
+    try {
+      final fp = Fingerprint(
+        iterations: 5200,
+        version: 2,
+        localIdentifier: utf8.encode(uuidFor(_myPub)),
+        localPublicKey: _pair!.publicKey,
+        remoteIdentifier: utf8.encode(uuidFor(peerPub)),
+        remotePublicKey: base64Decode(peerKey),
+      );
+      return fp.displayString();
+    } catch (_) {
+      return null;
+    }
   }
 
   bool _validBundleShape(Map<String, dynamic> b) {

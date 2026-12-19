@@ -12,7 +12,7 @@ class AppDatabase {
   AppDatabase(this._db);
   final Database _db;
 
-  static const _version = 6;
+  static const _version = 7;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
@@ -107,6 +107,10 @@ class AppDatabase {
             await db.execute(sql);
           }
         }
+        if (oldVersion < 7) {
+          await addColumn('messages', 'poll_json TEXT');
+          await _createPollTables(db);
+        }
         if (oldVersion < 6) {
           for (final col in [
             'reply_to_id TEXT',
@@ -159,7 +163,8 @@ class AppDatabase {
             starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
             pinned_ts INTEGER NOT NULL DEFAULT 0,
             duration_ms INTEGER NOT NULL DEFAULT 0, peaks TEXT,
-            media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT)''');
+            media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT,
+            poll_json TEXT)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -179,6 +184,7 @@ class AppDatabase {
         await batch.commit(noResult: true);
         await _createGroupTables(db);
         await _createSlice6Tables(db);
+        await _createPollTables(db);
       },
     );
     return AppDatabase(db);
@@ -635,6 +641,7 @@ class AppDatabase {
         'member_changes',
         'reactions',
         'side_outbox',
+        'poll_votes',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -804,6 +811,97 @@ class AppDatabase {
     );
   }
 
+  static Future<void> _createPollTables(Database db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS poll_votes(
+      chat_id TEXT NOT NULL, poll_id TEXT NOT NULL, by_id TEXT NOT NULL,
+      by_name TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '',
+      ts INTEGER NOT NULL DEFAULT 0, voter_pub TEXT,
+      PRIMARY KEY(chat_id, poll_id, by_id))''');
+  }
+
+  Future<List<PollVote>> pollVotes(String chatId, String pollId) async {
+    final rows = await _db.query(
+      'poll_votes',
+      where: 'chat_id=? AND poll_id=?',
+      whereArgs: [chatId, pollId],
+      orderBy: 'ts DESC',
+    );
+    return rows
+        .map(
+          (r) => PollVote(
+            chatId: r['chat_id']! as String,
+            pollId: r['poll_id']! as String,
+            byId: r['by_id']! as String,
+            byName: (r['by_name'] as String?) ?? '',
+            options: ((r['options'] as String?) ?? '')
+                .split(',')
+                .where((e) => e.isNotEmpty)
+                .map((e) => int.tryParse(e) ?? -1)
+                .where((e) => e >= 0)
+                .toList(),
+            ts: (r['ts'] as int?) ?? 0,
+            voterPub: r['voter_pub'] as String?,
+          ),
+        )
+        .where((v) => v.options.isNotEmpty)
+        .toList();
+  }
+
+  Future<PollVote?> pollVote(String chatId, String pollId, String byId) async {
+    final rows = await _db.query(
+      'poll_votes',
+      where: 'chat_id=? AND poll_id=? AND by_id=?',
+      whereArgs: [chatId, pollId, byId],
+    );
+    if (rows.isEmpty) return null;
+    final all = await pollVotes(chatId, pollId);
+    return all.where((v) => v.byId == byId).firstOrNull;
+  }
+
+  Future<void> savePollVote(PollVote v) async {
+    if (v.options.isEmpty) {
+      await _db.delete(
+        'poll_votes',
+        where: 'chat_id=? AND poll_id=? AND by_id=?',
+        whereArgs: [v.chatId, v.pollId, v.byId],
+      );
+      return;
+    }
+    await _db.insert('poll_votes', {
+      'chat_id': v.chatId,
+      'poll_id': v.pollId,
+      'by_id': v.byId,
+      'by_name': v.byName,
+      'options': v.options.join(','),
+      'ts': v.ts,
+      'voter_pub': v.voterPub,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    // Bound: one ballot per voter, cap voters per poll.
+    await _db.rawDelete(
+      'DELETE FROM poll_votes WHERE chat_id=? AND poll_id=? AND by_id NOT IN '
+      '(SELECT by_id FROM poll_votes WHERE chat_id=? AND poll_id=? ORDER BY ts DESC LIMIT 5000)',
+      [v.chatId, v.pollId, v.chatId, v.pollId],
+    );
+  }
+
+  Future<void> deletePollVotesByPub(
+    String chatId,
+    String pollId,
+    String voterPub,
+    String keepById,
+  ) => _db.delete(
+    'poll_votes',
+    where: 'chat_id=? AND poll_id=? AND voter_pub=? AND by_id<>?',
+    whereArgs: [chatId, pollId, voterPub, keepById],
+  );
+
+  Future<void> updatePoll(String messageId, PollData poll) => _db.update(
+    'messages',
+    {'poll_json': jsonEncode(poll.toJson()), 'body': poll.question},
+    where: 'id=?',
+    whereArgs: [messageId],
+  );
+
   Future<void> close() => _db.close();
 }
 
@@ -915,6 +1013,9 @@ extension AppDatabaseE2ee on AppDatabase {
           'reply_to_sender': message.replyToSender,
           'reply_to_snippet': message.replyToSnippet,
           'duration_ms': message.durationMs,
+          'poll_json': message.poll == null
+              ? null
+              : jsonEncode(message.poll!.toJson()),
           'peaks': message.peaks.isEmpty ? null : message.peaks.join(','),
         },
         where: 'id = ?',
