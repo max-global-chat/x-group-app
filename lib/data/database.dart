@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+import 'feature_gaps.dart';
 import 'group_meta.dart';
 import 'privacy/privacy_database.dart';
 import 'models.dart';
@@ -177,6 +178,16 @@ class AppDatabase {
           await _createMediaSyncTables(db);
           await _createHardeningIndexes(db);
         }
+        if (oldVersion < 8) {
+          for (final col in [
+            'pinned_at INTEGER NOT NULL DEFAULT 0',
+            'archived INTEGER NOT NULL DEFAULT 0',
+            'folder TEXT',
+          ]) {
+            await addColumn('chats', col);
+          }
+          await _createFeatureGapTables(db);
+        }
       },
       onCreate: (db, _) async {
         final batch = db.batch();
@@ -196,7 +207,8 @@ class AppDatabase {
             join_state TEXT NOT NULL DEFAULT 'joined',
             locked_chat INTEGER NOT NULL DEFAULT 0,
             blocked INTEGER NOT NULL DEFAULT 0,
-            auto_download TEXT NOT NULL DEFAULT 'default')''');
+            pinned_at INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0, folder TEXT)''');
         batch.execute('''
           CREATE TABLE messages(
             id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -244,13 +256,17 @@ class AppDatabase {
         await _createCardTables(db);
         await _createHeldTable(db);
         await createPrivacyTables(db);
+        await _createFeatureGapTables(db);
       },
     );
     return AppDatabase(db);
   }
 
   Future<List<Chat>> chats() async {
-    final rows = await _db.query('chats', orderBy: 'last_at DESC, title ASC');
+    final rows = await _db.query(
+      'chats',
+      orderBy: '(pinned_at > 0) DESC, pinned_at DESC, last_at DESC, title ASC',
+    );
     return rows.map(Chat.fromMap).toList();
   }
 
@@ -259,11 +275,43 @@ class AppDatabase {
     return rows.isEmpty ? null : Chat.fromMap(rows.first);
   }
 
-  Future<void> upsertChat(Chat chat) => _db.insert(
-    'chats',
-    chat.toMap(),
-    conflictAlgorithm: ConflictAlgorithm.replace,
-  );
+  /// Upsert a chat, PRESERVING local organization (pin/archive/
+  /// folder) from the existing row: sync/group code rebuilds Chat
+  /// objects from meta and must never silently unpin/unarchive a
+  /// chat the user arranged. Organization changes go through
+  /// [updateChatOrganization] only.
+  Future<void> upsertChat(Chat chat) async {
+    final existing = await this.chat(chat.id);
+    final merged = existing == null
+        ? chat
+        : chat.copyWith(
+            pinnedAt: existing.pinnedAt,
+            archived: existing.archived,
+            folder: existing.folder,
+            clearFolder: existing.folder == null,
+          );
+    await _db.insert(
+      'chats',
+      merged.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> updateChatOrganization(
+    String chatId, {
+    int? pinnedAt,
+    bool? archived,
+    String? folder,
+    bool clearFolder = false,
+  }) async {
+    final values = <String, Object?>{
+      'pinned_at': ?pinnedAt,
+      if (archived != null) 'archived': archived ? 1 : 0,
+      if (clearFolder) 'folder': null else 'folder': ?folder,
+    };
+    if (values.isEmpty) return;
+    await _db.update('chats', values, where: 'id = ?', whereArgs: [chatId]);
+  }
 
   /// Latest [limit] messages, oldest-first for display. (Was
   /// ASC LIMIT: chats over the cap showed the oldest page and
@@ -955,6 +1003,8 @@ class AppDatabase {
         'event_rsvps',
         'held_messages',
         'reports',
+        'scheduled_messages',
+        'reminders',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -1452,6 +1502,94 @@ class AppDatabase {
   }
 
   Future<void> close() => _db.close();
+
+  // ---- feature gaps (DB v8): scheduled, reminders, search ----
+
+  static Future<void> _createFeatureGapTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS scheduled_messages(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+        body TEXT NOT NULL, send_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_scheduled_due '
+      'ON scheduled_messages(send_at)',
+    );
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS reminders(
+        id TEXT PRIMARY KEY, chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL, snippet TEXT NOT NULL DEFAULT '',
+        remind_at INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
+        done INTEGER NOT NULL DEFAULT 0)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_reminders_due '
+      'ON reminders(done, remind_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_messages_starred '
+      'ON messages(starred, created_at DESC)',
+    );
+  }
+
+  Future<void> insertScheduled(ScheduledMessage item) => _db.insert(
+    'scheduled_messages',
+    item.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.replace,
+  );
+
+  Future<List<ScheduledMessage>> scheduledFor(String chatId) async {
+    final rows = await _db.query(
+      'scheduled_messages',
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+      orderBy: 'send_at ASC',
+    );
+    return rows.map(ScheduledMessage.fromMap).toList();
+  }
+
+  Future<List<ScheduledMessage>> dueScheduled(int nowMs) async {
+    final rows = await _db.query(
+      'scheduled_messages',
+      where: 'send_at <= ?',
+      whereArgs: [nowMs],
+      orderBy: 'send_at ASC',
+    );
+    return rows.map(ScheduledMessage.fromMap).toList();
+  }
+
+  Future<void> deleteScheduled(String id) =>
+      _db.delete('scheduled_messages', where: 'id = ?', whereArgs: [id]);
+
+  Future<void> insertReminder(MessageReminder item) => _db.insert(
+    'reminders',
+    item.toMap(),
+    conflictAlgorithm: ConflictAlgorithm.replace,
+  );
+
+  Future<List<MessageReminder>> pendingReminders() async {
+    final rows = await _db.query(
+      'reminders',
+      where: 'done = 0',
+      orderBy: 'remind_at ASC',
+    );
+    return rows.map(MessageReminder.fromMap).toList();
+  }
+
+  Future<List<MessageReminder>> dueReminders(int nowMs) async {
+    final rows = await _db.query(
+      'reminders',
+      where: 'done = 0 AND remind_at <= ?',
+      whereArgs: [nowMs],
+      orderBy: 'remind_at ASC',
+    );
+    return rows.map(MessageReminder.fromMap).toList();
+  }
+
+  Future<void> completeReminder(String id) =>
+      _db.update('reminders', {'done': 1}, where: 'id = ?', whereArgs: [id]);
+
+  Future<void> deleteReminder(String id) =>
+      _db.delete('reminders', where: 'id = ?', whereArgs: [id]);
 }
 
 /// One automod-held message awaiting moderator approval.

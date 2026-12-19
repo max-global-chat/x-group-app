@@ -63,11 +63,11 @@ const nostrChannelFor = {
   'rsvps': 'rsvp',
   'pins': 'pin',
   'receipts': 'receipt',
+  'status': 'status',
   'keybundle': 'keybundle',
   'keydist': 'keydist',
   'keyreq': 'keyreq',
   'dmhello': 'dmhello',
-  'status': 'status',
   'privacy': 'privacy',
   'reports': 'reports',
 };
@@ -121,6 +121,7 @@ List<Map<String, dynamic>> nostrFilters(List<String> rooms, {String? myPub24}) {
     'rsvp': 100,
     'pin': 100,
     'receipt': 100,
+    'status': 50,
   };
   limits.forEach((chan, limit) {
     filters.add({

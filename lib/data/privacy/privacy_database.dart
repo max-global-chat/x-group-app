@@ -2,6 +2,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../database.dart';
 import '../models.dart';
+import '../feature_gaps.dart';
 import 'privacy_models.dart';
 
 /// Privacy/Status tables + queries (DB v8), as an extension so
@@ -311,20 +312,39 @@ extension AppDatabasePrivacy on AppDatabase {
   static const _searchBase =
       'm.deleted = 0 AND m.locked = 0 AND c.locked_chat = 0';
 
+  /// Unified message search: plain text (body/media name/sender,
+  /// LIKE-escaped) + optional [kind] filter. Locked chats and
+  /// view-once bodies never surface.
   Future<List<({Message message, String chatTitle})>> searchMessages(
     String query, {
     String? chatId,
+    MessageSearchKind kind = MessageSearchKind.all,
     int limit = 100,
   }) async {
     final q = query.trim();
-    if (q.isEmpty) return const [];
+    if (q.isEmpty && kind == MessageSearchKind.all) return const [];
+    final escaped = q
+        .replaceAll(r'\', r'\\')
+        .replaceAll('%', r'\%')
+        .replaceAll('_', r'\_');
+    final like = '%$escaped%';
+    final kindClause = switch (kind) {
+      MessageSearchKind.all => '',
+      MessageSearchKind.media => 'AND m.media_name IS NOT NULL ',
+      MessageSearchKind.links =>
+        "AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%') ",
+      MessageSearchKind.starred => 'AND m.starred = 1 ',
+    };
     final rows = await _db.rawQuery(
       'SELECT m.*, c.title AS _chat_title FROM messages m '
       'JOIN chats c ON c.id = m.chat_id WHERE $_searchBase '
-      'AND m.view_once = 0 AND m.body LIKE ? '
+      "AND m.view_once = 0 AND (m.body LIKE ? ESCAPE '\\' "
+      "OR m.media_name LIKE ? ESCAPE '\\' "
+      "OR m.sender LIKE ? ESCAPE '\\') "
+      '$kindClause'
       '${chatId != null ? 'AND m.chat_id = ? ' : ''}'
       'ORDER BY m.created_at DESC LIMIT ?',
-      ['%$q%', ?chatId, limit],
+      [like, like, like, ?chatId, limit],
     );
     return rows
         .map(

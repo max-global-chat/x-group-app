@@ -10,6 +10,8 @@ import '../data/account_service.dart';
 import '../data/api_client.dart';
 import '../data/crypto/signal_crypto.dart';
 import '../data/database.dart';
+import '../data/feature_gaps.dart';
+import '../data/translator.dart';
 import '../data/identity_service.dart';
 import '../data/group_meta.dart';
 import '../data/group_roles.dart';
@@ -304,6 +306,10 @@ class AppState extends ChangeNotifier {
     await reloadChats();
     ready = true;
     notifyListeners();
+    // Ticker only in the real app: tests (enableSync: false)
+    // drive processDueFeatureGaps manually, and a periodic
+    // timer would hang widget-test pumpAndSettle.
+    if (enableSync) startFeatureGapTicker();
     // Claim a saved-but-pending username in the background.
     if (usernamePending != null && usernameStatus == 'pending') {
       unawaited(claimUsername(usernamePending!).then((_) {}, onError: (_) {}));
@@ -434,6 +440,7 @@ class AppState extends ChangeNotifier {
   void dispose() {
     _backupTimer?.cancel();
     _backupDebounce?.cancel();
+    _gapTimer?.cancel();
     unawaited(sync?.dispose() ?? Future.value());
     super.dispose();
   }
@@ -1123,6 +1130,204 @@ class AppState extends ChangeNotifier {
     unawaited(sync?.publishTyping(chatId) ?? Future.value());
   }
 
+  // ---- feature gaps: organization, scheduled, reminders,
+  // forward, local search (docs/FEATURE-GAPS.md) ----
+
+  Timer? _gapTimer;
+
+  /// Start the 30s on-device ticker that sends due scheduled
+  /// messages and fires due reminders. Also runs once immediately
+  /// so anything that came due while the app was closed goes out
+  /// on open — the honest local-first limit: nothing is held on a
+  /// server, so a phone that is off cannot send (by design).
+  void startFeatureGapTicker() {
+    _gapTimer?.cancel();
+    unawaited(processDueFeatureGaps());
+    _gapTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => unawaited(processDueFeatureGaps()),
+    );
+  }
+
+  Future<void> setChatPinned(Chat chat, bool pinned) async {
+    await db.updateChatOrganization(
+      chat.id,
+      pinnedAt: pinned ? DateTime.now().millisecondsSinceEpoch : 0,
+    );
+    await reloadChats();
+  }
+
+  Future<void> setChatArchived(Chat chat, bool archived) async {
+    await db.updateChatOrganization(chat.id, archived: archived);
+    await reloadChats();
+  }
+
+  Future<void> setChatFolder(Chat chat, String? folder) async {
+    final name = folder?.trim();
+    await db.updateChatOrganization(
+      chat.id,
+      folder: (name == null || name.isEmpty) ? null : name,
+      clearFolder: name == null || name.isEmpty,
+    );
+    await reloadChats();
+  }
+
+  Future<ScheduledMessage> scheduleMessage(
+    Chat chat,
+    String text,
+    int sendAtMs,
+  ) async {
+    final body = text.trim();
+    if (body.isEmpty) throw StateError('Write a message first.');
+    final error = validateSchedule(
+      sendAtMs,
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    if (error != null) throw StateError(error);
+    final item = ScheduledMessage(
+      id: Ids.newId('sched'),
+      chatId: chat.id,
+      body: body,
+      sendAt: sendAtMs,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await db.insertScheduled(item);
+    notifyListeners();
+    return item;
+  }
+
+  Future<List<ScheduledMessage>> scheduledFor(String chatId) =>
+      db.scheduledFor(chatId);
+
+  Future<void> cancelScheduled(String id) async {
+    await db.deleteScheduled(id);
+    notifyListeners();
+  }
+
+  Future<MessageReminder> remindAbout(Message message, int remindAtMs) async {
+    if (remindAtMs <= DateTime.now().millisecondsSinceEpoch) {
+      throw StateError('Pick a future time for the reminder.');
+    }
+    final item = MessageReminder(
+      id: Ids.newId('rem'),
+      chatId: message.chatId,
+      messageId: message.id,
+      snippet: snippetOf(message),
+      remindAt: remindAtMs,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await db.insertReminder(item);
+    notifyListeners();
+    return item;
+  }
+
+  Future<List<MessageReminder>> pendingReminders() => db.pendingReminders();
+
+  Future<void> cancelReminder(String id) async {
+    await db.deleteReminder(id);
+    notifyListeners();
+  }
+
+  bool _processingGaps = false;
+
+  /// Send due scheduled messages through the normal E2EE path and
+  /// fire due reminders into Saved messages + a local notification.
+  /// Claim-then-send (delete first) so a crash cannot double-send;
+  /// on a send refusal the item is re-queued 15 minutes later.
+  Future<void> processDueFeatureGaps({int? nowMs}) async {
+    // A call during a run (bootstrap tick vs a just-due item)
+    // must not be dropped or double-claim: wait, then run.
+    while (_processingGaps) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    _processingGaps = true;
+    try {
+      final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+      for (final item in await db.dueScheduled(now)) {
+        await db.deleteScheduled(item.id);
+        final chat = await db.chat(item.chatId);
+        if (chat == null || chat.left) continue;
+        try {
+          await sendText(chat, item.body);
+        } catch (_) {
+          await db.insertScheduled(
+            ScheduledMessage(
+              id: item.id,
+              chatId: item.chatId,
+              body: item.body,
+              sendAt: now + 15 * 60 * 1000,
+              createdAt: item.createdAt,
+            ),
+          );
+        }
+      }
+      for (final item in await db.dueReminders(now)) {
+        await db.completeReminder(item.id);
+        final saved = await db.chat('saved');
+        if (saved != null) {
+          await sendText(saved, '⏰ Reminder: ${item.snippet}');
+        }
+        try {
+          await notifications.showMessage(
+            chatId: 'saved',
+            title: 'Reminder',
+            body: item.snippet,
+            showPreview: showPreview,
+          );
+        } catch (_) {
+          // Notification permission off: the Saved note still lands.
+        }
+      }
+    } finally {
+      _processingGaps = false;
+    }
+  }
+
+  /// Forward [messages] to each chat in [targets] through the
+  /// normal encrypted send path. Media already on this phone is
+  /// re-sent as a fresh encrypted attachment; media not downloaded
+  /// forwards as caption/filename text (keys never leave the
+  /// original chat). Returns how many messages were forwarded.
+  Future<int> forwardMessages(
+    List<Message> messages,
+    List<Chat> targets,
+  ) async {
+    final forwardable = messages.where(isForwardable).toList()
+      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    var sent = 0;
+    for (final target in targets) {
+      for (final m in forwardable) {
+        if (m.mediaPath != null && m.mediaName != null) {
+          await sendAttachment(
+            target,
+            sourcePath: m.mediaPath!,
+            fileName: m.mediaName!,
+            mimeType: m.mediaType,
+            size: m.mediaSize,
+            caption: m.body,
+            durationMs: m.durationMs,
+            peaks: m.peaks,
+          );
+          sent++;
+        } else {
+          final text = forwardFallbackText(m);
+          if (text.isEmpty) continue;
+          await sendText(target, text);
+          sent++;
+        }
+      }
+    }
+    await reloadChats();
+    return sent;
+  }
+
+  /// Local-only message search (query never leaves the phone).
+  Future<List<({Message message, String chatTitle})>> searchMessages(
+    String query, {
+    MessageSearchKind kind = MessageSearchKind.all,
+    String? chatId,
+  }) => db.searchMessages(query, kind: kind, chatId: chatId);
+
   /// Toggle my reaction (PWA toggleReaction semantics).
   Future<void> toggleReaction(Chat chat, Message message, String emoji) async {
     final mine = (await db.reactionsFor(chat.id))
@@ -1594,6 +1799,14 @@ class AppState extends ChangeNotifier {
     return chat;
   }
 
+  /// Ghost mode (privacy gate): no presence/typing/read receipts.
+  Future<void> setGhostMode(bool v) =>
+      setPrivacy(ghost: v, hideOnlineValue: v ? true : null);
+
+  /// On-device translation (never a server — see translator.dart).
+  TranslationResult translateMessage(String text) =>
+      OnDeviceTranslator.translate(text);
+
   Future<void> setEnterSend(bool v) async {
     enterSend = v;
     await db.setSetting('enter_send', v ? '1' : '0');
@@ -1755,6 +1968,8 @@ class AppState extends ChangeNotifier {
     bool allowMultiple = true,
     String voterVis = 'everyone',
     int endAt = 0,
+    int quizCorrect = -1,
+    String? quizExplanation,
   }) async {
     await _requireCanSend(chat);
     final poll = PollData.fromWire({
@@ -1763,6 +1978,9 @@ class AppState extends ChangeNotifier {
       'allowMultiple': allowMultiple,
       'voterVis': voterVis,
       'endAt': endAt,
+      if (quizCorrect >= 0) 'quizCorrect': quizCorrect,
+      if (quizExplanation != null && quizExplanation.trim().isNotEmpty)
+        'quizExplanation': quizExplanation.trim(),
     });
     if (poll == null) {
       throw ArgumentError('A poll needs a question and 2–12 options.');

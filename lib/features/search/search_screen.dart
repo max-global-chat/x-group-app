@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../app/app_state.dart';
 import '../../data/api_client.dart';
+import '../../data/feature_gaps.dart';
 import '../../data/models.dart';
 import '../../data/privacy/privacy_database.dart';
 import '../home/home_screen.dart';
@@ -35,12 +36,16 @@ class _SearchScreenState extends State<SearchScreen>
       const [];
   String? _error;
   bool _loading = false;
+  MessageSearchKind _kind = MessageSearchKind.all;
 
   @override
   void initState() {
     super.initState();
     _tabs.addListener(() {
-      if (!_tabs.indexIsChanging) _search(_query.text);
+      if (!_tabs.indexIsChanging) {
+        setState(() {});
+        _search(_query.text);
+      }
     });
     _search('');
   }
@@ -100,7 +105,11 @@ class _SearchScreenState extends State<SearchScreen>
           ];
           if (mounted) setState(() => _messages = r);
         } else {
-          final r = await db.searchMessages(value, chatId: widget.chatId);
+          final r = await db.searchMessages(
+            value,
+            chatId: widget.chatId,
+            kind: _kind,
+          );
           if (mounted) setState(() => _messages = r);
         }
       case 2:
@@ -165,6 +174,33 @@ class _SearchScreenState extends State<SearchScreen>
               ),
             ),
           ),
+          if (_tabs.index == 1)
+            SizedBox(
+              height: 44,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                children: [
+                  for (final (kind, label) in const [
+                    (MessageSearchKind.all, 'All'),
+                    (MessageSearchKind.media, 'Media & files'),
+                    (MessageSearchKind.links, 'Links'),
+                    (MessageSearchKind.starred, 'Starred'),
+                  ])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text(label),
+                        selected: _kind == kind,
+                        onSelected: (_) {
+                          setState(() => _kind = kind);
+                          _search(_query.text);
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
           if (_loading) const LinearProgressIndicator(),
           if (_error != null)
             Padding(

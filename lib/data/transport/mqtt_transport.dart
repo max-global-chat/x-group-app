@@ -54,6 +54,7 @@ const mqttChannels = [
   'votes',
   'receipts',
   'rsvps',
+  'status',
   'keybundle',
   'keydist',
   'keyreq',

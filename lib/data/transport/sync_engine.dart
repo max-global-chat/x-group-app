@@ -95,6 +95,8 @@ class SyncEngine {
   final MqttTransport? mqtt;
   final NostrTransport? nostr;
   final void Function()? onChanged;
+
+  /// Ghost mode: publish no presence/profile/typing at all.
   final String? Function()? openChatId;
   bool showPreview;
   bool autoDownloadMedia;
@@ -1592,7 +1594,15 @@ class SyncEngine {
     Map<String, dynamic> event,
   ) async {
     await _applySideEvent(room, channel, event, mine: true);
-    await db.queueSideEvent(event['id'] as String, room, channel, event);
+    // Queue key includes the room: one event fanned out to
+    // several rooms (status audiences) must queue per room,
+    // while the payload id stays identical for receiver dedupe.
+    await db.queueSideEvent(
+      '${event['id']}|$room|$channel',
+      room,
+      channel,
+      event,
+    );
     await flushSideEvents();
     onChanged?.call();
   }

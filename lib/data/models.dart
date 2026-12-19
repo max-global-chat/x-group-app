@@ -49,6 +49,9 @@ class Chat {
     this.joinState = 'joined',
     this.lockedChat = false,
     this.blocked = false,
+    this.pinnedAt = 0,
+    this.archived = false,
+    this.folder,
   });
 
   final String id;
@@ -85,6 +88,14 @@ class Chat {
   final bool lockedChat;
   final bool blocked;
 
+  /// Local-only organization (DB v8, feature-gaps): pin-to-top
+  /// timestamp (0 = unpinned), archive flag, custom folder name.
+  /// Never synced — how YOU arrange your list is nobody's business.
+  final int pinnedAt;
+  final bool archived;
+  final String? folder;
+  bool get pinnedChat => pinnedAt > 0;
+
   Map<String, Object?> toMap() => {
     'id': id,
     'kind': kind.name,
@@ -108,6 +119,9 @@ class Chat {
     'join_state': joinState,
     'locked_chat': lockedChat ? 1 : 0,
     'blocked': blocked ? 1 : 0,
+    'pinned_at': pinnedAt,
+    'archived': archived ? 1 : 0,
+    'folder': folder,
   };
 
   factory Chat.fromMap(Map<String, Object?> m) => Chat(
@@ -133,6 +147,9 @@ class Chat {
     joinState: (m['join_state'] as String?) ?? 'joined',
     lockedChat: ((m['locked_chat'] as int?) ?? 0) == 1,
     blocked: ((m['blocked'] as int?) ?? 0) == 1,
+    pinnedAt: (m['pinned_at'] as int?) ?? 0,
+    archived: ((m['archived'] as int?) ?? 0) == 1,
+    folder: m['folder'] as String?,
   );
 
   Chat copyWith({
@@ -155,6 +172,10 @@ class Chat {
     String? joinState,
     bool? lockedChat,
     bool? blocked,
+    int? pinnedAt,
+    bool? archived,
+    String? folder,
+    bool clearFolder = false,
   }) => Chat(
     id: id,
     kind: kind,
@@ -178,6 +199,9 @@ class Chat {
     joinState: joinState ?? this.joinState,
     lockedChat: lockedChat ?? this.lockedChat,
     blocked: blocked ?? this.blocked,
+    pinnedAt: pinnedAt ?? this.pinnedAt,
+    archived: archived ?? this.archived,
+    folder: clearFolder ? null : (folder ?? this.folder),
   );
 }
 
@@ -573,6 +597,8 @@ class PollData {
     this.endAt = 0,
     this.ended = false,
     this.endedTs = 0,
+    this.quizCorrect = -1,
+    this.quizExplanation,
   });
   final String question;
   final List<String> options;
@@ -584,6 +610,14 @@ class PollData {
   final int endAt;
   final bool ended;
   final int endedTs;
+
+  /// Quiz mode: index of the correct option, -1 = normal poll.
+  /// Single-answer by definition; the answer reveals after you
+  /// vote or the poll ends. Wire fields are additive — older
+  /// clients see a normal poll.
+  final int quizCorrect;
+  final String? quizExplanation;
+  bool get isQuiz => quizCorrect >= 0 && quizCorrect < options.length;
 
   bool get anonymous => voterVis == 'nobody';
   bool get hideVoters => voterVis != 'everyone';
@@ -603,6 +637,8 @@ class PollData {
     endAt: endAt,
     ended: ended ?? this.ended,
     endedTs: endedTs ?? this.endedTs,
+    quizCorrect: quizCorrect,
+    quizExplanation: quizExplanation,
   );
 
   Map<String, dynamic> toJson() => {
@@ -615,6 +651,8 @@ class PollData {
     'endAt': endAt,
     'ended': ended,
     if (endedTs > 0) 'endedTs': endedTs,
+    if (isQuiz) 'quizCorrect': quizCorrect,
+    if (isQuiz && quizExplanation != null) 'quizExplanation': quizExplanation,
   };
 
   static PollData? fromWire(Map raw) {
@@ -638,14 +676,28 @@ class PollData {
           : 'everyone';
     }
     final endAt = raw['endAt'] is num ? (raw['endAt'] as num).toInt() : 0;
+    final quizRaw = raw['quizCorrect'];
+    final quizCorrect =
+        quizRaw is num &&
+            quizRaw.toInt() >= 0 &&
+            quizRaw.toInt() < options.length
+        ? quizRaw.toInt()
+        : -1;
+    final quizExplanation = raw['quizExplanation'];
     return PollData(
       question: q.trim().length > 255 ? q.trim().substring(0, 255) : q.trim(),
       options: options,
-      allowMultiple: raw['allowMultiple'] != false,
+      allowMultiple: quizCorrect >= 0 ? false : raw['allowMultiple'] != false,
       voterVis: vis as String,
       endAt: endAt < 0 ? 0 : endAt,
       ended: raw['ended'] == true,
       endedTs: raw['endedTs'] is num ? (raw['endedTs'] as num).toInt() : 0,
+      quizCorrect: quizCorrect,
+      quizExplanation: quizCorrect >= 0 && quizExplanation is String
+          ? (quizExplanation.length > 500
+                ? quizExplanation.substring(0, 500)
+                : quizExplanation)
+          : null,
     );
   }
 
