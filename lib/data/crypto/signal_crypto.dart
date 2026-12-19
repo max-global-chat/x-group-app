@@ -533,6 +533,7 @@ class SignalCrypto implements CryptoService {
       columns: ['pubkey'],
       where: 'room = ?',
       whereArgs: [room],
+      orderBy: 'last_seen DESC',
     );
     return rows.map((r) => r['pubkey']! as String).toList();
   }
@@ -660,6 +661,18 @@ class SignalCrypto implements CryptoService {
     }
   }
 
+  /// Immediate sender-key fanout bound. Rotating in a
+  /// 5,000-member group must not pairwise-encrypt + publish
+  /// 5,000 keydist objects before the next message can send:
+  /// the 256 most-recently-seen members get it now, everyone
+  /// else heals lazily via bundle/keyreq when they next open
+  /// the group (locked placeholder + key request, existing
+  /// heal path). Cost per rotation/send is O(256), not O(n).
+  static const fanoutLimit = 256;
+
+  static List<String> fanoutTargets(List<String> membersByRecency) =>
+      membersByRecency.take(fanoutLimit).toList();
+
   /// Rotate: retire current distribution into prev (36h grace in
   /// the PWA; here prev is kept until the next rotation replaces
   /// it) + archive, create a fresh one, fan out to room members.
@@ -677,7 +690,7 @@ class SignalCrypto implements CryptoService {
         prevTs: DateTime.now().millisecondsSinceEpoch,
       );
       await _createDistribution(room);
-      for (final pub in await knownMembers(room)) {
+      for (final pub in fanoutTargets(await knownMembers(room))) {
         if (_dmEligible(room, pub)) {
           await _sendDistributionTo(room, pub);
           if (!await _isKnown(room, pub)) await _sendArchiveTo(room, pub);
@@ -1075,8 +1088,9 @@ class SignalCrypto implements CryptoService {
         st = await _roomKey(room);
       }
       if (st.dist == null) return null;
-      // Fan this room's sender key out before the ciphertext.
-      for (final pub in await knownMembers(room)) {
+      // Fan this room's sender key out before the ciphertext
+      // (bounded: most-recent 256; the rest heal on keyreq).
+      for (final pub in fanoutTargets(await knownMembers(room))) {
         if (_dmEligible(room, pub)) {
           try {
             await _sendDistributionTo(room, pub);

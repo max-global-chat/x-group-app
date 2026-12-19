@@ -37,6 +37,14 @@ abstract final class Envelope {
       ? v
       : null;
 
+  /// Inline media data URL, bounded. Stickers mirror the web cap
+  /// (data URL <=120k chars); other inline media <=700k.
+  static String? _cleanMediaData(Object? v, {required bool sticker}) {
+    if (v is! String || !v.startsWith('data:')) return null;
+    if (v.length > (sticker ? 130000 : 700000)) return null;
+    return v;
+  }
+
   static List<int> _cleanPeaks(Object? v) {
     if (v is! List) return const [];
     return v
@@ -104,7 +112,9 @@ abstract final class Envelope {
   }) => {
     'v': 1,
     'id': message.id,
-    'type': message.isVoice
+    'type': message.isSticker
+        ? 'sticker'
+        : message.isVoice
         ? 'audio'
         : message.isImage
         ? 'image'
@@ -121,6 +131,7 @@ abstract final class Envelope {
     'fileName': message.mediaName ?? 'file',
     'fileType': message.mediaType ?? 'application/octet-stream',
     'fileSize': message.mediaSize,
+    if (message.isSticker) 'stickerId': message.mediaName,
     'data': ?dataUrl,
     'url': ?url,
     // Hosted-media AES-256-GCM material (PWA fields); this object
@@ -153,6 +164,56 @@ abstract final class Envelope {
     'type': 'poll',
     'username': ?username,
     ...message.poll!.toJson(),
+    'fromId': fromId,
+    'name': name,
+    'code': code ?? '',
+    'country': '',
+    'ts': message.createdAt,
+    '_room': message.chatId,
+    'expiresAt': ?message.expiresAt,
+  };
+
+  /// Contact card: type:'text' + readable fallback + `contact`
+  /// payload. The web sanitizer drops unknown types, so a
+  /// type:'contact' message would vanish there; this shape shows
+  /// the fallback text on web and the card on native.
+  static Map<String, dynamic> plainContact({
+    required Message message,
+    required String fromId,
+    required String name,
+    String? code,
+    String? username,
+  }) => {
+    'v': 1,
+    'id': message.id,
+    'type': 'text',
+    'username': ?username,
+    'text': message.contact!.fallbackText,
+    'contact': message.contact!.toJson(),
+    'fromId': fromId,
+    'name': name,
+    'code': code ?? '',
+    'country': '',
+    'ts': message.createdAt,
+    '_room': message.chatId,
+    'expiresAt': ?message.expiresAt,
+  };
+
+  /// Event card: exact web type:'event' shape, plus a text
+  /// fallback older native builds show instead of "Message".
+  static Map<String, dynamic> plainEvent({
+    required Message message,
+    required String fromId,
+    required String name,
+    String? code,
+    String? username,
+  }) => {
+    'v': 1,
+    'id': message.id,
+    'type': 'event',
+    'username': ?username,
+    'text': message.body,
+    ...message.event!.toJson(),
     'fromId': fromId,
     'name': name,
     'code': code ?? '',
@@ -261,6 +322,7 @@ abstract final class Envelope {
     final ts = raw['ts'];
     final text = raw['text'] as String? ?? '';
     final isMedia = const {
+      'sticker',
       'image',
       'video',
       'hosted-video',
@@ -268,8 +330,15 @@ abstract final class Envelope {
       'file',
       'document',
     }.contains(type);
+    final contact = ContactCard.fromWire(raw['contact']);
+    final event = type == 'event' ? EventData.fromWire(raw) : null;
     final body = switch (type) {
-      'text' => text,
+      'text' => contact?.fallbackText ?? text,
+      'sticker' => '🧩 Sticker',
+      'event' =>
+        event == null
+            ? (text.isNotEmpty ? text : '📅 Event')
+            : '📅 ${event.title}',
       'image' => text.isNotEmpty ? text : '📷 Photo',
       'video' || 'hosted-video' => text.isNotEmpty ? text : '🎬 Video',
       'audio' => '🎤 Voice note',
@@ -282,6 +351,7 @@ abstract final class Envelope {
     };
     if (type == 'text' && body.isEmpty) return null;
     if (type == 'poll' && PollData.fromWire(raw) == null) return null;
+    if (type == 'event' && event == null && text.isEmpty) return null;
     final own =
         (authorPubkey != null && authorPubkey == myPubkey) ||
         (fromId.isNotEmpty && fromId == myDeviceId);
@@ -298,13 +368,21 @@ abstract final class Envelope {
         status: MessageStatus.sent,
         senderPubkey: authorPubkey,
         senderId: fromId.isEmpty ? null : fromId,
-        mediaName: isMedia ? (raw['fileName'] as String? ?? 'file') : null,
-        mediaType: isMedia ? raw['fileType'] as String? : null,
+        mediaName: isMedia
+            ? (raw['fileName'] as String? ??
+                  (type == 'sticker' ? 'sticker.webp' : 'file'))
+            : null,
+        mediaType: isMedia
+            ? (raw['fileType'] as String? ??
+                  (type == 'sticker' ? 'image/webp' : null))
+            : null,
         mediaSize: isMedia && raw['fileSize'] is num
             ? (raw['fileSize'] as num).toInt()
             : 0,
         mediaUrl: isMedia ? raw['url'] as String? : null,
-        mediaData: isMedia ? raw['data'] as String? : null,
+        mediaData: isMedia
+            ? _cleanMediaData(raw['data'], sticker: type == 'sticker')
+            : null,
         mediaKey: isMedia ? _cleanB64(raw['mediaKey'], 44) : null,
         mediaIv: isMedia ? _cleanB64(raw['mediaIv'], 16) : null,
         mediaTag: isMedia ? _cleanB64(raw['mediaTag'], 24) : null,
@@ -323,6 +401,9 @@ abstract final class Envelope {
         replyToSnippet: _replyField(raw, 'snippet'),
         expiresAt: _validExpiresAt(raw['expiresAt'], ts),
         poll: type == 'poll' ? PollData.fromWire(raw) : null,
+        isSticker: type == 'sticker',
+        contact: contact,
+        event: event,
       ),
       ownEcho: own,
       senderUsername: raw['username'] is String

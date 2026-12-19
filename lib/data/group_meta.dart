@@ -17,6 +17,91 @@ import 'transport/nostr_event.dart';
 /// additionally need the signed `_actorEv` proof binding the
 /// actor's device id, the field clock AND a digest of the value
 /// (see [GroupMetaProtocol.verifyActor]).
+
+/// Strict group-size policy: 5,000 members maximum, exactly.
+/// No >5,000 / 100k mode exists. Existing members are never
+/// locked out; the cap blocks NEW joins/approvals/invites only.
+/// Counting is the monotonic meta memberCount (leavers are not
+/// tracked, so it over-counts — fail-safe for the cap, same as
+/// web). Honest-users enforcement: a modified client can ignore
+/// it locally, but honest clients + server push registration
+/// refuse to grow a room past the cap.
+abstract final class GroupCap {
+  static const maxMembers = 5000;
+  static const almostFullAt = 4500;
+
+  /// Above this, joins are silent (no join notices/history spam).
+  static const silentJoinAbove = 100;
+
+  /// Above this, the mentions-only notification option applies.
+  static const smartNotifyAbove = 500;
+
+  /// @all/@admin are admin-only above this many members
+  /// (WhatsApp @all rule, same as web canUseAll).
+  static const allMentionAdminAbove = 32;
+
+  /// Roster page size for the members list (30–50 band).
+  static const memberPageSize = 50;
+
+  static int clampCount(num? raw) {
+    if (raw == null || raw.isNaN) return 0;
+    final n = raw.toInt();
+    return n < 0 ? 0 : (n > maxMembers ? maxMembers : n);
+  }
+
+  static bool isFull(int knownCount) => knownCount >= maxMembers;
+  static bool isAlmostFull(int knownCount) =>
+      knownCount >= almostFullAt && knownCount < maxMembers;
+
+  /// A new person may join only below the cap. Someone already
+  /// in the group always may (re-open, restore, second device
+  /// sign-in) — the cap never locks existing members out.
+  static bool canJoin(int knownCount, {required bool alreadyMember}) =>
+      alreadyMember || knownCount < maxMembers;
+
+  static bool silentJoin(int knownCount) => knownCount > silentJoinAbove;
+
+  static bool smartNotifyApplies(int knownCount) =>
+      knownCount > smartNotifyAbove;
+
+  /// True when [text] uses @all/@admin and the sender may not:
+  /// above 32 members only admins may mention everyone/admins.
+  static bool mentionBlocked(
+    String text, {
+    required int knownCount,
+    required bool isAdmin,
+  }) {
+    if (isAdmin || knownCount <= allMentionAdminAbove) return false;
+    return RegExp(
+      r'(^|\s)@(all|admin|admins)\b',
+      caseSensitive: false,
+    ).hasMatch(text);
+  }
+
+  /// Does [body] mention me (for mentions-only notifications)?
+  /// Matches @username, @display-name, @all and @admin (the last
+  /// two only count when the sender was allowed to use them —
+  /// the caller passes [senderIsAdmin]).
+  static bool mentionsMe(
+    String body, {
+    String? username,
+    String? displayName,
+    bool senderIsAdmin = false,
+  }) {
+    final lower = body.toLowerCase();
+    bool has(String token) =>
+        token.isNotEmpty &&
+        RegExp(
+          '(^|\\s)@${RegExp.escape(token.toLowerCase())}\\b',
+        ).hasMatch(lower);
+    if (has(username ?? '') || has(displayName ?? '')) return true;
+    if (senderIsAdmin && (has('all') || has('admin') || has('admins'))) {
+      return true;
+    }
+    return false;
+  }
+}
+
 abstract final class GroupMetaProtocol {
   static const disappearValues = [0, 86400000, 604800000, 7776000000];
   static const maxNameLength = 40;

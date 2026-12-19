@@ -10,6 +10,7 @@ import '../media_store.dart';
 import '../notification_service.dart';
 import '../crypto/signal_crypto.dart';
 import '../group_service.dart';
+import '../group_meta.dart';
 import 'blossom_client.dart';
 import 'envelope.dart';
 import 'media_crypto.dart';
@@ -52,6 +53,7 @@ class SyncEngine {
     MediaStore? mediaStore,
     BlossomClient? blossom,
     this.autoDownloadMedia = true,
+    this.mentionsOnlyLargeGroups = true,
     CryptoService? crypto,
     GroupService? groupService,
   }) : mediaStore = mediaStore ?? MediaStore(),
@@ -92,6 +94,11 @@ class SyncEngine {
   bool showPreview;
   bool autoDownloadMedia;
 
+  /// Smart notifications: in groups over 500 members, only
+  /// mentions notify (user option, default on). Unread/badge
+  /// still count every message.
+  bool mentionsOnlyLargeGroups = true;
+
   /// Ephemeral awareness (slice 6): typing/presence/profile are
   /// public metadata like the PWA — never message content.
   void Function(String room, String id, String name)? onTyping;
@@ -129,16 +136,19 @@ class SyncEngine {
     var remaining = legs.length;
     for (final leg in legs) {
       unawaited(
-        leg.then((ok) {
-          if (ok && !completer.isCompleted) completer.complete(true);
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }, onError: (_) {
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }),
+        leg.then(
+          (ok) {
+            if (ok && !completer.isCompleted) completer.complete(true);
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+          onError: (_) {
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+        ),
       );
     }
     return completer.future;
@@ -355,6 +365,22 @@ class SyncEngine {
         mediaTag: enc?.tagB64,
         mediaHash: enc?.hashHex,
       );
+    } else if (message.isContact) {
+      object = Envelope.plainContact(
+        message: message,
+        fromId: _deviceId,
+        name: p.displayName,
+        code: p.code,
+        username: p.username,
+      );
+    } else if (message.isEvent) {
+      object = Envelope.plainEvent(
+        message: message,
+        fromId: _deviceId,
+        name: p.displayName,
+        code: p.code,
+        username: p.username,
+      );
     } else if (message.isPoll) {
       object = Envelope.plainPoll(
         message: message,
@@ -398,10 +424,18 @@ class SyncEngine {
             'group': '',
             'kind': message.isPoll
                 ? 'poll'
+                : message.isSticker
+                ? 'sticker'
+                : message.isContact
+                ? 'contact'
+                : message.isEvent
+                ? 'event'
                 : message.hasMedia
                 ? (message.isImage ? 'photo' : 'file')
                 : 'text',
-            'text': message.hasMedia
+            'text': message.isSticker
+                ? 'Sticker'
+                : message.hasMedia && !message.isContact && !message.isEvent
                 ? (message.mediaName ?? 'File')
                 : (message.body.length > 120
                       ? message.body.substring(0, 120)
@@ -451,8 +485,9 @@ class SyncEngine {
     if (chat != null &&
         (chat.left ||
             chat.joinState == 'waiting' ||
-            chat.joinState == 'declined')) {
-      return false; // approval gate: meta/joinreq only, no messages
+            chat.joinState == 'declined' ||
+            chat.joinState == 'full')) {
+      return false; // approval/full gate: meta only, no messages
     }
     var cursor = int.tryParse(await db.setting('sync_cursor:$room') ?? '') ?? 0;
     var changed = false;
@@ -544,13 +579,15 @@ class SyncEngine {
       case 'edits':
       case 'pins':
       case 'votes':
+      case 'rsvps':
         await _ingestSideEvent(room, channel, object);
       case 'messages':
         final chat = await db.chat(room);
         if (chat != null &&
             (chat.left ||
                 chat.joinState == 'waiting' ||
-                chat.joinState == 'declined')) {
+                chat.joinState == 'declined' ||
+                chat.joinState == 'full')) {
           return;
         }
         await _ingestMessageObject(room, object, authorPubkey: authorPubkey);
@@ -569,11 +606,7 @@ class SyncEngine {
           final from = object['from'];
           if (from is String) {
             unawaited(
-              crypto.requestKeys(
-                room,
-                from,
-                dist: object['dist'] as String?,
-              ),
+              crypto.requestKeys(room, from, dist: object['dist'] as String?),
             );
           }
         }
@@ -809,7 +842,9 @@ class SyncEngine {
 
   String get cryptoDiagnostics {
     final c = crypto;
-    final extra = c is SignalCrypto ? c.diagnostics : 'crypto: ready=${c.isReady}';
+    final extra = c is SignalCrypto
+        ? c.diagnostics
+        : 'crypto: ready=${c.isReady}';
     return 'Locked messages: $lastLockedCount'
         '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
         '$extra';
@@ -878,6 +913,10 @@ class SyncEngine {
           replyToId: inbound.message.replyToId,
           replyToSender: inbound.message.replyToSender,
           replyToSnippet: inbound.message.replyToSnippet,
+          poll: inbound.message.poll,
+          isSticker: inbound.message.isSticker,
+          contact: inbound.message.contact,
+          event: inbound.message.event,
         ),
       );
       changed = true;
@@ -935,7 +974,26 @@ class SyncEngine {
       unawaited(_saveInboundMedia(message));
     }
     final chat = await db.chat(room);
-    if (!isOpen && chat != null && !chat.muted) {
+    var notify = !isOpen && chat != null && !chat.muted;
+    if (notify &&
+        mentionsOnlyLargeGroups &&
+        chat.kind == ChatKind.group &&
+        !message.locked) {
+      final meta = await db.groupMetaJson(room);
+      final count = GroupCap.clampCount(meta?['memberCount'] as num?);
+      if (GroupCap.smartNotifyApplies(count)) {
+        final senderIsAdmin = GroupMetaProtocol.cleanAdmins(
+          meta?['admins'],
+        ).any((a) => a.id == message.senderId);
+        notify = GroupCap.mentionsMe(
+          message.body,
+          username: profile().username,
+          displayName: profile().displayName,
+          senderIsAdmin: senderIsAdmin,
+        );
+      }
+    }
+    if (notify && chat != null) {
       await notifications.showMessage(
         chatId: room,
         title: chat.kind == ChatKind.dm
@@ -1096,6 +1154,10 @@ class SyncEngine {
       await _applyVote(room, e, mine: mine);
       return;
     }
+    if (channel == 'rsvps') {
+      await _applyRsvp(room, e, mine: mine);
+      return;
+    }
     final targetId = e['targetId'];
     final byId = e['byId'];
     if (targetId is! String || targetId.isEmpty || targetId.length > 128) {
@@ -1127,11 +1189,37 @@ class SyncEngine {
         );
       case 'edits':
         // Author-only, text-only, 15-minute window (PWA rules).
-        if (target == null || target.deleted || target.hasMedia) return;
+        if (target == null ||
+            target.deleted ||
+            target.hasMedia ||
+            target.isContact) {
+          return;
+        }
         if (target.senderId != null && target.senderId != byId) return;
         if (!mine && target.mine && byId != _deviceId) return;
-        if (ts - target.createdAt > 15 * 60 * 1000) return;
         if (target.editedTs != null && ts <= target.editedTs!) return;
+        // Event edits are creator-only but NOT 15-minute limited
+        // (web applyEdit); text/poll edits are.
+        if (!target.isEvent && ts - target.createdAt > 15 * 60 * 1000) {
+          return;
+        }
+        if (target.isEvent) {
+          // Creator event edit rides the edit channel (web shape).
+          if (target.event!.cancelled) return;
+          final edited = EventData.fromWire(e);
+          if (edited == null) return;
+          await db.updateEvent(
+            targetId,
+            editedTs: ts,
+            target.event!.copyWith(
+              title: edited.title,
+              when: edited.when,
+              location: edited.location,
+              description: edited.description,
+            ),
+          );
+          return;
+        }
         if (target.isPoll) {
           final q = e['question'];
           if (q is! String || q.trim().isEmpty || q.length > 255) return;
@@ -1152,6 +1240,68 @@ class SyncEngine {
         if (kind != 'pin' && kind != 'unpin') return;
         await db.applyPin(targetId, kind == 'pin', ts);
     }
+  }
+
+  /// Event RSVP / cancel (web applyRsvp/applyEventCancel on the
+  /// rsvps channel). RSVPs for a not-yet-loaded event are stored
+  /// and tally when it arrives (same as poll votes); the RSVP's
+  /// own ts decides validity against cancel/start. Cancel is
+  /// creator-only and needs the event row to verify that.
+  Future<void> _applyRsvp(
+    String room,
+    Map<String, dynamic> e, {
+    required bool mine,
+  }) async {
+    final eventId = e['eventId'];
+    final byId = e['byId'];
+    if (eventId is! String || eventId.isEmpty || eventId.length > 128) return;
+    if (byId is! String || byId.isEmpty || byId.length > 128) return;
+    final ts = e['ts'] is num
+        ? (e['ts'] as num).toInt()
+        : DateTime.now().millisecondsSinceEpoch;
+    final target = await db.messageById(eventId);
+    if (e['kind'] == 'event-cancel') {
+      if (target == null || !target.isEvent || target.deleted) return;
+      if (target.senderId != null && target.senderId != byId) return;
+      if (!mine && target.mine && byId != _deviceId) return;
+      if (target.event!.cancelled) return;
+      await db.updateEvent(
+        eventId,
+        target.event!.copyWith(cancelled: true, cancelledTs: ts),
+      );
+      return;
+    }
+    if (e['kind'] != 'rsvp') return;
+    final response = e['response'];
+    if (e['remove'] != true && !EventRsvp.choices.contains(response)) return;
+    if (target != null) {
+      if (!target.isEvent || target.deleted) return;
+      final ev = target.event!;
+      if (ev.cancelled && ts > ev.cancelledTs) return;
+      if (ev.when > 0 && ts > ev.when) return;
+    }
+    // A stale RSVP arriving late must not overwrite a newer one.
+    final existing = await db.eventRsvp(room, eventId, byId);
+    if (existing != null && ts < existing.ts) return;
+    if (e['remove'] == true) {
+      await db.deleteEventRsvp(room, eventId, byId);
+      return;
+    }
+    final byName = (e['byName'] as String?)?.trim();
+    await db.saveEventRsvp(
+      EventRsvp(
+        chatId: room,
+        eventId: eventId,
+        byId: byId,
+        byName: (byName == null || byName.isEmpty)
+            ? 'Someone'
+            : byName.length > 60
+            ? byName.substring(0, 60)
+            : byName,
+        response: response as String,
+        ts: ts,
+      ),
+    );
   }
 
   /// Poll vote / poll-end (PWA applyVote/applyPollEnd). Votes for
