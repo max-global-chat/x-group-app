@@ -1,4 +1,3 @@
-import 'package:app_badge_plus/app_badge_plus.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 /// Local notifications + the seam FCM plugs into. FCM-READY, NOT
@@ -77,13 +76,12 @@ class NotificationService {
     return await a?.areNotificationsEnabled() ?? true;
   }
 
-  Future<void> setBadge(int count) async {
-    try {
-      if (await AppBadgePlus.isSupported()) {
-        await AppBadgePlus.updateBadge(count < 0 ? 0 : count);
-      }
-    } catch (_) {}
-  }
+  /// Launcher badge: carried by the notification `number` +
+  /// channel showBadge (Android launcher variance applies).
+  /// app_badge_plus was removed: its Gradle script breaks on the
+  /// current toolchain (CI-proven), and a badge plugin must never
+  /// block the build.
+  Future<void> setBadge(int count) async {}
 
   Future<void> showMessage({
     required String chatId,
