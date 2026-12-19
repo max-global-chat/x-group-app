@@ -258,7 +258,7 @@ class _RootState extends State<_Root> {
         floatingActionButton: FloatingActionButton(
           onPressed: _newChatSheet,
           tooltip: widget.state.strings.newGroupOrJoin,
-          child: const Icon(Icons.add),
+          child: const Icon(Icons.chat, size: 26),
         ),
       ),
     );

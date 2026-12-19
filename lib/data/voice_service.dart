@@ -12,7 +12,10 @@ import 'package:record/record.dart';
 /// shape), duration; playback with position/progress.
 /// Audio is AAC/m4a — plays on Android/iOS and in the PWA.
 class VoiceRecorder {
-  final _recorder = AudioRecorder();
+  // Lazy: opening a chat must not init audio platform channels;
+  // the recorder is created on first record.
+  AudioRecorder? _recorderInstance;
+  AudioRecorder get _recorder => _recorderInstance ??= AudioRecorder();
   final List<double> _amps = [];
   StreamSubscription<Amplitude>? _ampSub;
   DateTime? _startedAt;
@@ -78,7 +81,7 @@ class VoiceRecorder {
     if (!recording) return null;
     final durationMs = elapsed.inMilliseconds;
     await _ampSub?.cancel();
-    final path = await _recorder.stop() ?? _path;
+    final path = await _recorderInstance?.stop() ?? _path;
     recording = false;
     _startedAt = null;
     if (path == null || durationMs < 500) {
@@ -95,7 +98,7 @@ class VoiceRecorder {
   Future<void> cancel() async {
     await _ampSub?.cancel();
     try {
-      await _recorder.cancel();
+      await _recorderInstance?.cancel();
     } catch (_) {}
     recording = false;
     _startedAt = null;
@@ -109,13 +112,37 @@ class VoiceRecorder {
 
   Future<void> dispose() async {
     await _ampSub?.cancel();
-    await _recorder.dispose();
+    await _recorderInstance?.dispose();
   }
 }
 
 /// Single shared player: one voice note at a time (WhatsApp rule).
 class VoicePlayer {
-  final _player = AudioPlayer();
+  // Lazy for the same reason as VoiceRecorder: created (and its
+  // streams subscribed) on first play, not on chat open.
+  AudioPlayer? _playerInstance;
+  AudioPlayer get _player {
+    final existing = _playerInstance;
+    if (existing != null) return existing;
+    final player = AudioPlayer();
+    _playerInstance = player;
+    _posSub = player.onPositionChanged.listen((d) {
+      position = d;
+      onChanged?.call();
+    });
+    _durSub = player.onDurationChanged.listen((d) {
+      duration = d;
+      onChanged?.call();
+    });
+    _doneSub = player.onPlayerComplete.listen((_) {
+      isPlaying = false;
+      position = Duration.zero;
+      playingId = null;
+      onChanged?.call();
+    });
+    return player;
+  }
+
   String? playingId;
   Duration position = Duration.zero;
   Duration duration = Duration.zero;
@@ -124,23 +151,6 @@ class VoicePlayer {
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<Duration>? _durSub;
   StreamSubscription<void>? _doneSub;
-
-  VoicePlayer() {
-    _posSub = _player.onPositionChanged.listen((d) {
-      position = d;
-      onChanged?.call();
-    });
-    _durSub = _player.onDurationChanged.listen((d) {
-      duration = d;
-      onChanged?.call();
-    });
-    _doneSub = _player.onPlayerComplete.listen((_) {
-      isPlaying = false;
-      position = Duration.zero;
-      playingId = null;
-      onChanged?.call();
-    });
-  }
 
   Future<void> toggle(String messageId, String path) async {
     if (playingId == messageId && isPlaying) {
@@ -163,6 +173,6 @@ class VoicePlayer {
     await _posSub?.cancel();
     await _durSub?.cancel();
     await _doneSub?.cancel();
-    await _player.dispose();
+    await _playerInstance?.dispose();
   }
 }

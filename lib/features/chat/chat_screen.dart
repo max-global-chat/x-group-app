@@ -17,12 +17,28 @@ import '../../data/image_compressor.dart';
 import '../../data/permission_service.dart';
 import '../../data/voice_service.dart';
 import '../group/group_avatar.dart';
+import 'chat_ui.dart';
 import '../group/group_info_screen.dart';
 
+/// Hook for Contact/Event/Stickers attach actions. Worker 2 can
+/// pass these to open the real flows; until then the placeholder
+/// screen shows. Returning normally keeps the chat open.
+typedef AttachHook = Future<void> Function(BuildContext context, Chat chat);
+
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, required this.state, required this.chat});
+  const ChatScreen({
+    super.key,
+    required this.state,
+    required this.chat,
+    this.onContactAttach,
+    this.onEventAttach,
+    this.onStickersAttach,
+  });
   final AppState state;
   final Chat chat;
+  final AttachHook? onContactAttach;
+  final AttachHook? onEventAttach;
+  final AttachHook? onStickersAttach;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -124,88 +140,203 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _attachSheet() async {
-    final choice = await showModalBottomSheet<String>(
+    final strings = widget.state.strings;
+    // Recent media: photos from this chat already on this phone,
+    // newest first, de-duplicated. Tapping re-sends via the normal
+    // encrypted attachment path.
+    final recent = <String>[];
+    for (final m in _messages.reversed) {
+      if (m.isImage && m.mediaOnDevice && !recent.contains(m.mediaPath)) {
+        recent.add(m.mediaPath!);
+        if (recent.length >= 12) break;
+      }
+    }
+    final choice = await showModalBottomSheet<Object>(
       context: context,
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.photo),
-              title: const Text('Photo / video'),
-              subtitle: const Text(ImageTargets.mediaGuidance),
-              onTap: () => Navigator.pop(context, 'media'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.attach_file),
-              title: const Text('File'),
-              onTap: () => Navigator.pop(context, 'file'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.camera_alt),
-              title: const Text('Camera'),
-              onTap: () => Navigator.pop(context, 'camera'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.mic),
-              title: const Text('Voice note'),
-              onTap: () => Navigator.pop(context, 'mic'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.poll),
-              title: const Text('Poll'),
-              onTap: () => Navigator.pop(context, 'poll'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.location_on),
-              title: const Text('Location'),
-              onTap: () => Navigator.pop(context, 'location'),
-            ),
-          ],
-        ),
+      isScrollControlled: true,
+      builder: (sheetContext) => AttachSheet(
+        strings: strings,
+        recentMediaPaths: recent,
+        onAction: (action) => Navigator.pop(sheetContext, action),
+        onRecentMedia: (path) => Navigator.pop(sheetContext, path),
       ),
     );
     if (choice == null || !mounted) return;
-    final perms = widget.state.permissions;
-    switch (choice) {
-      case 'media':
-        await perms.request(AppPermission.photos);
-        await perms.request(AppPermission.videos);
-        final picked = await ImagePicker().pickMedia();
-        if (picked != null) await _sendPicked(picked.path, picked.name);
-      case 'file':
-        final result = await FilePicker.platform.pickFiles();
-        final f = result?.files.single;
-        if (f?.path != null) await _sendPicked(f!.path!, f.name);
-      case 'camera':
-        // First-use permission, only now.
-        final st = await perms.request(AppPermission.camera);
-        if (!st.usable) {
-          _snack('Camera permission is off.');
-          return;
-        }
-        final shot = await ImagePicker().pickImage(source: ImageSource.camera);
-        if (shot != null) await _sendPicked(shot.path, shot.name);
-      case 'poll':
+    if (choice is String) {
+      // Recent-media tap: re-send that on-device photo.
+      await _sendPicked(choice, choice.split('/').last);
+      return;
+    }
+    switch (choice as AttachAction) {
+      case AttachAction.gallery:
+        await _pickGallery();
+      case AttachAction.document:
+        await _pickDocument();
+      case AttachAction.camera:
+        await _pickCamera();
+      case AttachAction.poll:
         await _createPoll();
-      case 'mic':
-        await _startRecording();
-      case 'location':
-        final st = await perms.request(AppPermission.location);
-        if (!st.usable) {
-          _snack('Location permission is off.');
-          return;
-        }
-        try {
-          final pos = await Geolocator.getCurrentPosition();
-          await widget.state.sendText(
-            widget.chat,
-            '📍 https://www.openstreetmap.org/?mlat=${pos.latitude}&mlon=${pos.longitude}',
+      case AttachAction.location:
+        await _shareLocation();
+      case AttachAction.contact:
+        await _attachHook(choice, widget.onContactAttach);
+      case AttachAction.event:
+        await _attachHook(choice, widget.onEventAttach);
+      case AttachAction.stickers:
+        await _attachHook(choice, widget.onStickersAttach);
+    }
+  }
+
+  Future<void> _attachHook(AttachAction action, AttachHook? hook) async {
+    if (hook != null) {
+      await hook(context, _chat);
+      await _load();
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => AttachPlaceholderScreen(
+          action: action,
+          strings: widget.state.strings,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickGallery() async {
+    final perms = widget.state.permissions;
+    await perms.request(AppPermission.photos);
+    await perms.request(AppPermission.videos);
+    final picked = await ImagePicker().pickMedia();
+    if (picked != null) await _sendPicked(picked.path, picked.name);
+  }
+
+  Future<void> _pickDocument() async {
+    final result = await FilePicker.platform.pickFiles();
+    final f = result?.files.single;
+    if (f?.path != null) await _sendPicked(f!.path!, f.name);
+  }
+
+  Future<void> _pickCamera() async {
+    // First-use permission, only now.
+    final st = await widget.state.permissions.request(AppPermission.camera);
+    if (!st.usable) {
+      _snack('Camera permission is off.');
+      return;
+    }
+    final shot = await ImagePicker().pickImage(source: ImageSource.camera);
+    if (shot != null) await _sendPicked(shot.path, shot.name);
+  }
+
+  Future<void> _shareLocation() async {
+    final st = await widget.state.permissions.request(AppPermission.location);
+    if (!st.usable) {
+      _snack('Location permission is off.');
+      return;
+    }
+    try {
+      final pos = await Geolocator.getCurrentPosition();
+      await widget.state.sendText(
+        widget.chat,
+        '📍 https://www.openstreetmap.org/?mlat=${pos.latitude}&mlon=${pos.longitude}',
+      );
+      await _load();
+    } catch (_) {
+      _snack('Could not get location.');
+    }
+  }
+
+  Future<void> _emojiSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) => EmojiPickerSheet(
+        onEmoji: (emoji) {
+          final selection = _composer.selection;
+          final text = _composer.text;
+          final start = selection.isValid ? selection.start : text.length;
+          final end = selection.isValid ? selection.end : text.length;
+          _composer.value = TextEditingValue(
+            text: text.replaceRange(start, end, emoji),
+            selection: TextSelection.collapsed(offset: start + emoji.length),
           );
-          await _load();
-        } catch (_) {
-          _snack('Could not get location.');
-        }
+          Navigator.pop(sheetContext);
+        },
+      ),
+    );
+  }
+
+  Future<void> _wallpaperSheet() async {
+    final strings = widget.state.strings;
+    final current = ChatWallpaper.parse(widget.state.chatWallpaper);
+    final choice = await showModalBottomSheet<ChatWallpaper>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                strings.wallpaper,
+                style: Theme.of(sheetContext).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  for (final option in ChatWallpaper.values) ...[
+                    Expanded(
+                      child: InkWell(
+                        key: ValueKey('wallpaper-${option.name}'),
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: () => Navigator.pop(sheetContext, option),
+                        child: Column(
+                          children: [
+                            Container(
+                              height: 84,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: option == current
+                                      ? XColors.chatGreen
+                                      : Theme.of(
+                                          sheetContext,
+                                        ).colorScheme.outlineVariant,
+                                  width: option == current ? 2.4 : 1,
+                                ),
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(11),
+                                child: ChatWallpaperBackground(
+                                  wallpaper: option,
+                                  child: const SizedBox.expand(),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(switch (option) {
+                              ChatWallpaper.doodle => strings.wallpaperDoodle,
+                              ChatWallpaper.plain => strings.wallpaperPlain,
+                              ChatWallpaper.marigold =>
+                                strings.wallpaperMarigold,
+                            }),
+                          ],
+                        ),
+                      ),
+                    ),
+                    if (option != ChatWallpaper.values.last)
+                      const SizedBox(width: 10),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (choice != null) {
+      await widget.state.setChatWallpaper(choice.name);
+      if (mounted) setState(() {});
     }
   }
 
@@ -361,7 +492,7 @@ class _ChatScreenState extends State<ChatScreen> {
               child: Container(
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  border: Border.all(color: XColors.burntOrange),
+                  border: Border.all(color: XColors.chatGreen),
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Column(
@@ -663,7 +794,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 height: 4 + bars[i] / 100 * 24,
                 decoration: BoxDecoration(
                   color: i / bars.length <= progress
-                      ? XColors.burntOrange
+                      ? XColors.chatGreen
                       : Colors.grey,
                   borderRadius: BorderRadius.circular(2),
                 ),
@@ -874,33 +1005,219 @@ class _ChatScreenState extends State<ChatScreen> {
     await _load();
   }
 
+  String _timeLabel(int ms) {
+    final t = DateTime.fromMillisecondsSinceEpoch(ms);
+    final hh = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    final mm = t.minute.toString().padLeft(2, '0');
+    return '$hh:$mm ${t.hour < 12 ? 'am' : 'pm'}';
+  }
+
+  String _dateLabel(int ms) {
+    final t = DateTime.fromMillisecondsSinceEpoch(ms);
+    final now = DateTime.now();
+    final day = DateTime(t.year, t.month, t.day);
+    final today = DateTime(now.year, now.month, now.day);
+    final strings = widget.state.strings;
+    if (day == today) return strings.today;
+    if (day == today.subtract(const Duration(days: 1))) {
+      return strings.yesterday;
+    }
+    return '${t.day}/${t.month}/${t.year}';
+  }
+
+  Color _senderColor(String name) {
+    const palette = [
+      Color(0xFFE85D04),
+      Color(0xFF00A884),
+      Color(0xFF007BFC),
+      Color(0xFFFF2E74),
+      Color(0xFF7F66FF),
+      Color(0xFFB7791F),
+    ];
+    var hash = 0;
+    for (final unit in name.codeUnits) {
+      hash = (hash * 31 + unit) & 0x7fffffff;
+    }
+    return palette[hash % palette.length];
+  }
+
+  Widget _bubble(Message m, bool dark) {
+    final textColor = dark ? const Color(0xFFE9EDEF) : const Color(0xFF111B21);
+    final metaColor = dark ? const Color(0xFFB7C5CD) : const Color(0xFF667781);
+    return Align(
+      alignment: m.mine ? Alignment.centerRight : Alignment.centerLeft,
+      child: Semantics(
+        label:
+            '${m.mine ? 'You' : m.sender}: '
+            '${m.deleted ? 'message deleted' : m.body}',
+        hint: 'Long press for message options',
+        child: GestureDetector(
+          onLongPress: () => _messageActions(m),
+          child: Container(
+            margin: const EdgeInsets.symmetric(vertical: 2),
+            padding: const EdgeInsets.fromLTRB(9, 6, 7, 5),
+            constraints: BoxConstraints(
+              maxWidth: MediaQuery.sizeOf(context).width * 0.78,
+            ),
+            decoration: BoxDecoration(
+              color: m.mine
+                  ? (dark ? XColors.bubbleMineDark : XColors.bubbleMine)
+                  : (dark ? XColors.bubbleTheirsDark : XColors.bubbleTheirs),
+              borderRadius: BorderRadius.only(
+                topLeft: const Radius.circular(8),
+                topRight: const Radius.circular(8),
+                bottomLeft: Radius.circular(m.mine ? 8 : 2),
+                bottomRight: Radius.circular(m.mine ? 2 : 8),
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: dark ? 0.18 : 0.07),
+                  blurRadius: 2,
+                  offset: const Offset(0, 1),
+                ),
+              ],
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!m.mine && widget.chat.kind == ChatKind.group)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: Text(
+                      m.sender,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: _senderColor(m.sender),
+                      ),
+                    ),
+                  ),
+                if (!m.deleted && m.replyToSnippet != null)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: (dark ? Colors.white : Colors.black).withValues(
+                        alpha: 0.07,
+                      ),
+                      borderRadius: BorderRadius.circular(6),
+                      border: const Border(
+                        left: BorderSide(color: XColors.chatGreen, width: 3),
+                      ),
+                    ),
+                    child: Text(
+                      '${m.replyToSender ?? ''}\n${m.replyToSnippet}',
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: textColor),
+                    ),
+                  ),
+                if (m.deleted)
+                  Text(
+                    m.deletedBy != null && m.deletedBy!.isNotEmpty && !m.mine
+                        ? '🚫 This message was deleted by ${m.deletedBy}'
+                        : '🚫 This message was deleted',
+                    style: TextStyle(
+                      fontStyle: FontStyle.italic,
+                      color: textColor,
+                    ),
+                  )
+                else ...[
+                  _mediaBubble(m),
+                  if (m.isPoll) _pollBubble(m),
+                  if (m.body.isNotEmpty && !m.isPoll)
+                    Text(
+                      m.body,
+                      style: TextStyle(
+                        fontSize: 15.5,
+                        height: 1.25,
+                        color: textColor,
+                        fontStyle: m.locked ? FontStyle.italic : null,
+                      ),
+                    ),
+                ],
+                if (!m.deleted) _reactionChips(m),
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      if (m.edited && !m.deleted)
+                        Text(
+                          'Edited ',
+                          style: TextStyle(fontSize: 11, color: metaColor),
+                        ),
+                      if (m.starred)
+                        Icon(Icons.star, size: 12, color: metaColor),
+                      if (m.pinned)
+                        Icon(Icons.push_pin, size: 12, color: metaColor),
+                      Text(
+                        _timeLabel(m.createdAt),
+                        style: TextStyle(fontSize: 11, color: metaColor),
+                      ),
+                      if (m.mine && !m.deleted) ...[
+                        const SizedBox(width: 3),
+                        MessageTicks(status: m.status),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
+    final strings = widget.state.strings;
+    final subtitleColor = dark ? XColors.mutedDark : const Color(0xFF667781);
+    void openInfo() {
+      if (_chat.kind == ChatKind.group) {
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => GroupInfoScreen(state: widget.state, chat: _chat),
+          ),
+        );
+      } else if (_chat.kind == ChatKind.dm) {
+        _dmInfo();
+      }
+    }
+
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 0,
         title: InkWell(
-          onTap: _chat.kind == ChatKind.group
-              ? () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) =>
-                        GroupInfoScreen(state: widget.state, chat: _chat),
-                  ),
-                )
-              : _chat.kind == ChatKind.dm
-              ? _dmInfo
-              : null,
+          onTap: _chat.kind == ChatKind.saved ? null : openInfo,
           child: Row(
             children: [
-              if (_chat.kind == ChatKind.group) ...[
+              if (_chat.kind == ChatKind.saved)
+                const CircleAvatar(
+                  radius: 20,
+                  backgroundColor: XColors.chatGreen,
+                  child: Icon(Icons.bookmark, color: Colors.white, size: 20),
+                )
+              else
                 GroupAvatar(name: _chat.title, logo: _chat.logo, radius: 20),
-                const SizedBox(width: 10),
-              ],
+              const SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Text(_chat.title, overflow: TextOverflow.ellipsis),
+                    Text(
+                      _chat.title,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                     Text(
                       widget.state.typingNames(_chat.id).isNotEmpty
                           ? '${widget.state.typingNames(_chat.id).join(', ')} typing…'
@@ -910,305 +1227,257 @@ class _ChatScreenState extends State<ChatScreen> {
                           : switch (_chat.kind) {
                               ChatKind.group =>
                                 _chat.left
-                                    ? 'You left this group'
+                                    ? strings.youLeftGroup
                                     : _chat.joinState == 'waiting'
-                                    ? 'Waiting for approval'
+                                    ? strings.waitingApproval
                                     : _memberCount > 0
-                                    ? '$_memberCount members'
-                                    : 'Group',
+                                    ? '$_memberCount ${strings.members.toLowerCase()}'
+                                    : strings.group,
                               ChatKind.dm =>
                                 _chat.username != null
                                     ? '@${_chat.username}'
-                                    : 'Direct message',
+                                    : strings.directMessage,
                               ChatKind.saved => 'Only you can see these',
                             },
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: Colors.white70,
-                      ),
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: subtitleColor),
                     ),
                   ],
                 ),
               ),
               if (_chat.kind == ChatKind.group && _chat.disappearMs > 0)
-                const Icon(Icons.timer, size: 18, color: Colors.white70),
+                Icon(Icons.timer, size: 18, color: subtitleColor),
             ],
           ),
         ),
+        actions: [
+          PopupMenuButton<String>(
+            icon: const Icon(Icons.more_vert),
+            onSelected: (value) {
+              if (value == 'wallpaper') {
+                _wallpaperSheet();
+              } else if (value == 'info') {
+                openInfo();
+              }
+            },
+            itemBuilder: (context) => [
+              if (_chat.kind != ChatKind.saved)
+                PopupMenuItem(
+                  value: 'info',
+                  child: Text(
+                    _chat.kind == ChatKind.group ? 'Group info' : 'Chat info',
+                  ),
+                ),
+              PopupMenuItem(value: 'wallpaper', child: Text(strings.wallpaper)),
+            ],
+          ),
+        ],
       ),
-      body: Column(
-        children: [
-          if (_chat.left)
-            const MaterialBanner(
-              content: Text(
-                'You left this group. You will not receive new '
-                'messages. Delete it from group info to remove '
-                'it from this phone.',
+      body: ChatWallpaperBackground(
+        wallpaper: ChatWallpaper.parse(widget.state.chatWallpaper),
+        child: Column(
+          children: [
+            if (_chat.left)
+              const MaterialBanner(
+                content: Text(
+                  'You left this group. You will not receive new '
+                  'messages. Delete it from group info to remove '
+                  'it from this phone.',
+                ),
+                actions: [SizedBox.shrink()],
+              )
+            else if (_chat.joinState == 'waiting' ||
+                _chat.joinState == 'declined')
+              MaterialBanner(
+                content: Text(
+                  _chat.joinState == 'declined'
+                      ? 'An admin declined your request to join. '
+                            'You can ask again after 24 hours.'
+                      : 'Waiting for an admin to approve you. You '
+                            'can read and send messages once approved.',
+                ),
+                actions: const [SizedBox.shrink()],
+              )
+            else
+              const ChatPill(
+                icon: Icons.lock,
+                label:
+                    'Messages are end-to-end encrypted. Locked '
+                    'messages are waiting for the sender\'s key.',
               ),
-              actions: [SizedBox.shrink()],
-            )
-          else if (_chat.joinState == 'waiting' ||
-              _chat.joinState == 'declined')
-            MaterialBanner(
-              content: Text(
-                _chat.joinState == 'declined'
-                    ? 'An admin declined your request to join. '
-                          'You can ask again after 24 hours.'
-                    : 'Waiting for an admin to approve you. You '
-                          'can read and send messages once approved.',
+            if (_pinned.isNotEmpty)
+              Container(
+                width: double.infinity,
+                color: dark ? XColors.headerDark : Colors.white,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.push_pin,
+                      size: 16,
+                      color: XColors.chatGreen,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Pinned: ${AppState.snippetOf(_pinned.last)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              actions: const [SizedBox.shrink()],
-            )
-          else if (widget.chat.kind == ChatKind.dm)
-            const MaterialBanner(
-              content: Text(
-                'Direct messages are end-to-end encrypted '
-                '(Signal). Locked messages are waiting for the '
-                "sender's key.",
-              ),
-              actions: [SizedBox.shrink()],
-            )
-          else if (widget.chat.kind == ChatKind.group)
-            const MaterialBanner(
-              content: Text(
-                'Group messages are end-to-end encrypted '
-                '(Signal). Locked messages are waiting for the '
-                "sender's key.",
-              ),
-              actions: [SizedBox.shrink()],
+            Expanded(
+              child: _messages.isEmpty
+                  ? const Center(
+                      child: ChatPill(label: 'No messages yet. Say hello!'),
+                    )
+                  : ListView.builder(
+                      controller: _scroll,
+                      // Perf: bounded cache, no keep-alives — long
+                      // histories scroll smoothly on low-end phones.
+                      cacheExtent: 900,
+                      addAutomaticKeepAlives: false,
+                      padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+                      itemCount: _messages.length,
+                      itemBuilder: (context, i) {
+                        final m = _messages[i];
+                        final showDate =
+                            i == 0 ||
+                            _dateLabel(m.createdAt) !=
+                                _dateLabel(_messages[i - 1].createdAt);
+                        return Column(
+                          children: [
+                            if (showDate)
+                              ChatPill(label: _dateLabel(m.createdAt)),
+                            _bubble(m, dark),
+                          ],
+                        );
+                      },
+                    ),
             ),
-          if (_pinned.isNotEmpty)
-            MaterialBanner(
-              leading: const Icon(Icons.push_pin),
-              content: Text(
-                'Pinned: ${AppState.snippetOf(_pinned.last)}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+            if (_replyTo != null)
+              Container(
+                margin: const EdgeInsets.fromLTRB(10, 4, 10, 0),
+                padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+                decoration: BoxDecoration(
+                  color: dark ? XColors.composerDark : Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: const Border(
+                    left: BorderSide(color: XColors.chatGreen, width: 3),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Reply to ${_replyTo!.sender}',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                            ),
+                          ),
+                          Text(
+                            AppState.snippetOf(_replyTo!),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => setState(() => _replyTo = null),
+                    ),
+                  ],
+                ),
               ),
-              actions: const [SizedBox.shrink()],
-            ),
-          Expanded(
-            child: _messages.isEmpty
-                ? const Center(child: Text('No messages yet. Say hello!'))
-                : ListView.builder(
-                    controller: _scroll,
-                    // Perf: bounded cache, no keep-alives — long
-                    // histories scroll smoothly on low-end phones.
-                    cacheExtent: 900,
-                    addAutomaticKeepAlives: false,
-                    padding: const EdgeInsets.all(12),
-                    itemCount: _messages.length,
-                    itemBuilder: (context, i) {
-                      final m = _messages[i];
-                      return Align(
-                        alignment: m.mine
-                            ? Alignment.centerRight
-                            : Alignment.centerLeft,
-                        child: Semantics(
-                          label:
-                              '${m.mine ? 'You' : m.sender}: '
-                              '${m.deleted ? 'message deleted' : m.body}',
-                          hint: 'Long press for message options',
-                          child: GestureDetector(
-                            onLongPress: () => _messageActions(m),
-                            child: Container(
-                              margin: const EdgeInsets.symmetric(vertical: 3),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
+            if (_recorder.recording)
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: dark ? XColors.composerDark : Colors.white,
+                            borderRadius: BorderRadius.circular(28),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.fiber_manual_record,
+                                color: Colors.red,
+                                size: 16,
                               ),
-                              constraints: BoxConstraints(
-                                maxWidth:
-                                    MediaQuery.sizeOf(context).width * 0.78,
+                              const SizedBox(width: 8),
+                              Text(
+                                _fmtDuration(_recorder.elapsed.inMilliseconds),
                               ),
-                              decoration: BoxDecoration(
-                                color: m.mine
-                                    ? (dark
-                                          ? XColors.darkSurface
-                                          : XColors.bubbleMine)
-                                    : (dark
-                                          ? const Color(0xFF311A47)
-                                          : XColors.bubbleTheirs),
-                                borderRadius: BorderRadius.circular(18),
+                              const SizedBox(width: 8),
+                              Expanded(child: _waveform(_recorder.livePeaks)),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline),
+                                tooltip: 'Cancel recording',
+                                onPressed: _cancelRecording,
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  if (!m.mine &&
-                                      widget.chat.kind == ChatKind.group)
-                                    Text(
-                                      m.sender,
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                  if (!m.deleted && m.replyToSnippet != null)
-                                    Container(
-                                      margin: const EdgeInsets.only(bottom: 6),
-                                      padding: const EdgeInsets.all(8),
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withValues(
-                                          alpha: 0.06,
-                                        ),
-                                        borderRadius: BorderRadius.circular(8),
-                                        border: const Border(
-                                          left: BorderSide(
-                                            color: XColors.burntOrange,
-                                            width: 3,
-                                          ),
-                                        ),
-                                      ),
-                                      child: Text(
-                                        '${m.replyToSender ?? ''}\n${m.replyToSnippet}',
-                                        maxLines: 3,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 12),
-                                      ),
-                                    ),
-                                  if (m.deleted)
-                                    Text(
-                                      m.deletedBy != null &&
-                                              m.deletedBy!.isNotEmpty &&
-                                              !m.mine
-                                          ? '🚫 This message was deleted by '
-                                                '${m.deletedBy}'
-                                          : '🚫 This message was deleted',
-                                      style: const TextStyle(
-                                        fontStyle: FontStyle.italic,
-                                      ),
-                                    )
-                                  else ...[
-                                    _mediaBubble(m),
-                                    if (m.isPoll && !m.deleted) _pollBubble(m),
-                                    if (m.body.isNotEmpty && !m.isPoll)
-                                      Text(
-                                        m.body,
-                                        style: m.locked
-                                            ? const TextStyle(
-                                                fontStyle: FontStyle.italic,
-                                              )
-                                            : null,
-                                      ),
-                                  ],
-                                  if (!m.deleted) _reactionChips(m),
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (m.edited && !m.deleted)
-                                        const Text(
-                                          'Edited ',
-                                          style: TextStyle(fontSize: 11),
-                                        ),
-                                      if (m.starred)
-                                        const Icon(Icons.star, size: 13),
-                                      if (m.pinned)
-                                        const Icon(Icons.push_pin, size: 13),
-                                    ],
-                                  ),
-                                  if (m.mine && !m.deleted) ...[
-                                    const SizedBox(height: 2),
-                                    Icon(
-                                      m.status == MessageStatus.sent
-                                          ? Icons.done_all
-                                          : Icons.schedule,
-                                      size: 14,
-                                      semanticLabel: m.status.name,
-                                    ),
-                                  ],
-                                ],
-                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Material(
+                        color: XColors.sendGreen,
+                        shape: const CircleBorder(),
+                        child: InkWell(
+                          customBorder: const CircleBorder(),
+                          onTap: _stopAndSendVoice,
+                          child: const SizedBox(
+                            width: 52,
+                            height: 52,
+                            child: Icon(
+                              Icons.send,
+                              color: Color(0xFF111B21),
+                              semanticLabel: 'Send voice note',
                             ),
                           ),
                         ),
-                      );
-                    },
+                      ),
+                    ],
                   ),
-          ),
-          if (_replyTo != null)
-            ListTile(
-              dense: true,
-              leading: const Icon(Icons.reply),
-              title: Text('Reply to ${_replyTo!.sender}'),
-              subtitle: Text(
-                AppState.snippetOf(_replyTo!),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              trailing: IconButton(
-                icon: const Icon(Icons.close),
-                onPressed: () => setState(() => _replyTo = null),
-              ),
-            ),
-          if (_recorder.recording)
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.all(10),
-                child: Row(
-                  children: [
-                    const Icon(Icons.fiber_manual_record, color: Colors.red),
-                    const SizedBox(width: 8),
-                    Text(_fmtDuration(_recorder.elapsed.inMilliseconds)),
-                    const SizedBox(width: 8),
-                    Expanded(child: _waveform(_recorder.livePeaks)),
-                    IconButton(
-                      icon: const Icon(Icons.delete_outline),
-                      tooltip: 'Cancel recording',
-                      onPressed: _cancelRecording,
-                    ),
-                    IconButton.filled(
-                      icon: const Icon(Icons.send),
-                      tooltip: 'Send voice note',
-                      onPressed: _stopAndSendVoice,
-                    ),
-                  ],
                 ),
+              )
+            else if (!_chat.left &&
+                _chat.joinState != 'waiting' &&
+                _chat.joinState != 'declined')
+              ChatComposer(
+                controller: _composer,
+                empty: _composerEmpty,
+                strings: strings,
+                enterIsSend: widget.state.enterSend,
+                onEmoji: _emojiSheet,
+                onAttach: _attachSheet,
+                onCamera: _pickCamera,
+                onMic: _startRecording,
+                onSend: _send,
               ),
-            )
-          else if (!_chat.left &&
-              _chat.joinState != 'waiting' &&
-              _chat.joinState != 'declined')
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
-                child: Row(
-                  children: [
-                    IconButton(
-                      onPressed: _attachSheet,
-                      icon: const Icon(Icons.attach_file),
-                      tooltip: 'Attach photo, file, camera, location',
-                    ),
-                    Expanded(
-                      child: TextField(
-                        controller: _composer,
-                        minLines: 1,
-                        maxLines: 5,
-                        textInputAction: TextInputAction.send,
-                        onSubmitted: (_) => _send(),
-                        decoration: const InputDecoration(
-                          hintText: 'Message',
-                          isDense: true,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    if (_composerEmpty)
-                      IconButton.filled(
-                        onPressed: _startRecording,
-                        icon: const Icon(Icons.mic),
-                        tooltip: 'Record voice note',
-                      )
-                    else
-                      IconButton.filled(
-                        onPressed: _send,
-                        icon: const Icon(Icons.send),
-                        tooltip: 'Send',
-                      ),
-                  ],
-                ),
-              ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
