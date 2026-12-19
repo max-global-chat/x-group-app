@@ -6,6 +6,9 @@ import 'package:flutter/foundation.dart';
 import '../core/ids.dart';
 import '../core/strings.dart';
 import '../data/account_service.dart';
+import '../data/auth/google_auth.dart';
+import '../data/auth/profile_photo.dart';
+import '../data/auth/session_store.dart';
 import '../data/api_client.dart';
 import '../data/crypto/signal_crypto.dart';
 import '../data/database.dart';
@@ -35,11 +38,15 @@ class AppState extends ChangeNotifier {
     required this.notifications,
     PermissionService? permissions,
     MediaStore? mediaStore,
+    SessionStore? sessionStore,
+    GoogleSignInGateway? googleGateway,
     MqttTransport? mqtt,
     this.enableSync = true,
   }) : _mqttOverride = mqtt,
        permissions = permissions ?? PermissionService(),
-       mediaStore = mediaStore ?? MediaStore() {
+       mediaStore = mediaStore ?? MediaStore(),
+       sessionStore = sessionStore ?? SessionStore(),
+       googleGateway = googleGateway ?? const UnconfiguredGoogleGateway() {
     groups = GroupService(
       db: db,
       api: api,
@@ -56,6 +63,8 @@ class AppState extends ChangeNotifier {
   final NotificationService notifications;
   final PermissionService permissions;
   final MediaStore mediaStore;
+  final SessionStore sessionStore;
+  final GoogleSignInGateway googleGateway;
   final MqttTransport? _mqttOverride;
 
   /// Tests construct AppState without network timers.
@@ -109,6 +118,14 @@ class AppState extends ChangeNotifier {
   String? _accountPassword; // session memory only
   List<int>? _bundleKey;
   Map<String, dynamic>? _recoveryWrap;
+  Map<String, dynamic>? _googleWrap;
+  bool googleWrapEnabled = false;
+  String? accountEmail;
+  bool? emailVerified;
+  String? accountStatus;
+  String? deleteAfter;
+  bool? hasPassword;
+  bool photoUpdating = false;
   bool _recoveryBlocked = false;
   bool ready = false;
 
@@ -146,6 +163,7 @@ class AppState extends ChangeNotifier {
       username: await db.setting('username'),
       code: await db.setting('code'),
       photo: await db.setting('profile_photo'),
+      bio: await db.setting('profile_bio'),
     );
     usernamePending = await db.setting('username_pending');
     usernameStatus =
@@ -181,6 +199,9 @@ class AppState extends ChangeNotifier {
       unawaited(claimUsername(usernamePending!).then((_) {}, onError: (_) {}));
     }
     if (enableSync) {
+      // Persistent session: rotate the stored refresh token.
+      // Failure (offline/expired) never blocks chat or identity.
+      unawaited(restoreSession().then((_) {}, onError: (_) {}));
       sync = SyncEngine(
         db: db,
         api: api,
@@ -648,6 +669,7 @@ class AppState extends ChangeNotifier {
       username: profile.username,
       code: profile.code,
       photo: profile.photo,
+      bio: profile.bio,
     );
     await db.setSetting('display_name', profile.displayName);
     notifyListeners();
@@ -822,7 +844,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> setProfilePhoto(String? dataUrl) async {
     if (dataUrl != null &&
-        (dataUrl.length > 30000 || !dataUrl.startsWith('data:image/'))) {
+        (dataUrl.length > 400000 || !dataUrl.startsWith('data:image/'))) {
       throw ArgumentError('That photo is too large.');
     }
     profile = Profile(
@@ -830,6 +852,7 @@ class AppState extends ChangeNotifier {
       username: profile.username,
       code: profile.code,
       photo: dataUrl,
+      bio: profile.bio,
     );
     await db.setSetting('profile_photo', dataUrl);
     notifyListeners();
@@ -904,6 +927,7 @@ class AppState extends ChangeNotifier {
       username: username,
       code: profile.code,
       photo: profile.photo,
+      bio: profile.bio,
     );
     await db.setSetting('username', username);
     await _persistUsername(null, 'saved');
@@ -1113,6 +1137,7 @@ class AppState extends ChangeNotifier {
           if (profile.username != null) 'username': profile.username,
           'deviceId': identity.deviceId,
           if (profile.photo != null) 'photo': profile.photo,
+          if (profile.bio != null) 'bio': profile.bio,
           if (profile.code != null)
             'code': {'code': profile.code, 'seq': 1, 'provisional': false},
         },
@@ -1142,9 +1167,11 @@ class AppState extends ChangeNotifier {
       recoveryCode: recoveryCode,
       existingKey: _bundleKey,
       existingRecoveryWrap: _recoveryWrap,
+      existingGoogleWrap: _googleWrap,
     );
     _bundleKey = enc.bundleKey;
     _recoveryWrap = enc.recoveryWrap;
+    _googleWrap = enc.googleWrap;
     return enc.envelope;
   }
 
@@ -1176,6 +1203,7 @@ class AppState extends ChangeNotifier {
           ? (prof['code'] as Map)['code'] as String?
           : profile.code,
       photo: (prof['photo'] as String?) ?? profile.photo,
+      bio: (prof['bio'] as String?) ?? profile.bio,
     );
     await db.setSetting('display_name', profile.displayName);
     await db.setSetting('username', profile.username);
@@ -1185,6 +1213,7 @@ class AppState extends ChangeNotifier {
     await db.setSetting('username_status', usernameStatus);
     await db.setSetting('code', profile.code);
     await db.setSetting('profile_photo', profile.photo);
+    await db.setSetting('profile_bio', profile.bio);
     final now = DateTime.now().millisecondsSinceEpoch;
     final groups = bundle['groups'];
     if (groups is List) {
@@ -1264,6 +1293,8 @@ class AppState extends ChangeNotifier {
         );
         _bundleKey = dec.bundleKey;
         _recoveryWrap = dec.recoveryWrap;
+        _googleWrap = dec.googleWrap;
+        _googleWrap = dec.googleWrap;
         final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
         await _applyBundle(plain);
         _accountPassword = password;
@@ -1311,10 +1342,14 @@ class AppState extends ChangeNotifier {
 
   Future<void> signOut() async {
     await api.logout();
+    await sessionStore.clear();
     accountUsername = null;
+    accountEmail = null;
+    emailVerified = null;
     _accountPassword = null;
     _bundleKey = null;
     _recoveryWrap = null;
+    _googleWrap = null;
     await db.setSetting('account_username', null);
     notifyListeners();
   }
@@ -1368,6 +1403,7 @@ class AppState extends ChangeNotifier {
       );
       _bundleKey = dec.bundleKey;
       _recoveryWrap = dec.recoveryWrap;
+      _googleWrap = dec.googleWrap;
       plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
     }
     final envelope = plain == null
@@ -1393,11 +1429,326 @@ class AppState extends ChangeNotifier {
 
   Future<void> deleteAccount() async {
     await api.deleteAccount();
+    await sessionStore.clear();
     accountUsername = null;
     _accountPassword = null;
     _bundleKey = null;
     _recoveryWrap = null;
+    _googleWrap = null;
     await db.setSetting('account_username', null);
     notifyListeners();
+  }
+
+  // ---- auth phase 2 ----
+
+  Future<void> setBio(String bio) async {
+    final clean = bio.trim();
+    if (clean.length > 160) {
+      throw ArgumentError('Bio is 160 characters max.');
+    }
+    profile = Profile(
+      displayName: profile.displayName,
+      username: profile.username,
+      code: profile.code,
+      photo: profile.photo,
+      bio: clean.isEmpty ? null : clean,
+    );
+    await db.setSetting('profile_bio', profile.bio);
+    notifyListeners();
+  }
+
+  Future<bool> get onboardingDone async =>
+      (await db.setting('onboarding_done')) == '1';
+
+  Future<void> markOnboardingDone() => db.setSetting('onboarding_done', '1');
+
+  /// Shared tail for v2 sign-in/register/Google/refresh results.
+  /// CRITICAL E2EE rule: auth never replaces identity by itself.
+  /// The bundle is applied only when it decrypts on this device
+  /// (password, recovery code, or opt-in Google wrap). A bundle
+  /// that cannot be opened leaves the current identity untouched
+  /// and blocks auto-backup so it is never overwritten.
+  Future<String> _applyAuthResult(
+    AuthResult result, {
+    String? password,
+    String? googleSecret,
+  }) async {
+    accountUsername = result.username.isEmpty
+        ? accountUsername
+        : result.username;
+    accountEmail = result.email ?? accountEmail;
+    emailVerified = result.emailVerified ?? emailVerified;
+    accountStatus = result.accountStatus;
+    deleteAfter = result.deleteAfter;
+    googleWrapEnabled = result.googleWrapEnabled;
+    hasPassword = result.hasPassword ?? hasPassword;
+    hasRecoveryCode = result.hasRecoveryCode ?? hasRecoveryCode;
+    if (accountUsername != null) {
+      await db.setSetting('account_username', accountUsername);
+    }
+    if (result.refreshToken != null && result.refreshToken!.isNotEmpty) {
+      await sessionStore.save(
+        refreshToken: result.refreshToken!,
+        username: accountUsername,
+      );
+    }
+    final bundleText = result.bundle;
+    if (bundleText is String && bundleText.isNotEmpty) {
+      final attempts = <(String, String)>[
+        if (password != null) (password, 'password'),
+        if (googleSecret != null && googleSecret.isNotEmpty)
+          (googleSecret, 'google'),
+      ];
+      for (final (secret, which) in attempts) {
+        try {
+          final dec = await RecoveryCrypto.decryptEnvelope(
+            bundleText,
+            secret,
+            which,
+          );
+          _bundleKey = dec.bundleKey;
+          _recoveryWrap = dec.recoveryWrap;
+          _googleWrap = dec.googleWrap;
+          final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
+          await _applyBundle(plain);
+          if (password != null) _accountPassword = password;
+          _recoveryBlocked = false;
+          notifyListeners();
+          return 'Identity restored on this phone.';
+        } catch (_) {
+          // Try the next wrap; never partially apply.
+        }
+      }
+      _recoveryBlocked = true;
+      notifyListeners();
+      return result.bundlePasswordStale
+          ? 'Signed in. Your password was reset by email, so the '
+                'saved backup needs your recovery code (or Google '
+                'recovery) to open. Nothing on this phone changed.'
+          : 'Signed in, but the saved backup could not be opened. '
+                'Nothing on this phone changed.';
+    }
+    if (password != null) _accountPassword = password;
+    _recoveryBlocked = false;
+    notifyListeners();
+    return 'Signed in.';
+  }
+
+  /// Username-or-email sign-in (v2), falling back to the legacy
+  /// username login while the staged server module is not yet
+  /// deployed (404). Email identifiers need the v2 server.
+  Future<String> signInIdentifier(String identifier, String password) async {
+    try {
+      final result = await api.loginV2(
+        identifier.trim(),
+        password,
+        deviceId: identity.deviceId,
+        deviceLabel: 'This phone',
+        pubkey: identity.publicKeyHex,
+      );
+      return _applyAuthResult(result, password: password);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404 && !identifier.contains('@')) {
+        return signIn(identifier, password);
+      }
+      rethrow;
+    }
+  }
+
+  /// Create account with email + verification code. Returns the
+  /// one-time recovery code and whether a verification email was
+  /// sent (false on the legacy fallback before server deploy).
+  Future<({String recoveryCode, bool verificationSent})> createAccountWithEmail(
+    String username,
+    String email,
+    String password,
+  ) async {
+    if (password.length < 8) {
+      throw ArgumentError('Password needs at least 8 characters.');
+    }
+    final code = RecoveryCrypto.generateRecoveryCode();
+    final envelope = await _encryptBundle(password, recoveryCode: code);
+    try {
+      final result = await api.registerV2(
+        username: username.trim(),
+        email: email.trim(),
+        password: password,
+        bundle: envelope,
+        recoveryCode: code,
+        deviceId: identity.deviceId,
+        deviceLabel: 'This phone',
+        pubkey: identity.publicKeyHex,
+      );
+      await _applyAuthResult(result, password: password);
+      hasRecoveryCode = true;
+      return (recoveryCode: code, verificationSent: true);
+    } on ApiException catch (e) {
+      if (e.statusCode != 404) rethrow;
+      // Staged server not deployed yet: create the legacy account
+      // so signup still works; email verification starts once
+      // auth_phase2 is deployed (docs/AUTH.md deploy order).
+      final result = await api.register(
+        username.trim(),
+        password,
+        bundle: envelope,
+        recoveryCode: code,
+        deviceId: identity.deviceId,
+        pubkey: identity.publicKeyHex,
+      );
+      accountUsername = result.username;
+      accountEmail = email.trim();
+      hasRecoveryCode = true;
+      _accountPassword = password;
+      _recoveryBlocked = false;
+      await db.setSetting('account_username', result.username);
+      notifyListeners();
+      return (recoveryCode: code, verificationSent: false);
+    }
+  }
+
+  /// Google primary sign-in. Throws a friendly setup message
+  /// until the owner supplies OAuth client IDs (docs/AUTH.md).
+  Future<String> signInWithGoogle({String? username}) async {
+    final identity0 = await googleGateway.signIn();
+    final result = await api.googleLogin(
+      identity0.idToken,
+      username: username,
+      deviceId: identity.deviceId,
+      deviceLabel: 'This phone',
+      pubkey: identity.publicKeyHex,
+    );
+    if (result.needsUsername) {
+      throw StateError('Pick a username to finish creating your account.');
+    }
+    return _applyAuthResult(result, googleSecret: result.googleSecret);
+  }
+
+  /// Rotate the stored refresh token on boot. Identity is NOT
+  /// touched here — this only restores the account session.
+  Future<bool> restoreSession() async {
+    final refresh = await sessionStore.refreshToken();
+    if (refresh == null || refresh.isEmpty) return false;
+    try {
+      final result = await api.refreshSession(refresh);
+      await _applyAuthResult(result);
+      return true;
+    } on ApiException catch (e) {
+      if (e.statusCode == 401 || e.statusCode == 404) {
+        await sessionStore.clear();
+      }
+      return false;
+    }
+  }
+
+  /// Opt-in Google recovery wrap. Requires a signed-in session
+  /// with the bundle key in memory (sign in with password first
+  /// on this phone). See docs/AUTH.md for the trade-off copy the
+  /// UI must show before calling this.
+  Future<void> enableGoogleRecovery() async {
+    final password = _accountPassword;
+    if (password == null || _bundleKey == null) {
+      throw StateError(
+        'Sign in with your password on this phone first, then '
+        'turn on Google recovery.',
+      );
+    }
+    final secret = await api.enableGoogleWrap();
+    if (secret.isEmpty) {
+      throw StateError('Google recovery could not be enabled.');
+    }
+    final bundle = await _buildBundle();
+    final enc = await RecoveryCrypto.encryptEnvelope(
+      jsonEncode(bundle),
+      password: password,
+      existingKey: _bundleKey,
+      existingRecoveryWrap: _recoveryWrap,
+      googleSecret: secret,
+    );
+    _googleWrap = enc.googleWrap;
+    await api.uploadBundle(enc.envelope);
+    googleWrapEnabled = true;
+    notifyListeners();
+  }
+
+  Future<void> disableGoogleRecovery() async {
+    final password = _accountPassword;
+    if (password == null || _bundleKey == null) {
+      throw StateError('Sign in with your password first.');
+    }
+    await api.disableGoogleWrap();
+    _googleWrap = null;
+    final envelope = await _encryptBundle(password);
+    await api.uploadBundle(envelope);
+    googleWrapEnabled = false;
+    notifyListeners();
+  }
+
+  /// DP change (phase 5): square-crop WebP 512, optimistic
+  /// initials while processing/uploading, 5/hour rate limit
+  /// persisted on-device (server enforces too when signed in).
+  /// Failure restores the previous photo — never a blank DP.
+  Future<void> setProfilePhotoBytes(List<int> bytes) async {
+    final limiter = PhotoChangeRateLimiter.decode(
+      await db.setting('photo_change_history'),
+    );
+    if (!limiter.canChange()) {
+      final retry = limiter.retryIn();
+      throw StateError(
+        'Too many photo changes. Try again in '
+        '${retry == null ? 'an hour' : '${retry.inMinutes + 1} minutes'}.',
+      );
+    }
+    final previous = profile.photo;
+    photoUpdating = true;
+    // Optimistic: initials show immediately.
+    profile = Profile(
+      displayName: profile.displayName,
+      username: profile.username,
+      code: profile.code,
+      photo: null,
+      bio: profile.bio,
+    );
+    notifyListeners();
+    try {
+      final processed = ProfilePhotoProcessor.process(bytes, size: 512);
+      if (processed == null) {
+        throw StateError('That file is not a photo we can read.');
+      }
+      await setProfilePhoto(processed.dataUrl);
+      limiter.record();
+      await db.setSetting('photo_change_history', limiter.encode());
+      if (accountUsername != null) {
+        try {
+          await api.uploadProfilePhoto(processed.dataUrl);
+        } on ApiException catch (e) {
+          if (e.statusCode == 429) rethrow;
+          // Offline/old server: local DP stands, syncs later.
+        }
+      }
+    } catch (_) {
+      await setProfilePhoto(previous);
+      rethrow;
+    } finally {
+      photoUpdating = false;
+      notifyListeners();
+    }
+  }
+
+  /// Change account @username (phase 5): server keeps the old
+  /// handle as a 30-day alias and enforces a 14-day cooldown.
+  /// Also claims the new name in the @username registry when
+  /// possible; identity/chats are untouched either way.
+  Future<String> changeAccountUsername(String newUsername) async {
+    final result = await api.changeUsername(newUsername.trim());
+    final username = (result['username'] as String?) ?? newUsername.trim();
+    accountUsername = username;
+    await db.setSetting('account_username', username);
+    try {
+      await claimUsername(username);
+    } catch (_) {
+      // Registry claim stays pending/saved on-device (19 Dec rule).
+    }
+    notifyListeners();
+    return username;
   }
 }

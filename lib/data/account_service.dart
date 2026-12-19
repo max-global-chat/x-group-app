@@ -118,8 +118,22 @@ abstract final class RecoveryCrypto {
   /// reuse keeps the recovery wrap valid across re-encryption
   /// (PWA session-key rule); a fresh key only carries a recovery
   /// wrap when [recoveryCode] is supplied now.
+  ///
+  /// Phase 2 Google wrap (OPT-IN, off by default): [googleSecret]
+  /// is the server-released pepper bound to the verified Google
+  /// subject (see docs/AUTH.md — server-assisted unwrap trade-off,
+  /// stated to the user before enabling). [existingGoogleWrap] is
+  /// preserved across re-encryption exactly like the recovery
+  /// wrap, so auto-backup never silently drops it. Old clients
+  /// ignore the extra wrap; password/recovery wraps are unchanged,
+  /// so identity/E2EE behaviour does not change.
   static Future<
-    ({String envelope, List<int> bundleKey, Map<String, dynamic>? recoveryWrap})
+    ({
+      String envelope,
+      List<int> bundleKey,
+      Map<String, dynamic>? recoveryWrap,
+      Map<String, dynamic>? googleWrap,
+    })
   >
   encryptEnvelope(
     String plainText, {
@@ -127,6 +141,8 @@ abstract final class RecoveryCrypto {
     String? recoveryCode,
     List<int>? existingKey,
     Map<String, dynamic>? existingRecoveryWrap,
+    String? googleSecret,
+    Map<String, dynamic>? existingGoogleWrap,
   }) async {
     final bundleKey = existingKey ?? _rand(32);
     final normCode = recoveryCode == null
@@ -137,6 +153,12 @@ abstract final class RecoveryCrypto {
       recoveryWrap = await _wrap(bundleKey, normCode, 'recovery');
     } else if (existingKey != null) {
       recoveryWrap = existingRecoveryWrap;
+    }
+    Map<String, dynamic>? googleWrap;
+    if (googleSecret != null && googleSecret.isNotEmpty) {
+      googleWrap = await _wrap(bundleKey, googleSecret, 'google');
+    } else if (existingKey != null) {
+      googleWrap = existingGoogleWrap;
     }
     final iv = _rand(12);
     final box = await _aes.encrypt(
@@ -152,6 +174,7 @@ abstract final class RecoveryCrypto {
       'wraps': {
         'password': await _wrap(bundleKey, password, 'password'),
         'recovery': recoveryWrap,
+        'google': googleWrap,
       },
       'ct': base64Encode([...box.cipherText, ...box.mac.bytes]),
     };
@@ -159,16 +182,20 @@ abstract final class RecoveryCrypto {
       envelope: const JsonEncoder.withIndent('  ').convert(env),
       bundleKey: bundleKey,
       recoveryWrap: recoveryWrap,
+      googleWrap: googleWrap,
     );
   }
 
-  /// Decrypt with password ('password') or recovery code
-  /// ('recovery'). Throws on wrong secret / tamper.
+  /// Decrypt with password ('password'), recovery code
+  /// ('recovery') or the Google pepper secret ('google', only
+  /// when the user opted into Google recovery). Throws on wrong
+  /// secret / tamper.
   static Future<
     ({
       String plainText,
       List<int> bundleKey,
       Map<String, dynamic>? recoveryWrap,
+      Map<String, dynamic>? googleWrap,
     })
   >
   decryptEnvelope(String text, String secret, String which) async {
@@ -202,11 +229,15 @@ abstract final class RecoveryCrypto {
       aad: utf8.encode('x-group-recovery-encrypted:v4'),
     );
     final recoveryWrap = wraps?['recovery'];
+    final googleWrap = wraps?['google'];
     return (
       plainText: utf8.decode(plain),
       bundleKey: bundleKey,
       recoveryWrap: recoveryWrap is Map
           ? Map<String, dynamic>.from(recoveryWrap)
+          : null,
+      googleWrap: googleWrap is Map
+          ? Map<String, dynamic>.from(googleWrap)
           : null,
     );
   }
