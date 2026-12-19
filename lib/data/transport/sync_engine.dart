@@ -129,16 +129,19 @@ class SyncEngine {
     var remaining = legs.length;
     for (final leg in legs) {
       unawaited(
-        leg.then((ok) {
-          if (ok && !completer.isCompleted) completer.complete(true);
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }, onError: (_) {
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }),
+        leg.then(
+          (ok) {
+            if (ok && !completer.isCompleted) completer.complete(true);
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+          onError: (_) {
+            if (--remaining == 0 && !completer.isCompleted) {
+              completer.complete(false);
+            }
+          },
+        ),
       );
     }
     return completer.future;
@@ -444,7 +447,10 @@ class SyncEngine {
 
   /// Pull new envelopes for one room from the stored cursor.
   /// Cursor advances only after ingest, never backwards.
-  Future<bool> pullRoom(String room) async {
+  /// [notify] false = silent backfill. History from before
+  /// this phone joined the chat never alerts (see _file);
+  /// a push wake passes [notify] true explicitly.
+  Future<bool> pullRoom(String room, {bool? notify}) async {
     if (!Rooms.isValid(room)) return false;
     if (!crypto.isReady) await crypto.init();
     final chat = await db.chat(room);
@@ -455,7 +461,10 @@ class SyncEngine {
       return false; // approval gate: meta/joinreq only, no messages
     }
     var cursor = int.tryParse(await db.setting('sync_cursor:$room') ?? '') ?? 0;
+    final alert = notify ?? true;
     var changed = false;
+    final wasDeferring = _deferNotifs;
+    _deferNotifs = true;
     for (var page = 0; page < 10; page++) {
       final List<Map<String, dynamic>> events;
       final int next;
@@ -467,12 +476,15 @@ class SyncEngine {
           pubkey: _pubkey.isEmpty ? null : _pubkey,
         );
       } catch (_) {
+        lastPullOk = false;
+        _deferNotifs = wasDeferring;
+        if (!wasDeferring) await _flushPendingNotifs();
         return changed;
       }
       for (final raw in events) {
         final inbound = await _ingestEvent(raw, room);
         if (inbound != null) {
-          changed = await _file(room, inbound) || changed;
+          changed = await _file(room, inbound, notify: alert) || changed;
         }
       }
       if (next > cursor) {
@@ -481,6 +493,9 @@ class SyncEngine {
       }
       if (events.length < 100) break;
     }
+    lastPullOk = true;
+    _deferNotifs = wasDeferring;
+    if (!wasDeferring) await _flushPendingNotifs();
     return changed;
   }
 
@@ -569,11 +584,7 @@ class SyncEngine {
           final from = object['from'];
           if (from is String) {
             unawaited(
-              crypto.requestKeys(
-                room,
-                from,
-                dist: object['dist'] as String?,
-              ),
+              crypto.requestKeys(room, from, dist: object['dist'] as String?),
             );
           }
         }
@@ -784,11 +795,139 @@ class SyncEngine {
   String? lastKeyDistStatus;
   int lastLockedCount = 0;
 
+  /// Newly filed push-worthy messages since [resetWakeCounter]
+  /// (background/foreground wake result for diagnostics).
+  int wakeFiledCount = 0;
+  int wakeAlertCount = 0;
+
+  /// Last pullRoom reached the server (wake fallback signal).
+  bool lastPullOk = true;
+  void resetWakeCounter() {
+    wakeFiledCount = 0;
+    wakeAlertCount = 0;
+  }
+
+  /// Pull coalescing: during a room pull, alerts defer to one
+  /// per room (latest message) instead of buzzing per envelope.
+  bool _deferNotifs = false;
+  final Map<String, Future<void> Function()> _pendingNotifs = {};
+
+  Future<void> _flushPendingNotifs() async {
+    final pending = _pendingNotifs.values.toList();
+    _pendingNotifs.clear();
+    for (final show in pending) {
+      await show();
+    }
+  }
+
+  /// Lock-screen body for a filed message. Media/poll/voice get
+  /// a label (never an empty alert); locked, view-once and
+  /// disappearing messages are label-only by design.
+  /// Large-group smart alerts: in a group with this many
+  /// members, only mentions / @all / admin messages alert;
+  /// the rest file unread silently (badge still counts).
+  /// Unknown member count fails OPEN (alert) — a missing meta
+  /// must never swallow a real message alert.
+  static const largeGroupMembers = 500;
+
+  static bool isMention({
+    required String body,
+    String? username,
+    String? displayName,
+    String? replyToSender,
+  }) {
+    final text = body.toLowerCase();
+    if (text.contains('@all') || text.contains('@everyone')) return true;
+    if (username != null &&
+        username.isNotEmpty &&
+        text.contains('@${username.toLowerCase()}')) {
+      return true;
+    }
+    if (displayName != null &&
+        displayName.isNotEmpty &&
+        text.contains('@${displayName.toLowerCase()}')) {
+      return true;
+    }
+    // A reply to my message is a mention in effect.
+    if (replyToSender != null &&
+        displayName != null &&
+        replyToSender == displayName) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Pure policy (unit-tested): alert or file silently?
+  static bool smartAlert({
+    required bool isGroup,
+    required int memberCount,
+    required bool mentioned,
+    required bool fromAdmin,
+  }) {
+    if (!isGroup) return true;
+    if (memberCount < largeGroupMembers) return true;
+    return mentioned || fromAdmin;
+  }
+
+  Future<bool> _smartAlertFor(String room, Message message) async {
+    if (!Rooms.isGroup(room)) return true;
+    try {
+      if ((await db.setting('smart_large_groups')) == '0') return true;
+      final meta = await db.groupMetaJson(room);
+      var count = (meta?['memberCount'] as num?)?.toInt() ?? 0;
+      if (count <= 0) count = (await db.membersSeen(room)).length;
+      if (count < largeGroupMembers) return true;
+      final admins = meta?['admins'];
+      final fromAdmin =
+          admins is List &&
+          admins.any(
+            (a) =>
+                a is Map &&
+                (a['id'] == message.senderId ||
+                    (message.senderId == null && a['name'] == message.sender)),
+          );
+      final p = profile();
+      return smartAlert(
+        isGroup: true,
+        memberCount: count,
+        mentioned: isMention(
+          body: message.body,
+          username: p.username,
+          displayName: p.displayName,
+          replyToSender: message.replyToSender,
+        ),
+        fromAdmin: fromAdmin,
+      );
+    } catch (_) {
+      return true; // fail open
+    }
+  }
+
+  static String notificationBody(Message m, {bool viewOnce = false}) {
+    if (m.locked) return 'New message';
+    if (viewOnce) {
+      return m.isImage ? '📷 View-once photo' : '🎬 View-once video';
+    }
+    if (m.expiresAt != null) return 'New message';
+    if (m.deleted) return 'This message was deleted';
+    if (m.body.isNotEmpty) return m.body;
+    if (m.isPoll) return '📊 Poll';
+    if (m.isVoice) return '🎤 Voice note';
+    if (m.hasMedia) {
+      return m.isImage
+          ? '📷 Photo'
+          : (m.mediaType?.startsWith('video/') ?? false)
+          ? '🎬 Video'
+          : '📎 ${m.mediaName ?? 'File'}';
+    }
+    return 'New message';
+  }
+
   /// Heal one room now (chat opened / DM created / push wake):
   /// subscribe, announce my bundle, re-ask for locked keys, pull.
   /// Without this a DM created after boot got no bundle until the
   /// 60s timer and locked messages were never re-asked.
-  Future<void> healRoom(String room) async {
+  Future<void> healRoom(String room, {bool? notify}) async {
     if (!Rooms.isValid(room)) return;
     await mqtt?.subscribeRooms([room]);
     await nostr?.subscribeRooms([room]);
@@ -803,13 +942,75 @@ class SyncEngine {
     }
     if (Rooms.isDm(room) && peer != null) unawaited(sendDmHello(peer));
     await retryLocked(requestKeys: true, room: room);
-    await pullRoom(room);
+    await pullRoom(room, notify: notify);
     await retryLocked(room: room);
+  }
+
+  /// One push wake (foreground FCM or background isolate):
+  /// connect live legs best-effort so bundle/keydist/hello can
+  /// heal a locked first-contact DM, pull + decrypt + alert via
+  /// the normal filing path, then leave transports as found.
+  /// Returns newly filed push-worthy count for diagnostics.
+  /// Bounded by the caller (background isolate budget).
+  Future<void> _wakeChain = Future.value();
+  Future<int> wakeRoom(String room) {
+    // Serialize wakes: two FCM deliveries for one room must not
+    // pull/decrypt concurrently (cursor + notification races).
+    final run = _wakeChain.then((_) => _wakeRoomNow(room));
+    _wakeChain = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  Future<int> _wakeRoomNow(String room) async {
+    resetWakeCounter();
+    if (!crypto.isReady) await crypto.init();
+    final wasStarted = _started;
+    if (!wasStarted) {
+      // Wire inbound without the periodic timers/start() sync.
+      final transport = mqtt;
+      if (transport != null) {
+        _mqttSub = transport.inbound.listen((event) async {
+          await ingestChannel(event.$1, event.$2, event.$3);
+        });
+        if (_pubkey.length >= 24) {
+          await transport.subscribeInbox(_pubkey.substring(0, 24));
+        }
+        unawaited(transport.connect([room]));
+      }
+      final relay = nostr;
+      if (relay != null) {
+        _nostrSub = relay.inbound.listen((event) async {
+          await ingestChannel(
+            event.$1,
+            event.$2,
+            event.$3,
+            authorPubkey: event.$4,
+          );
+        });
+        unawaited(relay.connect([room]));
+      }
+    }
+    try {
+      await healRoom(room, notify: true);
+      // Give keydist/hello a brief window to land and unlock.
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      await retryLocked(requestKeys: true, room: room);
+    } finally {
+      if (!wasStarted) {
+        await _mqttSub?.cancel();
+        await _nostrSub?.cancel();
+        _mqttSub = null;
+        _nostrSub = null;
+      }
+    }
+    return wakeFiledCount;
   }
 
   String get cryptoDiagnostics {
     final c = crypto;
-    final extra = c is SignalCrypto ? c.diagnostics : 'crypto: ready=${c.isReady}';
+    final extra = c is SignalCrypto
+        ? c.diagnostics
+        : 'crypto: ready=${c.isReady}';
     return 'Locked messages: $lastLockedCount'
         '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
         '$extra';
@@ -881,11 +1082,33 @@ class SyncEngine {
         ),
       );
       changed = true;
+      // A locked alert upgrades in place to the real preview
+      // once the key lands (same stable notification id), if
+      // the chat is still unread, unmuted and not open.
+      final chat = await db.chat(message.chatId);
+      if (chat != null &&
+          !chat.muted &&
+          chat.unread > 0 &&
+          openChatId?.call() != message.chatId) {
+        final unlocked = await db.messageById(message.id);
+        if (unlocked != null) {
+          await notifications.showMessage(
+            chatId: message.chatId,
+            title: chat.kind == ChatKind.dm
+                ? unlocked.sender
+                : '${chat.title} · ${unlocked.sender}',
+            body: notificationBody(unlocked),
+            showPreview: showPreview && unlocked.expiresAt == null,
+            badgeCount: await db.totalUnread(),
+            whenMs: unlocked.createdAt,
+          );
+        }
+      }
     }
     if (changed) onChanged?.call();
   }
 
-  Future<bool> _file(String room, Inbound inbound) async {
+  Future<bool> _file(String room, Inbound inbound, {bool notify = true}) async {
     final message = inbound.message;
     if (inbound.ownEcho) {
       // Confirm my pending copy; never unread/notify for myself.
@@ -916,7 +1139,10 @@ class SyncEngine {
     final existingChat = await db.chat(room);
     if (existingChat != null && existingChat.left) return false;
     final isOpen = openChatId?.call() == room;
-    final inserted = await db.insertIncoming(message, countUnread: !isOpen);
+    final inserted = await db.insertIncoming(
+      message,
+      countUnread: !isOpen && inbound.pushWorthy,
+    );
     if (!inserted) return false;
     if (Rooms.isGroup(room) && message.senderId != null) {
       await db.noteMemberSeen(
@@ -934,17 +1160,57 @@ class SyncEngine {
     if (message.hasMedia && autoDownloadMedia) {
       unawaited(_saveInboundMedia(message));
     }
+    if (inbound.pushWorthy) wakeFiledCount++;
     final chat = await db.chat(room);
-    if (!isOpen && chat != null && !chat.muted) {
-      await notifications.showMessage(
-        chatId: room,
-        title: chat.kind == ChatKind.dm
-            ? message.sender
-            : '${chat.title} · ${message.sender}',
-        body: message.locked ? 'New message' : message.body,
-        showPreview: showPreview && !message.locked,
-        badgeCount: await db.totalUnread(),
-      );
+    // Pre-join history (backfill on join/restore) files unread
+    // but never alerts; only messages from after this phone
+    // joined/created the chat are news.
+    final preJoinHistory =
+        chat != null &&
+        chat.createdAt > 0 &&
+        message.createdAt < chat.createdAt - 60000;
+    if (notify &&
+        !preJoinHistory &&
+        inbound.pushWorthy &&
+        !isOpen &&
+        chat != null &&
+        !chat.muted &&
+        !chat.left) {
+      Future<void> show() async {
+        // Re-check at show time: a coalesced pull may have been
+        // read/muted/opened since filing.
+        final fresh = await db.chat(room);
+        if (fresh == null || fresh.muted || fresh.left) return;
+        if (openChatId?.call() == room) return;
+        if (!await _smartAlertFor(room, message)) {
+          // Large group, not a mention/admin: unread + badge
+          // only, no sound/vibrate/alert.
+          await notifications.setBadge(await db.totalUnread());
+          return;
+        }
+        await notifications.showMessage(
+          chatId: room,
+          title: fresh.kind == ChatKind.dm
+              ? message.sender
+              : '${fresh.title} · ${message.sender}',
+          body: notificationBody(message, viewOnce: inbound.viewOnce),
+          showPreview:
+              showPreview &&
+              !message.locked &&
+              !inbound.viewOnce &&
+              message.expiresAt == null,
+          badgeCount: await db.totalUnread(),
+          whenMs: message.createdAt,
+          chatUnread: fresh.unread,
+        );
+        wakeAlertCount++;
+      }
+
+      if (_deferNotifs) {
+        _pendingNotifs[room] = show;
+      } else {
+        await show();
+      }
     }
     return true;
   }

@@ -80,6 +80,7 @@ class AppState extends ChangeNotifier {
   String? lastChatId;
   String? openChatId;
   bool showPreview = true;
+  bool smartLargeGroups = true;
   bool autoDownloadMedia = true;
 
   /// Settings parity (slice 7), persisted on-device.
@@ -116,6 +117,7 @@ class AppState extends ChangeNotifier {
   final Map<String, Map<String, (String, int)>> _typers = {};
   final Map<String, Map<String, int>> _online = {};
   FcmPushService? push;
+  String? lastWakeResult;
 
   List<String> typingNames(String room) {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -125,6 +127,15 @@ class AppState extends ChangeNotifier {
         .map((v) => v.$1)
         .take(3)
         .toList();
+  }
+
+  /// Presence badge data for Home: online count in a group,
+  /// peer-online for a DM (presence seen in last 90s). Data
+  /// only — rendering is Home's job; stale presence expires
+  /// by the same 90s window everywhere.
+  ({int online, bool peerOnline}) presenceBadge(Chat chat) {
+    final count = onlineCount(chat.id);
+    return (online: count, peerOnline: chat.kind == ChatKind.dm && count > 0);
   }
 
   int onlineCount(String room) {
@@ -140,6 +151,9 @@ class AppState extends ChangeNotifier {
       'Local only — closed-app push needs the Firebase project';
 
   Future<void> bootstrap() async {
+    notifications.onAction = (actionId, chatId, input) {
+      unawaited(handleNotificationActionForeground(actionId, chatId, input));
+    };
     await identity.ensureIdentity();
     profile = Profile(
       displayName: await db.setting('display_name') ?? 'You',
@@ -167,6 +181,7 @@ class AppState extends ChangeNotifier {
     accountUsername = await db.setting('account_username');
     lastChatId = await db.setting('last_chat_id');
     showPreview = (await db.setting('show_preview')) != '0';
+    smartLargeGroups = (await db.setting('smart_large_groups')) != '0';
     autoDownloadMedia = (await db.setting('auto_download_media')) != '0';
     if (await db.chat('saved') == null) {
       await db.upsertChat(
@@ -231,20 +246,47 @@ class AppState extends ChangeNotifier {
         deviceId: () => identity.deviceId ?? '',
         // Room interest for wake targeting: joined chats wake,
         // muted chats are excluded server-side too.
+        // ALL joined groups + DMs wake; 'checking' groups too
+        // (user just joined — messages before meta resolves
+        // must still alert). Waiting/declined/left never wake.
+        // Muted chats stay in rooms + muted list: the server
+        // excludes them, and unmuting is one re-register.
         rooms: () => (
           rooms: chats
-              .where((c) => !c.left && c.joinState == 'joined')
+              .where(
+                (c) =>
+                    !c.left &&
+                    (c.joinState == 'joined' || c.joinState == 'checking'),
+              )
               .map((c) => c.id)
-              .where((id) => id.startsWith('gc-') || id.startsWith('dm-'))
+              .where(Rooms.isValid)
               .toList(),
-          muted: chats.where((c) => c.muted).map((c) => c.id).toList(),
+          muted: chats
+              .where((c) => c.muted && !c.left)
+              .map((c) => c.id)
+              .where(Rooms.isValid)
+              .toList(),
         ),
         secret: () => identity.secret,
         pubkey: () => identity.publicKeyHex ?? '',
-        onWake: (room) async {
-          if (room != null) await sync?.healRoom(room);
+        onWake: (wake) async {
+          final room = wake.room;
+          var filed = 0;
+          if (room != null && Rooms.isValid(room)) {
+            filed = await sync?.wakeRoom(room) ?? 0;
+          }
           await sync?.syncNow();
           await reloadChats();
+          await db.setSetting(
+            'last_wake_result',
+            '${DateTime.now().toLocal().hour.toString().padLeft(2, '0')}:'
+                '${DateTime.now().toLocal().minute.toString().padLeft(2, '0')} '
+                '${filed > 0 ? 'notified' : 'already-read'}'
+                '${room == null ? '' : ' ($room)'}'
+                '${filed > 0 ? ', $filed new' : ''} (foreground)',
+          );
+          lastWakeResult = await db.setting('last_wake_result');
+          notifyListeners();
         },
       );
       unawaited(push!.tryInit().then((_) => notifyListeners()));
@@ -259,6 +301,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> reloadChats() async {
     chats = await db.chats();
+    lastWakeResult = await db.setting('last_wake_result');
     notifyListeners();
     // Room interest may have changed (join/leave/mute): refresh
     // the FCM registration — deduped inside, no-op when unchanged
@@ -293,7 +336,14 @@ class AppState extends ChangeNotifier {
           'Messages sent to a different @username/identity will '
           'not wake this phone.';
     }
-    return 'Firebase configured: ${p.configured ? 'yes' : 'no'}\n'
+    final groups = chats
+        .where((c) => c.kind == ChatKind.group && !c.left)
+        .length;
+    final dms = chats.where((c) => c.kind == ChatKind.dm && !c.left).length;
+    final mutedCount = chats.where((c) => c.muted && !c.left).length;
+    return 'Chain: token → server registration → wake → '
+        'pull/decrypt → alert\n'
+        'Firebase configured: ${p.configured ? 'yes' : 'no'}\n'
         'FCM token on this phone: ${p.tokenPresent ? 'yes' : 'no'}'
         '${p.lastTokenError != null ? '\nToken error: ${p.lastTokenError}' : ''}\n'
         'Push supported: ${p.supported ?? 'unknown'}, '
@@ -306,14 +356,59 @@ class AppState extends ChangeNotifier {
             ? 'yes'
             : 'no — retrying automatically'}'
         '${p.lastRegistrationError != null ? ' (${p.lastRegistrationError})' : ''}\n'
-        'Rooms registered: ${p.registeredRooms.length}'
-        '${p.registeredRooms.isEmpty ? '' : ' (${p.registeredRooms.join(', ')})'}\n'
+        'Server Firebase configured: '
+        '${p.serverFcmConfigured == null
+            ? 'unknown'
+            : p.serverFcmConfigured!
+            ? 'yes'
+            : 'NO — server cannot send wakes'}\n'
+        'Identity proof stored (first-contact DM wake): '
+        '${p.pubStored == null
+            ? 'unknown'
+            : p.pubStored!
+            ? 'yes'
+            : 'NO — new DMs cannot wake this phone'}\n'
+        'Rooms registered: ${p.registeredRooms.length} '
+        '($groups groups, $dms DMs on this phone; '
+        '${p.registeredMuted.length} muted excluded, '
+        '$mutedCount muted here)'
+        '${p.registeredRooms.isEmpty ? '' : '\n${p.registeredRooms.join(', ')}'}\n'
+        'Last wake: ${lastWakeResult ?? 'none yet — close the app and have someone message you'}\n'
         'This phone identity: ${profile.displayName}, $who, '
         'ID ${identity.fingerprint}\n'
         '${sync?.cryptoDiagnostics ?? 'E2EE: sync not started'}\n'
         'Note: messages sent to a different @username/identity '
         'will not wake this phone. Sign in (Account & recovery) '
         'to restore that identity here.';
+  }
+
+  /// Notification actions while the app process is alive.
+  /// Background actions use the same semantics via
+  /// wake_service.handleNotificationAction.
+  Future<void> handleNotificationActionForeground(
+    String actionId,
+    String chatId,
+    String? input,
+  ) async {
+    final chat = await db.chat(chatId);
+    if (chat == null) return;
+    switch (actionId) {
+      case NotificationService.actionMarkRead:
+        await db.markRead(chatId);
+        await notifications.cancelForChat(chatId);
+        await reloadChats();
+      case NotificationService.actionMute:
+        await setChatMuted(chat, true);
+        await notifications.cancelForChat(chatId);
+      case NotificationService.actionReply:
+        final text = input?.trim() ?? '';
+        if (text.isEmpty) return;
+        await db.markRead(chatId);
+        await notifications.cancelForChat(chatId);
+        await sendText(chat, text);
+        await reloadChats();
+    }
+    await notifications.setBadge(await db.totalUnread());
   }
 
   Future<void> setAutoDownloadMedia(bool value) async {
@@ -650,6 +745,12 @@ class AppState extends ChangeNotifier {
       photo: profile.photo,
     );
     await db.setSetting('display_name', profile.displayName);
+    notifyListeners();
+  }
+
+  Future<void> setSmartLargeGroups(bool value) async {
+    smartLargeGroups = value;
+    await db.setSetting('smart_large_groups', value ? '1' : '0');
     notifyListeners();
   }
 

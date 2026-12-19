@@ -248,6 +248,7 @@ abstract final class Envelope {
           senderId: raw['fromId'] is String ? raw['fromId'] as String : null,
         ),
         ownEcho: from == myPubkey,
+        pushWorthy: raw['push'] != 0,
       );
     }
 
@@ -332,6 +333,15 @@ abstract final class Envelope {
           ? raw['code'] as String
           : null,
       senderCountry: raw['country'] is String ? raw['country'] as String : '',
+      // System traffic files silently: no unread, no alert
+      // (mirrors the signed push flag the server honours).
+      pushWorthy: !const {
+        'location-update',
+        'p2p-signal',
+        'group-note',
+        'notice',
+      }.contains(type),
+      viewOnce: raw['viewOnce'] == true,
     );
   }
 
@@ -370,6 +380,8 @@ class Inbound {
     this.senderUsername,
     this.senderCode,
     this.senderCountry = '',
+    this.pushWorthy = true,
+    this.viewOnce = false,
   });
   final Message message;
   final String? senderUsername;
@@ -379,4 +391,11 @@ class Inbound {
   /// My own message coming back on a transport — confirm the
   /// outbox row, never count unread or notify.
   final bool ownEcho;
+
+  /// False for system traffic (location/p2p/group-note/notice):
+  /// filed for history, never unread, never an alert.
+  final bool pushWorthy;
+
+  /// View-once media: notification is label-only, never caption.
+  final bool viewOnce;
 }

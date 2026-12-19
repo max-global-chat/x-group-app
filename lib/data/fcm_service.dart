@@ -1,14 +1,30 @@
 import 'dart:async';
+import 'dart:ui' show DartPluginRegistrant;
 import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
-import 'package:flutter/foundation.dart';
+
+import 'package:flutter/widgets.dart';
 
 import 'api_client.dart';
+import 'database.dart';
+import 'identity_service.dart';
 import 'notification_service.dart';
 import 'transport/nostr_event.dart';
+import 'wake_service.dart';
+
+/// One data-only FCM wake: room + message id, never content.
+class WakeEvent {
+  const WakeEvent({this.room, this.messageId});
+  final String? room;
+  final String? messageId;
+  static WakeEvent fromData(Map<String, dynamic> data) => WakeEvent(
+    room: data['room'] is String ? data['room'] as String : null,
+    messageId: data['mid'] is String ? data['mid'] as String : null,
+  );
+}
 
 /// Firebase Cloud Messaging — ready for google-services.json.
 ///
@@ -28,24 +44,45 @@ import 'transport/nostr_event.dart';
 /// Setup steps: docs/FCM.md.
 @pragma('vm:entry-point')
 Future<void> fcmBackgroundHandler(RemoteMessage message) async {
-  // Background isolate: no SyncEngine/crypto here yet, so show a
-  // content-free wake notification; tapping opens the exact chat
-  // and the foreground sync decrypts + previews. Never display
-  // anything from the FCM payload beyond the room id. Badge is
-  // unknown server-side (unread lives on this phone), so 0 =
-  // leave the launcher badge as the last sync set it.
+  // Background isolate (app closed/killed): pull ciphertext,
+  // decrypt on-device, alert with preview/badge/mute honoured
+  // (wake_service). Plugins other than Firebase need explicit
+  // registration in this isolate.
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    DartPluginRegistrant.ensureInitialized();
+  } catch (_) {}
   try {
     await Firebase.initializeApp();
   } catch (_) {}
-  final room = message.data['room'];
-  final notifications = NotificationService();
-  await notifications.showMessage(
-    chatId: room is String && room.isNotEmpty ? room : 'home',
-    title: 'X Group',
-    body: 'New message',
-    showPreview: false,
-    badgeCount: 0,
-  );
+  final wake = WakeEvent.fromData(message.data);
+  AppDatabase? db;
+  try {
+    db = await AppDatabase.open();
+    await handlePushWake(
+      db: db,
+      api: ApiClient(),
+      identity: IdentityService(),
+      notifications: NotificationService()
+        ..backgroundActionHandler = notificationActionBackgroundHandler,
+      room: wake.room,
+      messageId: wake.messageId,
+    );
+  } catch (_) {
+    // handlePushWake already falls back to a generic alert;
+    // reaching here means even the DB would not open.
+    try {
+      await NotificationService().showMessage(
+        chatId: wake.room != null && Rooms.isValid(wake.room!)
+            ? wake.room!
+            : 'saved',
+        title: 'X Group',
+        body: 'New message',
+        showPreview: false,
+        badgeCount: 0,
+      );
+    } catch (_) {}
+  }
 }
 
 /// Injectable messaging surface so token logic is unit-testable
@@ -62,7 +99,8 @@ abstract class MessagingGateway {
   Future<String?> getToken();
   Stream<String> get onRegistered;
   Stream<String> get onTokenRefresh;
-  Stream<String?> get onWakeRoom;
+  Stream<WakeEvent> get onWakeRoom;
+  Future<WakeEvent?> initialWake();
 }
 
 class _FirebaseGateway implements MessagingGateway {
@@ -96,16 +134,16 @@ class _FirebaseGateway implements MessagingGateway {
   // ignore: deprecated_member_use
   Stream<String> get onTokenRefresh => _m.onTokenRefresh;
   @override
-  Stream<String?> get onWakeRoom {
-    late StreamController<String?> c;
-    StreamSubscription<String?>? a, b;
-    c = StreamController<String?>(
+  Stream<WakeEvent> get onWakeRoom {
+    late StreamController<WakeEvent> c;
+    StreamSubscription<WakeEvent>? a, b;
+    c = StreamController<WakeEvent>(
       onListen: () {
         a = FirebaseMessaging.onMessage
-            .map((m) => m.data['room'] as String?)
+            .map((m) => WakeEvent.fromData(m.data))
             .listen(c.add, onError: c.addError);
         b = FirebaseMessaging.onMessageOpenedApp
-            .map((m) => m.data['room'] as String?)
+            .map((m) => WakeEvent.fromData(m.data))
             .listen(c.add, onError: c.addError);
       },
       onCancel: () async {
@@ -114,6 +152,12 @@ class _FirebaseGateway implements MessagingGateway {
       },
     );
     return c.stream;
+  }
+
+  @override
+  Future<WakeEvent?> initialWake() async {
+    final m = await _m.getInitialMessage();
+    return m == null ? null : WakeEvent.fromData(m.data);
   }
 }
 
@@ -136,7 +180,7 @@ class FcmPushService implements PushService {
   final String Function() deviceId;
 
   /// Wake callback: pull + decrypt + notify via SyncEngine.
-  final Future<void> Function(String? room) onWake;
+  final Future<void> Function(WakeEvent wake) onWake;
 
   /// Current (rooms, muted) interest, read at registration time.
   final ({List<String> rooms, List<String> muted}) Function()? rooms;
@@ -157,7 +201,21 @@ class FcmPushService implements PushService {
   bool? lastRegistrationOk;
   DateTime? lastRegistrationAt;
   List<String> registeredRooms = const [];
+  List<String> registeredMuted = const [];
   String? lastRegistrationError;
+
+  /// Server-confirmed registration quality: proof/pubkey stored
+  /// (first-contact DM wake) and Firebase configured server-side.
+  bool? proofVerified;
+  bool? pubStored;
+  bool? serverFcmConfigured;
+  int? serverRooms;
+
+  /// Last wake seen by THIS process (background wakes persist
+  /// theirs in the DB; diagnostics merge both).
+  DateTime? lastWakeAt;
+  String? lastWakeRoom;
+  final Set<String> _seenWakeMids = {};
 
   /// Exact token-fetch failure (code/message, never the token).
   String? lastTokenError;
@@ -209,10 +267,33 @@ class FcmPushService implements PushService {
       _listenersAttached = true;
       gateway.onRegistered.listen(_acceptToken, onError: _tokenStreamError);
       gateway.onTokenRefresh.listen(_acceptToken, onError: _tokenStreamError);
-      gateway.onWakeRoom.listen((room) => unawaited(onWake(room)));
+      gateway.onWakeRoom.listen((wake) => unawaited(_deliverWake(wake)));
+      unawaited(
+        gateway
+            .initialWake()
+            .then((wake) {
+              if (wake != null) return _deliverWake(wake);
+            })
+            .catchError((_) {}),
+      );
     }
     await fetchToken();
     return true;
+  }
+
+  /// Foreground wake dedupe: onMessage + onMessageOpenedApp +
+  /// initial message can all report the same wake; the filing
+  /// path dedupes messages, this dedupes the pull itself.
+  Future<void> _deliverWake(WakeEvent wake) async {
+    final mid = wake.messageId;
+    if (mid != null && mid.isNotEmpty) {
+      if (_seenWakeMids.contains(mid)) return;
+      _seenWakeMids.add(mid);
+      if (_seenWakeMids.length > 200) _seenWakeMids.clear();
+    }
+    lastWakeAt = DateTime.now();
+    lastWakeRoom = wake.room;
+    await onWake(wake);
   }
 
   void _tokenStreamError(Object e) {
@@ -222,7 +303,15 @@ class FcmPushService implements PushService {
 
   void _acceptToken(String fresh) {
     if (fresh.isEmpty) return;
-    if (fresh != token) _registeredKey = null;
+    final old = token;
+    if (fresh != token) {
+      _registeredKey = null;
+      // Retire the rotated token server-side so it cannot wake
+      // (or be counted) alongside the new one.
+      if (old != null && old.isNotEmpty) {
+        unawaited(api.unregisterPushToken(old));
+      }
+    }
     token = fresh;
     lastTokenError = null;
     unawaited(refreshRegistration());
@@ -235,14 +324,14 @@ class FcmPushService implements PushService {
     lastTokenAttemptAt = DateTime.now();
     try {
       supported = await gateway.isSupported().timeout(tokenTimeout);
-      authorizationStatus = await gateway
-          .authorizationStatus()
-          .timeout(tokenTimeout);
+      authorizationStatus = await gateway.authorizationStatus().timeout(
+        tokenTimeout,
+      );
       if (authorizationStatus == 'notDetermined') {
         await gateway.requestPermission().timeout(tokenTimeout);
-        authorizationStatus = await gateway
-            .authorizationStatus()
-            .timeout(tokenTimeout);
+        authorizationStatus = await gateway.authorizationStatus().timeout(
+          tokenTimeout,
+        );
       }
     } catch (e) {
       lastTokenError = 'settings ${describeError(e)}';
@@ -296,43 +385,79 @@ class FcmPushService implements PushService {
     });
   }
 
-  Future<void> refreshRegistration() async {
+  /// Serialized: join-then-leave in quick succession must not
+  /// let an older interest overwrite a newer one server-side
+  /// (responses arriving out of order). Calls chain; each run
+  /// re-reads the CURRENT interest.
+  Future<void> _refreshChain = Future.value();
+  Future<void> refreshRegistration() {
+    final run = _refreshChain.then((_) => _refreshRegistrationNow());
+    _refreshChain = run.catchError((_) {});
+    return run;
+  }
+
+  Future<void> _refreshRegistrationNow() async {
     final current = token;
     if (!_configured || current == null || current.isEmpty) {
       if (_configured) _scheduleRetry();
       return;
     }
     final interest = rooms?.call() ?? (rooms: <String>[], muted: <String>[]);
-    // Always register (even 0 chats): 'saved' interest + signed
-    // pubkey proof lets first-contact DMs wake this phone.
-    final sortedRooms = {...interest.rooms, 'saved'}.toList()..sort();
-    final sortedMuted = [...interest.muted]..sort();
-    final key = '$current|${sortedRooms.join(',')}|${sortedMuted.join(',')}';
+    // Real rooms only. 'saved' is a local-only chat with no
+    // sender — registering it did nothing server-side (invalid
+    // room, filtered) AND broke the signed proof: the client
+    // bound 'saved' into the interest hash while the server
+    // verified against its filtered list, so every proof
+    // failed and the pubkey (first-contact DM wake) was never
+    // stored. The proof-bound pubkey IS the inbox interest.
+    final sortedRooms = interest.rooms.where(Rooms.isValid).toSet().toList()
+      ..sort();
+    final sortedMuted = interest.muted.where(Rooms.isValid).toSet().toList()
+      ..sort();
+    final pub = pubkey?.call() ?? '';
+    // Pubkey/device in the dedupe key: restoring a different
+    // identity on this phone must re-register, or the server
+    // keeps waking for the OLD identity's first-contact DMs.
+    final key =
+        '$current|$pub|${deviceId()}|'
+        '${sortedRooms.join(',')}|${sortedMuted.join(',')}';
     if (key == _registeredKey) return;
     final proof = await _registrationProof(current, sortedRooms, sortedMuted);
-    bool ok;
-    try {
-      ok = await api.registerPushToken(
-        current,
-        deviceId(),
-        rooms: sortedRooms,
-        muted: sortedMuted,
-        pubkey: pubkey?.call(),
-        proof: proof,
-      );
-      lastRegistrationError = ok ? null : 'server did not confirm';
-    } catch (e) {
-      ok = false;
-      lastRegistrationError = '$e';
-    }
+    final result = await api.registerPushToken(
+      current,
+      deviceId(),
+      rooms: sortedRooms,
+      muted: sortedMuted,
+      pubkey: pub.isEmpty ? null : pub,
+      proof: proof,
+    );
+    proofVerified = result.proofVerified;
+    pubStored = result.pubStored;
+    serverFcmConfigured = result.fcmConfigured;
+    serverRooms = result.rooms;
+    // Registered-but-pubkey-less is a partial failure when we
+    // have an identity: known rooms wake, first-contact DMs
+    // do not. Keep retrying instead of caching it as done.
+    final proofExpected = pub.isNotEmpty;
+    final ok = result.ok && (!proofExpected || result.pubStored);
+    lastRegistrationError = ok
+        ? null
+        : result.error ??
+              (!result.ok
+                  ? 'server did not confirm'
+                  : 'server stored no pubkey proof — '
+                        'first-contact DMs cannot wake this phone yet');
     lastRegistrationOk = ok;
     lastRegistrationAt = DateTime.now();
     if (ok) {
       _registeredKey = key;
       registeredRooms = sortedRooms;
+      registeredMuted = sortedMuted;
       _retryAttempt = 0;
       _retryTimer?.cancel();
     } else {
+      registeredRooms = sortedRooms;
+      registeredMuted = sortedMuted;
       _scheduleRetry();
     }
   }
