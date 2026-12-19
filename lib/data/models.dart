@@ -203,6 +203,9 @@ class Message {
     this.thumbPath,
     this.mediaChunks,
     this.poll,
+    this.isSticker = false,
+    this.contact,
+    this.event,
   });
 
   final String id; // client UUID = idempotency key
@@ -276,6 +279,14 @@ class Message {
   final String? mediaChunks;
   final PollData? poll;
   bool get isPoll => poll != null;
+
+  /// Sticker: media image rendered large/transparent (web
+  /// type:'sticker'); [contact]/[event] are card payloads.
+  final bool isSticker;
+  final ContactCard? contact;
+  final EventData? event;
+  bool get isContact => contact != null;
+  bool get isEvent => event != null;
   bool get isVoice =>
       (mediaType?.startsWith('audio/') ?? false) || durationMs > 0;
 
@@ -326,6 +337,9 @@ class Message {
     'poll_json': poll == null ? null : jsonEncode(poll!.toJson()),
     'thumb_path': thumbPath,
     'media_chunks': mediaChunks,
+    'sticker': isSticker ? 1 : 0,
+    'contact_json': contact == null ? null : jsonEncode(contact!.toJson()),
+    'event_json': event == null ? null : jsonEncode(event!.toJson()),
   };
 
   factory Message.fromMap(Map<String, Object?> m) => Message(
@@ -373,6 +387,9 @@ class Message {
     poll: PollData.fromStored(m['poll_json'] as String?),
     thumbPath: m['thumb_path'] as String?,
     mediaChunks: m['media_chunks'] as String?,
+    isSticker: ((m['sticker'] as int?) ?? 0) == 1,
+    contact: ContactCard.fromStored(m['contact_json'] as String?),
+    event: EventData.fromStored(m['event_json'] as String?),
   );
 
   Message copyWith({
@@ -390,6 +407,7 @@ class Message {
     int? editedTs,
     PollData? poll,
     String? sender,
+    EventData? event,
   }) => Message(
     id: id,
     chatId: chatId,
@@ -428,6 +446,9 @@ class Message {
     thumbPath: thumbPath ?? this.thumbPath,
     mediaChunks: clearDelivery ? null : (mediaChunks ?? this.mediaChunks),
     poll: poll ?? this.poll,
+    isSticker: isSticker,
+    contact: contact,
+    event: event ?? this.event,
   );
 }
 
@@ -607,4 +628,198 @@ class PollVote {
   final List<int> options;
   final int ts;
   final String? voterPub;
+}
+
+String _cleanCardText(Object? v, int max) {
+  if (v is! String) return '';
+  final t = v.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ').trim();
+  return t.length > max ? t.substring(0, max) : t;
+}
+
+/// Contact card payload. Wire: rides inside a type:'text' object
+/// as `contact:{...}` with a readable text fallback, so the web
+/// app (whose sanitizer drops unknown types/fields) still shows
+/// "👤 Name (@user · CODE)" instead of dropping the message.
+/// Native renders the card; tap opens DM/profile.
+class ContactCard {
+  const ContactCard({
+    required this.name,
+    this.username,
+    this.code,
+    this.pubkey,
+    this.country = '',
+  });
+  final String name;
+  final String? username;
+  final String? code;
+
+  /// 64-hex Nostr pubkey when known (picked from X Group people);
+  /// absent for a manually typed card — resolved by search.
+  final String? pubkey;
+  final String country;
+
+  String get fallbackText =>
+      '👤 $name'
+      '${username != null ? ' (@$username' : ''}'
+      '${code != null ? '${username != null ? ' · ' : ' ('}$code' : ''}'
+      '${username != null || code != null ? ')' : ''}';
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'username': ?username,
+    'code': ?code,
+    'pubkey': ?pubkey,
+    if (country.isNotEmpty) 'country': country,
+  };
+
+  static ContactCard? fromWire(Object? raw) {
+    if (raw is! Map) return null;
+    final name = _cleanCardText(raw['name'], 60);
+    if (name.isEmpty) return null;
+    var username = _cleanCardText(raw['username'], 20).toLowerCase();
+    if (username.startsWith('@')) username = username.substring(1);
+    if (!RegExp(r'^[a-z0-9._]{3,20}$').hasMatch(username)) username = '';
+    var code = _cleanCardText(raw['code'], 8).toUpperCase();
+    if (!RegExp(r'^[A-Z0-9]{4}$').hasMatch(code)) code = '';
+    final pub = raw['pubkey'];
+    final country = _cleanCardText(raw['country'], 2).toUpperCase();
+    if (username.isEmpty && code.isEmpty && pub is! String) {
+      // A name-only card cannot be acted on; still render it.
+    }
+    return ContactCard(
+      name: name,
+      username: username.isEmpty ? null : username,
+      code: code.isEmpty ? null : code,
+      pubkey: pub is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(pub)
+          ? pub
+          : null,
+      country: RegExp(r'^[A-Z]{2}$').hasMatch(country) ? country : '',
+    );
+  }
+
+  static ContactCard? fromStored(String? json) {
+    if (json == null || json.isEmpty) return null;
+    try {
+      return fromWire(jsonDecode(json));
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Event card payload — exact web wire shape (type:'event'):
+/// {title, when (ms epoch), location, description, cancelled}.
+/// Caps mirror the web (100/200/500).
+class EventData {
+  const EventData({
+    required this.title,
+    required this.when,
+    this.location = '',
+    this.description = '',
+    this.cancelled = false,
+    this.cancelledTs = 0,
+  });
+  final String title;
+  final int when;
+  final String location;
+  final String description;
+  final bool cancelled;
+  final int cancelledTs;
+
+  bool closedAt(int nowMs) => cancelled || (when > 0 && nowMs >= when);
+
+  EventData copyWith({
+    String? title,
+    int? when,
+    String? location,
+    String? description,
+    bool? cancelled,
+    int? cancelledTs,
+  }) => EventData(
+    title: title ?? this.title,
+    when: when ?? this.when,
+    location: location ?? this.location,
+    description: description ?? this.description,
+    cancelled: cancelled ?? this.cancelled,
+    cancelledTs: cancelledTs ?? this.cancelledTs,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'title': title,
+    'when': when,
+    'location': location,
+    'description': description,
+    'cancelled': cancelled,
+    if (cancelledTs > 0) 'cancelledTs': cancelledTs,
+  };
+
+  static EventData? fromWire(Map raw) {
+    final title = _cleanCardText(raw['title'], 100);
+    if (title.isEmpty) return null;
+    var when = raw['when'] is num ? (raw['when'] as num).toInt() : 0;
+    // Bound: not absurdly past/future (web: now + 10 years).
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (when < 0 || when > now + 10 * 365 * 86400000) when = 0;
+    return EventData(
+      title: title,
+      when: when,
+      location: _cleanCardText(raw['location'], 200),
+      description: _cleanCardText(raw['description'], 500),
+      cancelled: raw['cancelled'] == true,
+      cancelledTs: raw['cancelledTs'] is num
+          ? (raw['cancelledTs'] as num).toInt()
+          : 0,
+    );
+  }
+
+  static EventData? fromStored(String? json) {
+    if (json == null || json.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(json);
+      return decoded is Map ? fromWire(decoded) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// One person's RSVP (web rsvps channel): going|maybe|notgoing.
+class EventRsvp {
+  const EventRsvp({
+    required this.chatId,
+    required this.eventId,
+    required this.byId,
+    required this.byName,
+    required this.response,
+    required this.ts,
+  });
+  final String chatId;
+  final String eventId;
+  final String byId;
+  final String byName;
+  final String response;
+  final int ts;
+  static const choices = ['going', 'maybe', 'notgoing'];
+}
+
+/// A sticker saved on this phone (file in app storage).
+class Sticker {
+  const Sticker({
+    required this.id,
+    required this.path,
+    this.pack = '',
+    this.favorite = false,
+    this.createdAt = 0,
+    this.lastUsedAt = 0,
+    this.useCount = 0,
+    this.source = 'created', // created|imported|received
+  });
+  final String id;
+  final String path;
+  final String pack;
+  final bool favorite;
+  final int createdAt;
+  final int lastUsedAt;
+  final int useCount;
+  final String source;
 }

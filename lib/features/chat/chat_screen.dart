@@ -21,6 +21,7 @@ import '../../data/database.dart' show MediaTransfer;
 import '../group/group_avatar.dart';
 import '../group/group_info_screen.dart';
 import 'chat_gallery_screen.dart';
+import 'attach_cards.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.state, required this.chat});
@@ -38,6 +39,7 @@ class _ChatScreenState extends State<ChatScreen> {
   List<Reaction> _reactions = const [];
   List<Message> _pinned = const [];
   Map<String, List<PollVote>> _pollVotes = const {};
+  Map<String, List<EventRsvp>> _eventRsvps = const {};
   Message? _replyTo;
   int _memberCount = 0;
   bool _iAmAdmin = false;
@@ -113,6 +115,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final pinned = await widget.state.pinned(widget.chat.id);
     // One query for all polls (was N+1 per poll per load).
     final pollVotes = await widget.state.pollVotesForChat(widget.chat.id);
+    final eventRsvps = <String, List<EventRsvp>>{};
+    for (final m in messages.where((m) => m.isEvent)) {
+      eventRsvps[m.id] = await widget.state.eventRsvps(m);
+    }
     var memberCount = _memberCount;
     var iAmAdmin = _iAmAdmin;
     if (widget.chat.kind == ChatKind.group) {
@@ -129,6 +135,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _reactions = reactions;
       _pinned = pinned;
       _pollVotes = pollVotes;
+      _eventRsvps = eventRsvps;
       _memberCount = memberCount;
       _iAmAdmin = iAmAdmin;
     });
@@ -190,46 +197,66 @@ class _ChatScreenState extends State<ChatScreen> {
     final choice = await showModalBottomSheet<String>(
       context: context,
       builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.photo),
-              title: const Text('Photo / video'),
-              subtitle: const Text(ImageTargets.mediaGuidance),
-              onTap: () => Navigator.pop(context, 'media'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.attach_file),
-              title: const Text('File'),
-              onTap: () => Navigator.pop(context, 'file'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.camera_alt),
-              title: const Text('Camera'),
-              onTap: () => Navigator.pop(context, 'camera'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.mic),
-              title: const Text('Voice note'),
-              onTap: () => Navigator.pop(context, 'mic'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.poll),
-              title: const Text('Poll'),
-              onTap: () => Navigator.pop(context, 'poll'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.checklist),
-              title: const Text('Checklist / tasks'),
-              onTap: () => Navigator.pop(context, 'checklist'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.location_on),
-              title: const Text('Location'),
-              onTap: () => Navigator.pop(context, 'location'),
-            ),
-          ],
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.photo),
+                title: const Text('Photo / video'),
+                subtitle: const Text(ImageTargets.mediaGuidance),
+                onTap: () => Navigator.pop(context, 'media'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.attach_file),
+                title: const Text('File'),
+                onTap: () => Navigator.pop(context, 'file'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.camera_alt),
+                title: const Text('Camera'),
+                onTap: () => Navigator.pop(context, 'camera'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.mic),
+                title: const Text('Voice note'),
+                onTap: () => Navigator.pop(context, 'mic'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.poll),
+                title: const Text('Poll'),
+                onTap: () => Navigator.pop(context, 'poll'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.checklist),
+                title: const Text('Checklist / tasks'),
+                onTap: () => Navigator.pop(context, 'checklist'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.location_on),
+                title: const Text('Location'),
+                onTap: () => Navigator.pop(context, 'location'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.emoji_emotions_outlined),
+                title: const Text('Sticker'),
+                subtitle: const Text('Recent, favourites, make your own'),
+                onTap: () => Navigator.pop(context, 'sticker'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.contact_page_outlined),
+                title: const Text('Contact'),
+                subtitle: const Text('Share an X Group contact card'),
+                onTap: () => Navigator.pop(context, 'contact'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.event_outlined),
+                title: const Text('Event'),
+                subtitle: const Text('Plan something, collect RSVPs'),
+                onTap: () => Navigator.pop(context, 'event'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -258,6 +285,12 @@ class _ChatScreenState extends State<ChatScreen> {
         await _createPoll();
       case 'checklist':
         await _createChecklist();
+      case 'sticker':
+        await showStickerPicker(context, widget.state, _chat, onSent: _load);
+      case 'contact':
+        await showContactComposer(context, widget.state, _chat, onSent: _load);
+      case 'event':
+        await showEventComposer(context, widget.state, _chat, onSent: _load);
       case 'mic':
         await _startRecording();
       case 'location':
@@ -859,6 +892,33 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _mediaBubble(Message m) {
     if (!m.hasMedia) return const SizedBox.shrink();
+    if (m.isSticker) {
+      if (m.mediaOnDevice) {
+        return Image.file(
+          File(m.mediaPath!),
+          width: 160,
+          height: 160,
+          fit: BoxFit.contain,
+          cacheWidth: 512,
+          semanticLabel: 'Sticker',
+        );
+      }
+      return InkWell(
+        onTap: () async {
+          final ok = await widget.state.downloadMedia(m);
+          _snack(ok ? 'Saved to this phone.' : 'Download failed — will retry.');
+          await _load();
+        },
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.emoji_emotions_outlined),
+            SizedBox(width: 8),
+            Text('Sticker · tap to download'),
+          ],
+        ),
+      );
+    }
     if (m.isVoice) return _voiceBubble(m);
     final children = <Widget>[];
     if (m.isImage && m.mediaOnDevice) {
@@ -1220,6 +1280,9 @@ class _ChatScreenState extends State<ChatScreen> {
     final canEdit =
         message.mine &&
         !message.hasMedia &&
+        !message.isContact &&
+        !message.isEvent &&
+        !message.isPoll &&
         !message.deleted &&
         DateTime.now().millisecondsSinceEpoch - message.createdAt <
             15 * 60 * 1000;
@@ -1315,6 +1378,9 @@ class _ChatScreenState extends State<ChatScreen> {
       } else if (choice == 'everyone') {
         await widget.state.groups.deleteForEveryone(_chat.id, message);
         _snack('Message deleted for everyone.');
+      } else if (choice == 'favsticker') {
+        await widget.state.stickers.favouriteReceived(message);
+        _snack('Sticker added to favourites.');
       } else if (choice == 'me') {
         await widget.state.deleteMessageForMe(message);
       }
@@ -1408,6 +1474,8 @@ class _ChatScreenState extends State<ChatScreen> {
                             ChatKind.group =>
                               _chat.left
                                   ? 'You left this group'
+                                  : _chat.joinState == 'full'
+                                  ? 'Group full (5,000)'
                                   : _chat.joinState == 'waiting'
                                   ? 'Waiting for approval'
                                   : _memberCount > 0
@@ -1441,6 +1509,15 @@ class _ChatScreenState extends State<ChatScreen> {
                 'You left this group. You will not receive new '
                 'messages. Delete it from group info to remove '
                 'it from this phone.',
+              ),
+              actions: [SizedBox.shrink()],
+            )
+          else if (_chat.joinState == 'full')
+            const MaterialBanner(
+              content: Text(
+                'This group is full at 5,000 members. New members '
+                'cannot join until someone leaves. Existing '
+                'members keep full access.',
               ),
               actions: [SizedBox.shrink()],
             )
@@ -1612,7 +1689,24 @@ class _ChatScreenState extends State<ChatScreen> {
                                   else ...[
                                     _mediaBubble(m),
                                     if (m.isPoll && !m.deleted) _pollBubble(m),
-                                    if (m.body.isNotEmpty && !m.isPoll)
+                                    if (m.isContact && !m.deleted)
+                                      ContactBubble(
+                                        state: widget.state,
+                                        message: m,
+                                      ),
+                                    if (m.isEvent && !m.deleted)
+                                      EventBubble(
+                                        state: widget.state,
+                                        chat: _chat,
+                                        message: m,
+                                        rsvps: _eventRsvps[m.id] ?? const [],
+                                        onChanged: _load,
+                                      ),
+                                    if (m.body.isNotEmpty &&
+                                        !m.isPoll &&
+                                        !m.isSticker &&
+                                        !m.isContact &&
+                                        !m.isEvent)
                                       _bodyWidget(m),
                                   ],
                                   if (!m.deleted) _reactionChips(m),
@@ -1714,7 +1808,8 @@ class _ChatScreenState extends State<ChatScreen> {
             )
           else if (!_chat.left &&
               _chat.joinState != 'waiting' &&
-              _chat.joinState != 'declined')
+              _chat.joinState != 'declined' &&
+              _chat.joinState != 'full')
             SafeArea(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
@@ -1723,7 +1818,17 @@ class _ChatScreenState extends State<ChatScreen> {
                     IconButton(
                       onPressed: _attachSheet,
                       icon: const Icon(Icons.attach_file),
-                      tooltip: 'Attach photo, file, camera, location',
+                      tooltip: 'Attach photo, file, sticker, contact, event',
+                    ),
+                    IconButton(
+                      onPressed: () => showStickerPicker(
+                        context,
+                        widget.state,
+                        _chat,
+                        onSent: _load,
+                      ),
+                      icon: const Icon(Icons.emoji_emotions_outlined),
+                      tooltip: 'Stickers',
                     ),
                     Expanded(
                       child: TextField(

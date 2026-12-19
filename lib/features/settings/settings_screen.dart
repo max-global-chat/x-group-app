@@ -717,6 +717,15 @@ class _NotificationsSection extends StatelessWidget {
         onChanged: state.setNotifSound,
       ),
       SwitchListTile(
+        title: const Text('Large groups: mentions only'),
+        subtitle: const Text(
+          'In groups with over 500 members, only @mentions of '
+          'you notify. Messages still arrive and count as unread.',
+        ),
+        value: state.mentionsOnlyLargeGroups,
+        onChanged: state.setMentionsOnlyLargeGroups,
+      ),
+      SwitchListTile(
         title: Text(state.strings.vibrate),
         value: state.notifVibrate,
         onChanged: state.setNotifVibrate,

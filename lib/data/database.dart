@@ -111,6 +111,12 @@ class AppDatabase {
           await addColumn('messages', 'poll_json TEXT');
           await _createPollTables(db);
         }
+        if (oldVersion < 8) {
+          await addColumn('messages', 'sticker INTEGER NOT NULL DEFAULT 0');
+          await addColumn('messages', 'contact_json TEXT');
+          await addColumn('messages', 'event_json TEXT');
+          await _createCardTables(db);
+        }
         if (oldVersion < 6) {
           for (final col in [
             'reply_to_id TEXT',
@@ -179,7 +185,9 @@ class AppDatabase {
             pinned_ts INTEGER NOT NULL DEFAULT 0,
             duration_ms INTEGER NOT NULL DEFAULT 0, peaks TEXT,
             media_key TEXT, media_iv TEXT, media_tag TEXT, media_hash TEXT,
-            poll_json TEXT, thumb_path TEXT, media_chunks TEXT)''');
+            poll_json TEXT, thumb_path TEXT, media_chunks TEXT,
+            sticker INTEGER NOT NULL DEFAULT 0,
+            contact_json TEXT, event_json TEXT)''');
         batch.execute(
           'CREATE INDEX idx_messages_chat ON messages(chat_id, created_at)',
         );
@@ -202,6 +210,7 @@ class AppDatabase {
         await _createPollTables(db);
         await _createHardeningIndexes(db);
         await _createMediaSyncTables(db);
+        await _createCardTables(db);
       },
     );
     return AppDatabase(db);
@@ -658,6 +667,17 @@ class AppDatabase {
       whereArgs: [chatId, memberId],
     );
     final old = rows.isEmpty ? null : rows.first;
+    if (old == null) {
+      // Roster storage is bounded by the group cap: a 5,001st
+      // distinct member sighting is not stored.
+      final countRows = await _db.rawQuery(
+        'SELECT COUNT(*) AS n FROM members_seen WHERE chat_id = ?',
+        [chatId],
+      );
+      if (((countRows.first['n'] as int?) ?? 0) >= GroupCap.maxMembers) {
+        return;
+      }
+    }
     String keep(String? next, Object? prev) =>
         (next != null && next.isNotEmpty) ? next : (prev as String? ?? '');
     await _db.insert('members_seen', {
@@ -682,6 +702,40 @@ class AppDatabase {
 
   Future<List<Map<String, Object?>>> membersSeen(String chatId) =>
       _db.query('members_seen', where: 'chat_id = ?', whereArgs: [chatId]);
+
+  /// Lazy roster page: SQL LIMIT/OFFSET + optional name/@user/code
+  /// search, most-recently-seen first. Never loads 5,000 rows to
+  /// render the first screen.
+  Future<List<Map<String, Object?>>> membersSeenPage(
+    String chatId, {
+    int offset = 0,
+    int limit = GroupCap.memberPageSize,
+    String query = '',
+  }) {
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) {
+      return _db.query(
+        'members_seen',
+        where: 'chat_id = ?',
+        whereArgs: [chatId],
+        orderBy: 'last_seen DESC, name ASC',
+        limit: limit,
+        offset: offset,
+      );
+    }
+    final like = '%$q%';
+    return _db.query(
+      'members_seen',
+      where:
+          "chat_id = ? AND (LOWER(name) LIKE ? OR "
+          "LOWER(COALESCE(username, '')) LIKE ? OR "
+          "LOWER(COALESCE(code, '')) LIKE ?)",
+      whereArgs: [chatId, like, like, like],
+      orderBy: 'last_seen DESC, name ASC',
+      limit: limit,
+      offset: offset,
+    );
+  }
 
   /// Distinct message senders in a chat (member derivation leg).
   Future<List<Map<String, Object?>>> messageSenders(String chatId) =>
@@ -797,6 +851,10 @@ class AppDatabase {
           'thumb_path': null,
           'pinned': 0,
           'starred': 0,
+          'sticker': 0,
+          'contact_json': null,
+          'event_json': null,
+          'poll_json': null,
         },
         where: 'id = ?',
         whereArgs: [messageId],
@@ -843,6 +901,7 @@ class AppDatabase {
         'poll_votes',
         'receipts',
         'media_transfers',
+        'event_rsvps',
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
@@ -1126,6 +1185,142 @@ class AppDatabase {
     whereArgs: [messageId],
   );
 
+  // ---- stickers / contact / event cards (v8) ----
+
+  static Future<void> _createCardTables(Database db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS stickers(
+      id TEXT PRIMARY KEY, path TEXT NOT NULL, pack TEXT NOT NULL DEFAULT '',
+      favorite INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT 0,
+      last_used_at INTEGER NOT NULL DEFAULT 0,
+      use_count INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'created')''');
+    await db.execute('''CREATE TABLE IF NOT EXISTS event_rsvps(
+      chat_id TEXT NOT NULL, event_id TEXT NOT NULL, by_id TEXT NOT NULL,
+      by_name TEXT NOT NULL DEFAULT '', response TEXT NOT NULL,
+      ts INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(chat_id, event_id, by_id))''');
+  }
+
+  Future<List<Sticker>> stickers() async {
+    final rows = await _db.query(
+      'stickers',
+      orderBy: 'last_used_at DESC, created_at DESC',
+    );
+    return rows
+        .map(
+          (r) => Sticker(
+            id: r['id']! as String,
+            path: r['path']! as String,
+            pack: (r['pack'] as String?) ?? '',
+            favorite: ((r['favorite'] as int?) ?? 0) == 1,
+            createdAt: (r['created_at'] as int?) ?? 0,
+            lastUsedAt: (r['last_used_at'] as int?) ?? 0,
+            useCount: (r['use_count'] as int?) ?? 0,
+            source: (r['source'] as String?) ?? 'created',
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> saveSticker(Sticker st) => _db.insert('stickers', {
+    'id': st.id,
+    'path': st.path,
+    'pack': st.pack,
+    'favorite': st.favorite ? 1 : 0,
+    'created_at': st.createdAt,
+    'last_used_at': st.lastUsedAt,
+    'use_count': st.useCount,
+    'source': st.source,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<void> setStickerFavorite(String id, bool favorite) => _db.update(
+    'stickers',
+    {'favorite': favorite ? 1 : 0},
+    where: 'id=?',
+    whereArgs: [id],
+  );
+
+  Future<void> touchSticker(String id, int nowMs) => _db.rawUpdate(
+    'UPDATE stickers SET last_used_at=?, use_count=use_count+1 WHERE id=?',
+    [nowMs, id],
+  );
+
+  Future<void> deleteStickerRow(String id) =>
+      _db.delete('stickers', where: 'id=?', whereArgs: [id]);
+
+  Future<List<EventRsvp>> eventRsvps(String chatId, String eventId) async {
+    final rows = await _db.query(
+      'event_rsvps',
+      where: 'chat_id=? AND event_id=?',
+      whereArgs: [chatId, eventId],
+      orderBy: 'ts DESC',
+    );
+    return rows
+        .map(
+          (r) => EventRsvp(
+            chatId: r['chat_id']! as String,
+            eventId: r['event_id']! as String,
+            byId: r['by_id']! as String,
+            byName: (r['by_name'] as String?) ?? '',
+            response: r['response']! as String,
+            ts: (r['ts'] as int?) ?? 0,
+          ),
+        )
+        .where((r) => EventRsvp.choices.contains(r.response))
+        .toList();
+  }
+
+  Future<EventRsvp?> eventRsvp(
+    String chatId,
+    String eventId,
+    String byId,
+  ) async {
+    final all = await eventRsvps(chatId, eventId);
+    return all.where((r) => r.byId == byId).firstOrNull;
+  }
+
+  Future<void> saveEventRsvp(EventRsvp r) async {
+    await _db.insert('event_rsvps', {
+      'chat_id': r.chatId,
+      'event_id': r.eventId,
+      'by_id': r.byId,
+      'by_name': r.byName,
+      'response': r.response,
+      'ts': r.ts,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    // Bound: one RSVP per person, cap per event (group cap).
+    await _db.rawDelete(
+      'DELETE FROM event_rsvps WHERE chat_id=? AND event_id=? AND by_id NOT IN '
+      '(SELECT by_id FROM event_rsvps WHERE chat_id=? AND event_id=? '
+      'ORDER BY ts DESC LIMIT 5000)',
+      [r.chatId, r.eventId, r.chatId, r.eventId],
+    );
+  }
+
+  Future<void> deleteEventRsvp(String chatId, String eventId, String byId) =>
+      _db.delete(
+        'event_rsvps',
+        where: 'chat_id=? AND event_id=? AND by_id=?',
+        whereArgs: [chatId, eventId, byId],
+      );
+
+  Future<void> updateEvent(
+    String messageId,
+    EventData event, {
+    int? editedTs,
+  }) => _db.update(
+    'messages',
+    {
+      'event_json': jsonEncode(event.toJson()),
+      'body': '📅 ${event.title}',
+      if (editedTs != null) 'edited': 1,
+      'edited_ts': ?editedTs,
+    },
+    where: 'id=?',
+    whereArgs: [messageId],
+  );
+
   Future<void> close() => _db.close();
 }
 
@@ -1240,6 +1435,13 @@ extension AppDatabaseE2ee on AppDatabase {
           'poll_json': message.poll == null
               ? null
               : jsonEncode(message.poll!.toJson()),
+          'sticker': message.isSticker ? 1 : 0,
+          'contact_json': message.contact == null
+              ? null
+              : jsonEncode(message.contact!.toJson()),
+          'event_json': message.event == null
+              ? null
+              : jsonEncode(message.event!.toJson()),
           'peaks': message.peaks.isEmpty ? null : message.peaks.join(','),
         },
         where: 'id = ?',

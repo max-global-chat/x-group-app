@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
@@ -15,6 +16,7 @@ import '../data/group_service.dart';
 import '../data/hardening.dart';
 import '../data/image_compressor.dart';
 import '../data/media_store.dart';
+import '../data/sticker_service.dart';
 import '../data/models.dart';
 import '../data/permission_service.dart';
 import '../data/notification_service.dart';
@@ -103,6 +105,7 @@ class AppState extends ChangeNotifier {
   bool directoryFindable = false;
   bool hideOnline = false;
   bool enterSend = true;
+  bool mentionsOnlyLargeGroups = true;
   bool? hasRecoveryCode;
   String? lastBackupAt;
   SignalCrypto? _crypto;
@@ -225,6 +228,8 @@ class AppState extends ChangeNotifier {
     directoryFindable = (await db.setting('directory_findable')) == '1';
     hideOnline = (await db.setting('hide_online')) == '1';
     enterSend = (await db.setting('enter_send')) != '0';
+    mentionsOnlyLargeGroups =
+        (await db.setting('mentions_only_large_groups')) != '0';
     lastBackupAt = await db.setting('last_backup_at');
     accountUsername = await db.setting('account_username');
     lastChatId = await db.setting('last_chat_id');
@@ -261,6 +266,7 @@ class AppState extends ChangeNotifier {
         showPreview: showPreview,
         mediaStore: mediaStore,
         autoDownloadMedia: autoDownloadMedia,
+        mentionsOnlyLargeGroups: mentionsOnlyLargeGroups,
         groupService: groups,
         crypto: crypto,
         hideOnline: () => hideOnline,
@@ -537,6 +543,7 @@ class AppState extends ChangeNotifier {
     Message? replyTo,
     int durationMs = 0,
     List<int> peaks = const [],
+    bool isSticker = false,
   }) async {
     await _requireCanSend(chat);
     final id = Ids.newId('msg');
@@ -566,6 +573,7 @@ class AppState extends ChangeNotifier {
       mediaSize: size,
       durationMs: durationMs,
       peaks: peaks,
+      isSticker: isSticker,
       replyToId: replyTo?.id,
       replyToSender: replyTo?.sender,
       replyToSnippet: replyTo == null ? null : snippetOf(replyTo),
@@ -722,6 +730,15 @@ class AppState extends ChangeNotifier {
   Future<void> resolveJoinCheck(String roomId) async {
     final chat = await db.chat(roomId);
     if (chat == null || chat.joinState != 'checking') return;
+    // Strict cap: known-full group refuses the new join even if
+    // no approval meta ever arrived.
+    final meta = await groups.metaFor(roomId);
+    final count = GroupCap.clampCount(meta['memberCount'] as num?);
+    if (!GroupCap.canJoin(count, alreadyMember: false)) {
+      await db.upsertChat(chat.copyWith(joinState: 'full'));
+      await reloadChats();
+      return;
+    }
     await db.upsertChat(chat.copyWith(joinState: 'joined'));
     await reloadChats();
     unawaited(sync?.syncNow() ?? Future.value());
@@ -867,6 +884,20 @@ class AppState extends ChangeNotifier {
 
   Future<Message> sendText(Chat chat, String text, {Message? replyTo}) async {
     await _requireCanSend(chat);
+    if (chat.kind == ChatKind.group) {
+      final meta = await groups.metaFor(chat.id);
+      final count = GroupCap.clampCount(meta['memberCount'] as num?);
+      if (GroupCap.mentionBlocked(
+        text,
+        knownCount: count,
+        isAdmin: groups.isAdmin(meta, identity.deviceId ?? ''),
+      )) {
+        throw StateError(
+          'Only group admins can use @all/@admin in a group '
+          'with more than 32 members.',
+        );
+      }
+    }
     final message = Message(
       id: Ids.newId('msg'),
       chatId: chat.id,
@@ -944,6 +975,12 @@ class AppState extends ChangeNotifier {
   static String snippetOf(Message m) {
     final text = m.deleted
         ? 'This message was deleted'
+        : m.isSticker
+        ? '🧩 Sticker'
+        : m.isContact
+        ? m.contact!.fallbackText
+        : m.isEvent
+        ? '📅 ${m.event!.title}'
         : m.body.isNotEmpty
         ? spoilerSafeText(m.body)
         : m.isVoice
@@ -1092,6 +1129,13 @@ class AppState extends ChangeNotifier {
       hideOnline = hideOnlineValue;
       await db.setSetting('hide_online', hideOnlineValue ? '1' : '0');
     }
+    notifyListeners();
+  }
+
+  Future<void> setMentionsOnlyLargeGroups(bool v) async {
+    mentionsOnlyLargeGroups = v;
+    sync?.mentionsOnlyLargeGroups = v;
+    await db.setSetting('mentions_only_large_groups', v ? '1' : '0');
     notifyListeners();
   }
 
@@ -1471,6 +1515,176 @@ class AppState extends ChangeNotifier {
       await db.updatePoll(
         poll.id,
         poll.poll!.copyWith(ended: true, endedTs: event['ts'] as int),
+      );
+    }
+    notifyListeners();
+  }
+
+  // ---- stickers / contact / event cards ----
+
+  StickerService? _stickers;
+  StickerService get stickers => _stickers ??= StickerService(db);
+
+  /// Send a library sticker through the existing encrypted media
+  /// pipeline (inline data URL, type:'sticker' — web renders it
+  /// as a sticker, older native as an image).
+  Future<Message> sendSticker(Chat chat, Sticker sticker) async {
+    final size = await File(sticker.path).length();
+    final message = await sendAttachment(
+      chat,
+      sourcePath: sticker.path,
+      fileName: 'sticker.webp',
+      mimeType: 'image/webp',
+      size: size,
+      isSticker: true,
+      caption: '🧩 Sticker',
+    );
+    await db.touchSticker(sticker.id, DateTime.now().millisecondsSinceEpoch);
+    notifyListeners();
+    return message;
+  }
+
+  Future<Message> _sendCard(
+    Chat chat, {
+    required String body,
+    ContactCard? contact,
+    EventData? event,
+  }) async {
+    await _requireCanSend(chat);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final message = Message(
+      id: Ids.newId('msg'),
+      chatId: chat.id,
+      sender: profile.displayName,
+      senderId: identity.deviceId,
+      senderPubkey: identity.publicKeyHex,
+      body: body,
+      createdAt: now,
+      expiresAt: chat.disappearMs > 0 ? now + chat.disappearMs : null,
+      status: chat.kind == ChatKind.saved
+          ? MessageStatus.sent
+          : MessageStatus.pending,
+      contact: contact,
+      event: event,
+    );
+    if (chat.kind == ChatKind.saved) {
+      await db.insertIncoming(message, countUnread: false);
+    } else {
+      await db.insertOutgoing(message);
+    }
+    await reloadChats();
+    unawaited(sync?.flushOutbox() ?? Future.value());
+    return message;
+  }
+
+  Future<Message> sendContact(Chat chat, ContactCard card) async {
+    final clean = ContactCard.fromWire(card.toJson());
+    if (clean == null) {
+      throw ArgumentError('Add a name for the contact card.');
+    }
+    return _sendCard(chat, body: clean.fallbackText, contact: clean);
+  }
+
+  Future<Message> sendEvent(Chat chat, EventData event) async {
+    final clean = EventData.fromWire(event.toJson());
+    if (clean == null || clean.when <= DateTime.now().millisecondsSinceEpoch) {
+      throw ArgumentError('Add an event title and a future date/time.');
+    }
+    return _sendCard(chat, body: '📅 ${clean.title}', event: clean);
+  }
+
+  /// Tap a contact card: open the DM. Pubkey cards open directly;
+  /// manual cards resolve by exact @username/code search.
+  Future<Chat> openContact(ContactCard card) async {
+    if (card.pubkey != null) {
+      return openDm(
+        Person(
+          pubkey: card.pubkey!,
+          name: card.name,
+          username: card.username,
+          code: card.code,
+          country: card.country,
+        ),
+      );
+    }
+    final query = card.username != null ? '@${card.username}' : card.code ?? '';
+    if (query.isEmpty) {
+      throw StateError(
+        'This card has no @username or code, so there is nobody to message.',
+      );
+    }
+    final results = await api.searchPeople(query);
+    final match = results.where((person) {
+      if (card.username != null) return person.username == card.username;
+      return person.code?.toUpperCase() == card.code;
+    }).firstOrNull;
+    if (match == null || match.pubkey.isEmpty) {
+      throw StateError('Could not find $query on X Group.');
+    }
+    return openDm(match);
+  }
+
+  Future<List<EventRsvp>> eventRsvps(Message event) =>
+      db.eventRsvps(event.chatId, event.id);
+
+  /// Toggle my RSVP (tap same response again removes it — web
+  /// semantics), E2EE side-event on the rsvps channel.
+  Future<void> toggleRsvp(Chat chat, Message event, String response) async {
+    if (event.event == null ||
+        event.event!.closedAt(DateTime.now().millisecondsSinceEpoch)) {
+      return;
+    }
+    final mine = await db.eventRsvp(chat.id, event.id, identity.deviceId ?? '');
+    final sideEvent = {
+      'kind': 'rsvp',
+      'v': 1,
+      'id': 'r_${Ids.newId('x').substring(2)}',
+      'eventId': event.id,
+      'response': response,
+      'remove': mine?.response == response,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'rsvps', sideEvent);
+    } else if (sideEvent['remove'] == true) {
+      await db.deleteEventRsvp(chat.id, event.id, identity.deviceId ?? '');
+    } else {
+      await db.saveEventRsvp(
+        EventRsvp(
+          chatId: chat.id,
+          eventId: event.id,
+          byId: identity.deviceId ?? '',
+          byName: profile.displayName,
+          response: response,
+          ts: sideEvent['ts'] as int,
+        ),
+      );
+    }
+    notifyListeners();
+  }
+
+  Future<void> cancelEvent(Chat chat, Message event) async {
+    if (!event.mine || event.event == null || event.event!.cancelled) return;
+    final sideEvent = {
+      'kind': 'event-cancel',
+      'v': 1,
+      'id': 'ec_${Ids.newId('x').substring(2)}',
+      'eventId': event.id,
+      'byId': identity.deviceId ?? '',
+      'byName': profile.displayName,
+      'ts': DateTime.now().millisecondsSinceEpoch,
+    };
+    if (sync != null) {
+      await sync!.sendSideEvent(chat.id, 'rsvps', sideEvent);
+    } else {
+      await db.updateEvent(
+        event.id,
+        event.event!.copyWith(
+          cancelled: true,
+          cancelledTs: sideEvent['ts'] as int,
+        ),
       );
     }
     notifyListeners();

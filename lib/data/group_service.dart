@@ -37,10 +37,13 @@ class GroupInfoData {
   final GroupDescription? description;
 
   int get memberCount {
-    final declared = meta['memberCount'];
-    final declaredCount = declared is num ? declared.toInt() : 0;
-    return declaredCount > members.length ? declaredCount : members.length;
+    final declared = GroupCap.clampCount(meta['memberCount'] as num?);
+    final known = declared > members.length ? declared : members.length;
+    return GroupCap.clampCount(known);
   }
+
+  bool get isFull => GroupCap.isFull(memberCount);
+  bool get isAlmostFull => GroupCap.isAlmostFull(memberCount);
 }
 
 /// Group meta / members / join-approval / admin service.
@@ -402,7 +405,7 @@ class GroupService {
     );
     if (data['memberCount'] is num &&
         memberCountTs >= storedClock('memberCountTs')) {
-      final count = (data['memberCount'] as num).toInt().clamp(0, 5000);
+      final count = GroupCap.clampCount(data['memberCount'] as num);
       final current = (meta['memberCount'] as num?)?.toInt() ?? 0;
       if (count > current) {
         final seen = (await db.membersSeen(roomId)).length;
@@ -582,9 +585,17 @@ class GroupService {
     final chat = await db.chat(roomId);
     if (chat == null || chat.left) return;
     final safety = GroupSafety.fromMeta(meta['safety']);
-    final state = !safety.approveJoin || isAdmin(meta, myId)
+    var state = !safety.approveJoin || isAdmin(meta, myId)
         ? 'joined'
         : safety.stateFor(myId);
+    // Strict 5,000 cap: a NEW joiner (checking/waiting, never
+    // joined here) is refused when the group is full. Existing
+    // members (joinState joined) are never locked out.
+    final knownCount = GroupCap.clampCount(meta['memberCount'] as num?);
+    final alreadyMember = chat.joinState == 'joined' || isAdmin(meta, myId);
+    if (!GroupCap.canJoin(knownCount, alreadyMember: alreadyMember)) {
+      state = 'full';
+    }
     if (state != chat.joinState) {
       await db.upsertChat(chat.copyWith(joinState: state));
       onChanged?.call();
@@ -660,8 +671,8 @@ class GroupService {
     final now = DateTime.now().millisecondsSinceEpoch;
     change(meta, now);
     // Member count only ever grows (PWA monotonic rule).
-    final derived = (await members(roomId)).length;
-    final declared = (meta['memberCount'] as num?)?.toInt() ?? 0;
+    final derived = GroupCap.clampCount((await members(roomId)).length);
+    final declared = GroupCap.clampCount(meta['memberCount'] as num?);
     if (derived > declared) {
       meta['memberCount'] = derived;
       meta['memberCountTs'] = now;
@@ -883,6 +894,41 @@ class GroupService {
     return list;
   }
 
+  /// One page of the roster (lazy: SQL LIMIT/OFFSET over
+  /// members_seen, 50 at a time) so a 5,000-member group never
+  /// builds the whole list to show the first screen.
+  Future<List<GroupMember>> membersPage(
+    String roomId, {
+    int offset = 0,
+    int limit = GroupCap.memberPageSize,
+    String query = '',
+  }) async {
+    final meta = await metaFor(roomId);
+    final adminIds = adminsOf(meta).map((a) => a.id).toSet();
+    final rows = await db.membersSeenPage(
+      roomId,
+      offset: offset,
+      limit: limit.clamp(1, GroupCap.memberPageSize),
+      query: query.trim(),
+    );
+    return [
+      for (final row in rows)
+        GroupMember(
+          id: row['member_id']! as String,
+          name: (row['name'] as String?)?.isNotEmpty == true
+              ? row['name']! as String
+              : 'Someone',
+          username: row['username'] as String?,
+          code: row['code'] as String?,
+          country: (row['country'] as String?) ?? '',
+          pubkey: row['pubkey'] as String?,
+          lastSeen: (row['last_seen'] as int?) ?? 0,
+          isAdmin: adminIds.contains(row['member_id']),
+          isMe: row['member_id'] == myId,
+        ),
+    ];
+  }
+
   Future<GroupInfoData> load(String roomId) async {
     final chat = await db.chat(roomId);
     if (chat == null) throw StateError('Group not found on this phone.');
@@ -958,6 +1004,10 @@ class GroupService {
       return false;
     }
     final meta = await metaFor(roomId);
+    // Full group: do not even store new join requests.
+    if (GroupCap.isFull(GroupCap.clampCount(meta['memberCount'] as num?))) {
+      return false;
+    }
     final safety = GroupSafety.fromMeta(meta['safety']);
     if (!safety.approveJoin) return false;
     if (safety.stateFor(deviceId) == 'approved' || isAdmin(meta, deviceId)) {
@@ -1030,6 +1080,13 @@ class GroupService {
   }) async {
     final meta = await metaFor(roomId);
     _requireAdmin(meta);
+    if (approve &&
+        GroupCap.isFull(GroupCap.clampCount(meta['memberCount'] as num?))) {
+      throw StateError(
+        'This group is full at 5,000 members. '
+        'No one new can join until someone leaves.',
+      );
+    }
     await _mutate(roomId, (m, now) {
       final safety = GroupSafety.fromMeta(m['safety'])
         ..decide(
@@ -1043,6 +1100,12 @@ class GroupService {
       m['safetyBy'] = myId;
     });
     await db.deleteJoinRequest(roomId, request.memberId);
+    // Silent join above 100 members: no join/approval notices.
+    if (approve &&
+        GroupCap.silentJoin(GroupCap.clampCount(meta['memberCount'] as num?))) {
+      onChanged?.call();
+      return;
+    }
     await db.addMemberChange(
       MemberChange(
         chatId: roomId,

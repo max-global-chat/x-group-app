@@ -39,7 +39,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   late final TabController _tabs;
   GroupInfoData? _data;
   String _memberQuery = '';
-  bool _showAllMembers = false;
+  int _memberPages = 1;
   final _memberSearchFocus = FocusNode();
 
   AppState get state => widget.state;
@@ -96,6 +96,13 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   String get _inviteLink => GroupMetaProtocol.inviteLink(roomId);
 
   Future<void> _shareInvite() async {
+    if (_data?.isFull ?? false) {
+      _snack(
+        'This group is full at 5,000 members — the invite link '
+        'will not admit anyone new until someone leaves.',
+      );
+      return;
+    }
     final name = _data?.chat.title ?? widget.chat.title;
     await SharePlus.instance.share(
       ShareParams(text: 'Join the $name group on X Group\n$_inviteLink'),
@@ -237,75 +244,98 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           (m.username ?? '').toLowerCase().contains(query) ||
           (m.code ?? '').toLowerCase().contains(query);
     }).toList();
-    final visible = _showAllMembers || query.isNotEmpty
-        ? filtered
-        : filtered.take(8).toList();
-    return ListView(
+    // Paginated + virtualized: 50 rows per page, ListView.builder
+    // only builds on-screen rows even in a 5,000-member group.
+    final visible = filtered
+        .take(_memberPages * GroupCap.memberPageSize)
+        .toList();
+    final header = <Widget>[
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+        child: Text(
+          '${data.memberCount} members',
+          style: Theme.of(context).textTheme.titleSmall,
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: TextField(
+          focusNode: _memberSearchFocus,
+          decoration: const InputDecoration(
+            hintText: 'Search members',
+            prefixIcon: Icon(Icons.search),
+            isDense: true,
+          ),
+          onChanged: (value) => setState(() {
+            _memberQuery = value;
+            _memberPages = 1;
+          }),
+        ),
+      ),
+      ListTile(
+        leading: const CircleAvatar(child: Icon(Icons.person_add)),
+        title: const Text('Add members'),
+        subtitle: Text(
+          data.isFull
+              ? 'This group is full at 5,000 members — no one '
+                    'new can be added until someone leaves.'
+              : data.safety.approveJoin
+              ? 'Share the invite link — new members need admin approval'
+              : 'Share the invite link — anyone with it can join',
+        ),
+        onTap: data.isFull
+            ? () => _snack('This group is full at 5,000 members.')
+            : () => _addMembersSheet(data),
+      ),
+      if (data.pending.isNotEmpty && (data.iAmAdmin || data.admins.isEmpty))
+        ListTile(
+          leading: Badge(
+            label: Text('${data.pending.length}'),
+            child: const CircleAvatar(child: Icon(Icons.how_to_reg)),
+          ),
+          title: const Text('Pending requests'),
+          subtitle: Text('${data.pending.length} waiting for approval'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _pendingSheet(data),
+        ),
+      const Divider(),
+    ];
+    final footer = <Widget>[
+      if (filtered.length > visible.length)
+        ListTile(
+          title: Text(
+            'Show more members '
+            '(${visible.length} of ${filtered.length})',
+          ),
+          trailing: const Icon(Icons.expand_more),
+          onTap: () => setState(() => _memberPages++),
+        ),
+      const Divider(),
+      ListTile(
+        leading: const Icon(Icons.history),
+        title: const Text('View member changes'),
+        onTap: () => _memberChangesSheet(data),
+      ),
+      const Padding(
+        padding: EdgeInsets.all(16),
+        child: Text(
+          'Members shown are people this phone has seen in the '
+          'group. There is no server roster.',
+          style: TextStyle(fontSize: 12),
+        ),
+      ),
+    ];
+    return ListView.builder(
       padding: EdgeInsets.zero,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-          child: Text(
-            '${data.memberCount} members',
-            style: Theme.of(context).textTheme.titleSmall,
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: TextField(
-            focusNode: _memberSearchFocus,
-            decoration: const InputDecoration(
-              hintText: 'Search members',
-              prefixIcon: Icon(Icons.search),
-              isDense: true,
-            ),
-            onChanged: (value) => setState(() => _memberQuery = value),
-          ),
-        ),
-        ListTile(
-          leading: const CircleAvatar(child: Icon(Icons.person_add)),
-          title: const Text('Add members'),
-          subtitle: Text(
-            data.safety.approveJoin
-                ? 'Share the invite link — new members need admin approval'
-                : 'Share the invite link — anyone with it can join',
-          ),
-          onTap: () => _addMembersSheet(data),
-        ),
-        if (data.pending.isNotEmpty && (data.iAmAdmin || data.admins.isEmpty))
-          ListTile(
-            leading: Badge(
-              label: Text('${data.pending.length}'),
-              child: const CircleAvatar(child: Icon(Icons.how_to_reg)),
-            ),
-            title: const Text('Pending requests'),
-            subtitle: Text('${data.pending.length} waiting for approval'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => _pendingSheet(data),
-          ),
-        const Divider(),
-        for (final member in visible) _memberRow(data, member),
-        if (!_showAllMembers && filtered.length > visible.length)
-          ListTile(
-            title: Text('See all ${filtered.length} members'),
-            trailing: const Icon(Icons.expand_more),
-            onTap: () => setState(() => _showAllMembers = true),
-          ),
-        const Divider(),
-        ListTile(
-          leading: const Icon(Icons.history),
-          title: const Text('View member changes'),
-          onTap: () => _memberChangesSheet(data),
-        ),
-        const Padding(
-          padding: EdgeInsets.all(16),
-          child: Text(
-            'Members shown are people this phone has seen in the '
-            'group. There is no server roster.',
-            style: TextStyle(fontSize: 12),
-          ),
-        ),
-      ],
+      itemCount: header.length + visible.length + footer.length,
+      itemBuilder: (context, i) {
+        if (i < header.length) return header[i];
+        final memberIndex = i - header.length;
+        if (memberIndex < visible.length) {
+          return _memberRow(data, visible[memberIndex]);
+        }
+        return footer[memberIndex - visible.length];
+      },
     );
   }
 
