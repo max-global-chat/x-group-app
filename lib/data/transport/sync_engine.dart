@@ -794,7 +794,13 @@ class SyncEngine {
     await nostr?.subscribeRooms([room]);
     unawaited(crypto.publishBundle(room));
     final chat = await db.chat(room);
-    final peer = chat?.peerPubkey;
+    var peer = chat?.peerPubkey;
+    if (peer == null && Rooms.isDm(room)) {
+      // First-contact DM filed from server pull has no peer yet:
+      // the locked envelope's sender is the peer.
+      final locked = await db.lockedMessages(chatId: room);
+      peer = locked.firstOrNull?.senderPubkey;
+    }
     if (Rooms.isDm(room) && peer != null) unawaited(sendDmHello(peer));
     await retryLocked(requestKeys: true, room: room);
     await pullRoom(room);
