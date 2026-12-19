@@ -9,6 +9,7 @@ import '../models.dart';
 import '../media_store.dart';
 import '../notification_service.dart';
 import '../crypto/signal_crypto.dart';
+import '../group_roles.dart';
 import '../group_service.dart';
 import '../hardening.dart';
 import 'blossom_client.dart';
@@ -1361,6 +1362,27 @@ class SyncEngine {
     }
     final existingChat = await db.chat(room);
     if (existingChat != null && existingChat.left) return false;
+    // Moderation event-apply: banned/removed/announcement/
+    // slow/@all/automod are enforced on receipt, not just in
+    // the sender's UI. Held messages go to the approve queue
+    // (never rendered/notified) instead of the chat.
+    if (Rooms.isGroup(room) && !message.locked) {
+      final verdict = await groups.evaluateInbound(room, message);
+      if (verdict.verdict == AutomodVerdict.block) return false;
+      if (verdict.verdict == AutomodVerdict.hold) {
+        await db.holdMessage(message, verdict.reason);
+        if (message.senderId != null) {
+          await db.noteMemberSeen(
+            room,
+            memberId: message.senderId!,
+            name: message.sender,
+            pubkey: message.senderPubkey,
+            atMs: message.createdAt,
+          );
+        }
+        return true;
+      }
+    }
     final isOpen = openChatId?.call() == room;
     final inserted = await db.insertIncoming(
       message,

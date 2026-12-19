@@ -247,12 +247,12 @@ void main() {
         );
       }
       final page1 = await groups.membersPage(room);
-      expect(page1.length, 50);
-      expect(page1.first.id, 'u_119'); // most recent first
+      expect(page1.page.length, 50);
+      expect(page1.page.first.id, 'u_119'); // most recent first
       final page3 = await groups.membersPage(room, offset: 100);
-      expect(page3.length, 20);
+      expect(page3.page.length, 20);
       final found = await groups.membersPage(room, query: 'zoya');
-      expect(found.single.id, 'u_77');
+      expect(found.page.single.id, 'u_77');
     });
   });
 }

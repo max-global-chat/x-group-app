@@ -122,6 +122,11 @@ abstract final class GroupMetaProtocol {
     'parentTs': 'parent',
     'resetTs': 'resetAt',
     'memberCountTs': 'memberCount',
+    // Native roles/audit: same signed actor-proof binding.
+    // PWA clients ignore unknown fields and keep the legacy
+    // admins list (owner + co-admins) we mirror alongside.
+    'rolesTs': 'roles',
+    'auditTs': 'audit',
   };
 
   static String inviteLink(String roomId) => '$inviteBase$roomId';
@@ -444,6 +449,9 @@ class GroupSafety {
     'approved': <dynamic>[],
     'declined': <dynamic>[],
     'reactionsOff': false,
+    'removed': <dynamic>[],
+    'banned': <dynamic>[],
+    'automod': <String, dynamic>{'enabled': false},
   });
 
   factory GroupSafety.fromMeta(Object? value) {
@@ -456,6 +464,11 @@ class GroupSafety {
     raw['approveSince'] = safety.approveJoin ? safety.approveSince : 0;
     raw['approved'] = cleanDecisions(raw['approved'], 5000);
     raw['declined'] = cleanDecisions(raw['declined'], 500);
+    raw['removed'] = cleanDecisions(raw['removed'], 5000);
+    raw['banned'] = cleanDecisions(raw['banned'], 5000);
+    raw['keywords'] = cleanKeywords(raw['keywords']);
+    raw['slowSec'] = safety.slowSec;
+    raw['announcement'] = safety.announcementOnly;
     safety._resolveOverlap();
     return safety;
   }
@@ -519,11 +532,13 @@ class GroupSafety {
   /// Merge decision lists from another safety object (concurrent
   /// admins): per-id latest wins. Returns true when changed.
   bool mergeDecisionsFrom(GroupSafety other) {
-    final before = jsonEncode([approved, declined]);
+    final before = jsonEncode([approved, declined, removed, banned]);
     raw['approved'] = cleanDecisions([...approved, ...other.approved], 5000);
     raw['declined'] = cleanDecisions([...declined, ...other.declined], 500);
+    raw['removed'] = cleanDecisions([...removed, ...other.removed], 5000);
+    raw['banned'] = cleanDecisions([...banned, ...other.banned], 5000);
     _resolveOverlap();
-    return jsonEncode([approved, declined]) != before;
+    return jsonEncode([approved, declined, removed, banned]) != before;
   }
 
   ({int approvedAt, int declinedAt, String pub}) decisionFor(String id) {
@@ -541,14 +556,110 @@ class GroupSafety {
     return (approvedAt: approvedAt, declinedAt: declinedAt, pub: pub);
   }
 
-  /// approved | waiting | declined for [id] (admins always pass;
-  /// caller checks admin first, as the PWA does).
-  String stateFor(String id) {
+  /// approved | waiting | declined | removed | banned for [id].
+  /// Ban outranks everything and survives approveJoin being off;
+  /// removal blocks until the member rejoins after [removedAt]
+  /// (caller passes rejoin time via [stateFor]'s joinedAfterMs —
+  /// a removal older than their latest join no longer applies).
+  String stateFor(String id, {int joinedAfterMs = 0}) {
+    if (bannedAt(id) > 0) return 'banned';
+    final removed = removedAt(id);
+    if (removed > 0 && removed >= joinedAfterMs) return 'removed';
     if (!approveJoin) return 'approved';
     final d = decisionFor(id);
     if (d.approvedAt > 0 && d.approvedAt >= d.declinedAt) return 'approved';
     if (d.declinedAt > d.approvedAt) return 'declined';
     return 'waiting';
+  }
+
+  List<List<dynamic>> get removed => cleanDecisions(raw['removed'], 5000);
+  List<List<dynamic>> get banned => cleanDecisions(raw['banned'], 5000);
+
+  int _decisionAt(List<List<dynamic>> list, String id) {
+    var at = 0;
+    for (final e in list) {
+      if (e[0] == id && (e[1] as int) > at) at = e[1] as int;
+    }
+    return at;
+  }
+
+  int removedAt(String id) => _decisionAt(removed, id);
+  int bannedAt(String id) => _decisionAt(banned, id);
+  bool isBanned(String id) => bannedAt(id) > 0;
+
+  void setRemoved(String id, int nowMs) {
+    final list = removed..removeWhere((e) => e[0] == id);
+    list.add(<dynamic>[id, nowMs]);
+    raw['removed'] = cleanDecisions(list, 5000);
+  }
+
+  void clearApproved(String id) {
+    raw['approved'] = approved.where((e) => e[0] != id).toList();
+  }
+
+  void clearRemoved(String id) {
+    raw['removed'] = removed.where((e) => e[0] != id).toList();
+  }
+
+  void setBanned(String id, int nowMs) {
+    final list = banned..removeWhere((e) => e[0] == id);
+    list.add(<dynamic>[id, nowMs]);
+    raw['banned'] = cleanDecisions(list, 5000);
+    setRemoved(id, nowMs);
+  }
+
+  void clearBanned(String id) {
+    raw['banned'] = banned.where((e) => e[0] != id).toList();
+    clearRemoved(id);
+  }
+
+  // ---- slow mode / announcement / automod keywords ----
+
+  int get slowSec {
+    final v = raw['slowSec'];
+    return v is num && v.isFinite ? v.toInt().clamp(0, 86400) : 0;
+  }
+
+  int get slowSince {
+    final v = raw['slowSince'];
+    return v is num && v.isFinite && v > 0 ? GroupMetaProtocol.clock(v, 0) : 0;
+  }
+
+  void setSlowSec(int sec, int nowMs) {
+    raw['slowSec'] = sec.clamp(0, 86400);
+    raw['slowSince'] = sec > 0 ? nowMs : 0;
+  }
+
+  bool get announcementOnly => raw['announcement'] == true;
+
+  int get announcementSince {
+    final v = raw['announcementSince'];
+    return v is num && v.isFinite && v > 0 ? GroupMetaProtocol.clock(v, 0) : 0;
+  }
+
+  void setAnnouncementOnly(bool value, int nowMs) {
+    raw['announcement'] = value;
+    raw['announcementSince'] = value ? nowMs : 0;
+  }
+
+  List<String> get keywords => cleanKeywords(raw['keywords']);
+
+  static List<String> cleanKeywords(Object? value) {
+    final out = <String>[];
+    final seen = <String>{};
+    if (value is List) {
+      for (final entry in value) {
+        final word = GroupMetaProtocol.cleanCtl(entry, 64).trim();
+        if (word.isEmpty || !seen.add(word.toLowerCase())) continue;
+        out.add(word);
+        if (out.length >= 100) break;
+      }
+    }
+    return out;
+  }
+
+  void setKeywords(List<String> words) {
+    raw['keywords'] = cleanKeywords(words);
   }
 
   void setApproveJoin(bool value, int nowMs) {
@@ -591,6 +702,7 @@ class GroupMember {
     this.isAdmin = false,
     this.isMe = false,
     this.lastSeen = 0,
+    this.role = 'member',
   });
   final String id;
   final String name;
@@ -602,6 +714,9 @@ class GroupMember {
   final bool isMe;
   final int lastSeen;
 
+  /// owner | co-admin | moderator | member (wire name).
+  final String role;
+
   GroupMember copyWith({
     String? name,
     String? username,
@@ -610,6 +725,7 @@ class GroupMember {
     String? pubkey,
     bool? isAdmin,
     int? lastSeen,
+    String? role,
   }) => GroupMember(
     id: id,
     name: name ?? this.name,
@@ -620,6 +736,7 @@ class GroupMember {
     isAdmin: isAdmin ?? this.isAdmin,
     isMe: isMe,
     lastSeen: lastSeen ?? this.lastSeen,
+    role: role ?? this.role,
   );
 }
 
@@ -653,7 +770,8 @@ class MemberChange {
   });
 
   /// joined | left | admin-added | admin-removed | approved |
-  /// declined | removed
+  /// declined | removed | banned | unbanned | role | slow |
+  /// announcement | automod | topic | held
   final String chatId;
   final String memberId;
   final String name;
@@ -669,6 +787,9 @@ class MemberChange {
     'approved' => '$name was approved to join',
     'declined' => '$name was declined',
     'removed' => '$name was removed',
+    'banned' => '$name was banned',
+    'unbanned' => '$name was unbanned',
+    'role' => '$name role changed',
     _ => '$name · $kind',
   };
 }

@@ -109,3 +109,60 @@ lands and the merge is re-tested (both touch sync/chat).
   time (PWA field), expired rows + media files are swept in
   the sync loop and hidden immediately. Messages sent before
   the timer was set never expire (no retroactive deletion).
+
+## Roles / moderation (feat/group-roles)
+
+- Roles: owner (one, transferable by owner only), co-admin,
+  moderator, member. Signed meta `roles`/`rolesTs`/`rolesBy`
+  with the same `_actorEv` value-digest binding as admins;
+  whole-transition validation at apply time (a co-admin cannot
+  smuggle an owner change). Legacy `admins` mirrors owner +
+  co-admins for PWA clients; moderators are native-only and
+  never mirrored. No `roles` field = derive from `admins`
+  (first admin owner, rest co-admin). Bootstrap with no roles:
+  claim owner for yourself.
+- Granular permissions per co-admin/moderator (manageRoles,
+  manageGroup, manageTopics, manageAutomod, deleteMessages,
+  removeMembers, banMembers, approveMembers, approveHeld,
+  pinMessages, mentionAll, viewAudit); explicit `perms`
+  replaces role defaults. Owner always all, member never any.
+  Hierarchy: nobody acts on equal/higher rank except owner;
+  owner cannot be removed/banned.
+- Strict 5,000 cap: full group shows "This group is full",
+  invite/join-approval stop for newcomers, existing members
+  never locked out. Silent join above 100 members (no joined
+  member-change entries).
+- Slow mode (5s–1h) + announcement-only in signed safety;
+  privileged roles exempt. Enforced sender-side
+  (`requireCanSend`, all send paths) and receiver-side at
+  event-apply (`evaluateInbound` in sync `_file`).
+- @all/@admin require the mentionAll permission, both sides.
+- Anti-spam automod (signed safety `automod` + `keywords`):
+  rate limit, link cap, new-member hold window/link rule,
+  blocked words; action hold (approve queue) or block.
+  Held messages live in DB v8 `held_messages` on the
+  moderator's phone — never rendered/notified until approved
+  there. Sender-side block verdicts refuse before sending;
+  hold verdicts travel and are held by receivers.
+- Removal (rejoin via link) vs ban (link stops working until
+  unban) in safety `removed`/`banned` decision lists; role
+  stripped in the same edit; banned/removed senders' later
+  messages dropped on receipt; own joinState becomes
+  removed/banned/full with composer hidden.
+- Topics completed: create/rename/archive/restore/delete,
+  signed `topics` with manageTopics permission, legacy PWA
+  string topics cleaned to stable ids, cap 100.
+- Audit log: signed meta `audit` (actor-bound, merged by id,
+  cap 200) recording role/remove/ban/unban/slow/announcement/
+  automod/topic/approve/decline/held actions; viewAudit
+  permission gates the UI.
+- Members UI paginates at 50/page (`membersPage` service API
+  with query); role chips Owner/Co-admin/Moderator.
+- Honest limits: per-device identity + no server roster means
+  a signed honest-client model (modified clients can ignore
+  locally; honest receivers enforce). Held queue is per-device
+  (each moderator phone holds its own copy; approval shows the
+  message on that phone). Live-rule enforcement applies to
+  messages from the last 24h / after the setting changed —
+  history backfill is never retroactively held or dropped,
+  except banned/removed senders' post-ban messages.

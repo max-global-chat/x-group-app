@@ -1522,15 +1522,26 @@ class _ChatScreenState extends State<ChatScreen> {
               actions: [SizedBox.shrink()],
             )
           else if (_chat.joinState == 'waiting' ||
-              _chat.joinState == 'declined')
+              _chat.joinState == 'declined' ||
+              _chat.joinState == 'removed' ||
+              _chat.joinState == 'banned' ||
+              _chat.joinState == 'full')
             MaterialBanner(
-              content: Text(
-                _chat.joinState == 'declined'
-                    ? 'An admin declined your request to join. '
-                          'You can ask again after 24 hours.'
-                    : 'Waiting for an admin to approve you. You '
-                          'can read and send messages once approved.',
-              ),
+              content: Text(switch (_chat.joinState) {
+                'declined' =>
+                  'An admin declined your request to join. '
+                      'You can ask again after 24 hours.',
+                'removed' =>
+                  'You were removed from this group. Rejoin '
+                      'with the invite link to take part again.',
+                'banned' => 'You were banned from this group.',
+                'full' =>
+                  'This group is full (5,000 members). The '
+                      'invite link no longer lets new people in.',
+                _ =>
+                  'Waiting for an admin to approve you. You '
+                      'can read and send messages once approved.',
+              }),
               actions: const [SizedBox.shrink()],
             )
           else if (widget.chat.kind == ChatKind.dm)
@@ -1809,6 +1820,8 @@ class _ChatScreenState extends State<ChatScreen> {
           else if (!_chat.left &&
               _chat.joinState != 'waiting' &&
               _chat.joinState != 'declined' &&
+              _chat.joinState != 'removed' &&
+              _chat.joinState != 'banned' &&
               _chat.joinState != 'full')
             SafeArea(
               child: Padding(

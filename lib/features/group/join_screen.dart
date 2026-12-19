@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 
 import '../../app/app_state.dart';
 import '../../data/group_meta.dart';
+import '../../data/group_roles.dart';
+import '../../data/models.dart';
 import '../home/home_screen.dart';
 import 'group_avatar.dart';
 
@@ -28,6 +30,8 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
   bool _notFound = false;
   bool _approveJoin = false;
   bool _alreadyMember = false;
+  bool _full = false;
+  bool _banned = false;
   bool _joining = false;
 
   @override
@@ -49,7 +53,12 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
       _name ??= GroupMetaProtocol.cleanName(meta['name']);
       final logo = GroupMetaProtocol.validLogo(meta['logo']);
       if (logo != null && logo.isNotEmpty) _logo = logo;
-      _approveJoin = GroupSafety.fromMeta(meta['safety']).approveJoin;
+      final safety = GroupSafety.fromMeta(meta['safety']);
+      _approveJoin = safety.approveJoin;
+      _banned = safety.isBanned(widget.state.identity.deviceId ?? '');
+      _full =
+          !_alreadyMember &&
+          GroupRoles.isFull(widget.state.groups.memberCountOf(meta));
     }
     try {
       final preview = await widget.state.api.groupPreview(widget.roomId);
@@ -67,14 +76,25 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
 
   Future<void> _join() async {
     setState(() => _joining = true);
-    final chat = await widget.state.joinGroup(
-      widget.roomId,
-      previewName: _name,
-      previewLogo: _logo,
-    );
+    final Chat chat;
+    try {
+      chat = await widget.state.joinGroup(
+        widget.roomId,
+        previewName: _name,
+        previewLogo: _logo,
+      );
+    } on StateError catch (e) {
+      if (mounted) {
+        setState(() => _joining = false);
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(e.message)));
+      }
+      return;
+    }
     // Give the retained meta a moment to resolve checking ->
-    // joined/waiting; then enter either way (the chat screen
-    // shows the waiting state honestly if approval is needed).
+    // joined/waiting/full/banned; then enter either way (the
+    // chat screen shows the state honestly).
     await Future<void>.delayed(const Duration(seconds: 2));
     await widget.state.resolveJoinCheck(widget.roomId);
     if (!mounted) return;
@@ -113,6 +133,12 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                       ? 'This invite link may be wrong, or the group '
                             'has not published its preview yet. You can '
                             'still try joining with the link.'
+                      : _banned
+                      ? 'You were banned from this group.'
+                      : _full
+                      ? 'This group is full (5,000 members). '
+                            'The invite link no longer lets new '
+                            'people in.'
                       : _approveJoin
                       ? 'New members need admin approval to join. '
                             'You can see the group name and picture now; '
@@ -133,7 +159,7 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                   )
                 else
                   FilledButton(
-                    onPressed: _joining ? null : _join,
+                    onPressed: _joining || _full || _banned ? null : _join,
                     child: Text(
                       _joining
                           ? 'Joining…'
