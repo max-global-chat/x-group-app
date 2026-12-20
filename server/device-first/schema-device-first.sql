@@ -21,9 +21,11 @@ CREATE TABLE IF NOT EXISTS group_relay_settings (
     KEY idx_explore (visibility, suspended, category)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Who has stored a relay copy on their device. A DM copy is
--- purged on the recipient's ACK; a group copy is purged when
--- every known member has ACKed, or at the group TTL (24-72h).
+-- Who has stored a relay copy on their device (signed-proof
+-- ACKs only). A DM copy is purged on the recipient's ACK; a
+-- group copy is purged when every ROSTER member (room_members,
+-- schema-phase4.sql) except the sender has ACKed, or at the
+-- group TTL (24-72h). No roster = TTL purge only.
 CREATE TABLE IF NOT EXISTS relay_acks (
     room VARCHAR(128) NOT NULL,
     message_id VARCHAR(128) NOT NULL,
@@ -31,7 +33,8 @@ CREATE TABLE IF NOT EXISTS relay_acks (
     pubkey CHAR(64) NULL,
     acked_at INT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (room, message_id, device_id),
-    KEY idx_acked (acked_at)
+    KEY idx_acked (acked_at),
+    KEY idx_ack_roster (room, message_id, pubkey)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Encrypted media chunks awaiting download (ciphertext only).

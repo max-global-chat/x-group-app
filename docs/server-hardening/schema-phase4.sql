@@ -17,12 +17,19 @@ CREATE TABLE IF NOT EXISTS room_counters (
     room VARCHAR(128) NOT NULL PRIMARY KEY,
     member_count INT UNSIGNED NOT NULL DEFAULT 0
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
--- Backfill once from existing senders (server-routed leg):
--- INSERT IGNORE INTO room_members (room, pubkey)
---   SELECT DISTINCT room, sender_pubkey FROM messages;
--- INSERT INTO room_counters (room, member_count)
---   SELECT room, COUNT(*) FROM room_members GROUP BY room
---   ON DUPLICATE KEY UPDATE member_count = VALUES(member_count);
+-- Backfill + reconcile (idempotent, safe to re-run): roster
+-- from existing distinct senders, counter = roster COUNT.
+-- xg_cap_admit also does this per-room on first sight and
+-- xg_cap_reconcile() in cron keeps counters equal to COUNT(*)
+-- (leave/ban decrement via xg_cap_release). A legacy room
+-- already past 5,000 distinct senders keeps its members;
+-- only NEW senders are refused until it drops below the cap.
+INSERT IGNORE INTO room_members (room, pubkey)
+  SELECT DISTINCT room, sender_pubkey FROM messages
+  WHERE room LIKE 'gc-%';
+INSERT INTO room_counters (room, member_count)
+  SELECT room, COUNT(*) FROM room_members GROUP BY room
+  ON DUPLICATE KEY UPDATE member_count = VALUES(member_count);
 
 -- Delivery ACK cursors (monotonic per device+room).
 CREATE TABLE IF NOT EXISTS device_acks (

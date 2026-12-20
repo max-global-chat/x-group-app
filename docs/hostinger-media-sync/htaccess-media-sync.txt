@@ -10,5 +10,7 @@
   Header set X-Content-Type-Options "nosniff"
 </IfModule>
 # Uploads never land here (media = Blossom ciphertext), so cap
-# request bodies at the API's own envelope/bundle limits.
-LimitRequestBody 2097152
+# request bodies just above the API's own largest route limit
+# (account bundle ~3.5 MB wire; batch publish 2 MB). A 2 MB cap
+# here silently broke bundle register/login.
+LimitRequestBody 4194304

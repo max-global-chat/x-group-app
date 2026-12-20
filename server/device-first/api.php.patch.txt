@@ -1,30 +1,37 @@
-STAGED PATCH for tools/server-api/api.php — apply by hand at
-deploy time, parse-check (php -l) BEFORE upload, do not deploy
-from this commit. Three small insertions:
+LEGACY MANUAL PATCH for tools/server-api/api.php — only for a
+server that cannot take the fixed copies in
+server/tools-server-api/ (which already contain every edit
+below; do not apply both). Parse-check (php -l) BEFORE upload,
+do not deploy from this commit. Insertions:
 
 1) After the optional-modules requires near the top:
 
+if (is_file(__DIR__ . '/hardening.php')) require_once __DIR__ . '/hardening.php';
 if (is_file(__DIR__ . '/device_first.php')) require_once __DIR__ . '/device_first.php';
 
-2) Inside POST /cron/run cleanup, after the existing sweeps
-   (before "/* 2. Push."): device-first TTL purge rides the
-   same hourly cron + lock + heartbeat.
+2) Inside POST /cron/run cleanup (same lock + heartbeat),
+   device-first TTL purge + cap reconcile under deadlines:
 
     if (function_exists('xg_df_cleanup')) {
-        try { xg_df_cleanup($pdo); } catch (Throwable $e) { /* best-effort */ }
+        try { xg_df_cleanup($pdo, $cronStartedAt + 20); } catch (Throwable $e) { /* best-effort */ }
+    }
+    if (function_exists('xg_cap_reconcile')) {
+        try { xg_cap_reconcile($pdo, 20, $cronStartedAt + 25); } catch (Throwable $e) { /* best-effort */ }
     }
 
-3) Ban enforcement in POST /messages, right after signature
-   verification (server relay only; relays stay honest-users):
-
-    if (xg_table_exists('banned_pubkeys')) {
-        $bst = $pdo->prepare('SELECT 1 FROM banned_pubkeys WHERE pubkey = ? LIMIT 1');
-        $bst->execute(array($sender));
-        if ($bst->fetch()) xg_error(403, 'banned', 'this device is suspended from the server relay');
-    }
-   (Note: $pdo is created later in that route today — move the
-   check to just after $pdo = xg_db(); in the publish route.)
+3) Ban + cap enforcement in POST /messages, just after
+   $pdo = xg_db(); (server relay only; relays stay
+   honest-users). Cap: xg_cap_admit() false -> 403 room_full,
+   null -> legacy distinct-sender count, fail-closed.
 
 4) Immediately before the final "/* No route matched. */":
 
+if (is_file(__DIR__ . '/routes-phase4.php')) include __DIR__ . '/routes-phase4.php';
 if (function_exists('xg_df_route') && xg_df_route($method, $seg)) exit;
+
+5) Health minimal (public {ok,version,time}; flags behind
+   ?detail=1 + X-Cron-Secret) and push-preview no-store
+   (push_jobs sender_name='' preview=NULL, snippet only in
+   publish-request memory) — see the fixed api.php copy for
+   the exact code; hand-applying only 1-4 leaves those two
+   QA findings open.

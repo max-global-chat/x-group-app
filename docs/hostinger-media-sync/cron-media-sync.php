@@ -12,8 +12,10 @@ declare(strict_types=1);
  * are not stored here, so there is nothing to transcode.
  *
  * Requires the same config.php as api.php (DB credentials via
- * xg_db_try() in lib.php). Safe to run concurrently: every DELETE
- * is bounded and idempotent.
+ * xg_db_try() in lib.php). Takes the SAME MySQL named lock as
+ * POST /api/cron/run ('xg_cron') so it never fights the API
+ * cron for row locks; a locked run skips (exit 0). All sweeps
+ * are batched under a 50-second deadline.
  */
 if (PHP_SAPI !== 'cli') {
     http_response_code(404);
@@ -26,14 +28,27 @@ if ($pdo === null) {
     fwrite(STDERR, "database unavailable\n");
     exit(1);
 }
+$lockSt = $pdo->query("SELECT GET_LOCK('xg_cron', 0) AS got");
+$lockRow = $lockSt ? $lockSt->fetch() : null;
+if (!$lockRow || (int)$lockRow['got'] !== 1) {
+    echo json_encode(['ok' => true, 'skipped' => 'locked']) . PHP_EOL;
+    exit(0);
+}
+register_shutdown_function(function () use ($pdo) {
+    try { $pdo->query("SELECT RELEASE_LOCK('xg_cron')"); } catch (Throwable $e) {}
+});
 $now = time();
+$deadline = $now + 50;
 $report = [];
 
-/** Bounded delete helper: never one giant locking DELETE. */
+/** Bounded delete helper: never one giant locking DELETE,
+ *  and never past the run deadline. */
 function xg_prune(PDO $pdo, string $sql, array $params, int $batch = 1000): int
 {
+    global $deadline;
     $total = 0;
     do {
+        if (time() >= $deadline) break;
         $st = $pdo->prepare($sql . ' LIMIT ' . (int)$batch);
         $st->execute($params);
         $n = $st->rowCount();
@@ -49,13 +64,20 @@ $report['expired_messages'] = xg_prune(
     []
 );
 
-// 2. Push previews must not linger: null after fanout attempt.
-$st = $pdo->prepare(
-    'UPDATE push_jobs SET preview = NULL '
-    . 'WHERE preview IS NOT NULL AND processed_at IS NOT NULL'
-);
-$st->execute();
-$report['previews_nulled'] = $st->rowCount();
+// 2. Legacy push-preview plaintext must not linger: new jobs
+//    store none (publish keeps it in request memory only);
+//    null any pre-fix remainder, sender name included, batched.
+$report['previews_nulled'] = 0;
+while (time() < $deadline) {
+    $st = $pdo->prepare(
+        "UPDATE push_jobs SET preview = NULL, sender_name = '' "
+        . "WHERE preview IS NOT NULL OR sender_name <> '' LIMIT 1000"
+    );
+    $st->execute();
+    $n = $st->rowCount();
+    $report['previews_nulled'] += $n;
+    if ($n < 1000) break;
+}
 
 // 3. Processed push jobs older than 7 days.
 $report['push_jobs'] = xg_prune(
@@ -92,15 +114,15 @@ $report['view_once'] = xg_prune(
 if (xg_table_exists('fcm_wake_queue')) {
     $report['fcm_wake'] = xg_prune(
         $pdo,
-        'DELETE FROM fcm_wake_queue WHERE attempts >= 5 '
-        . 'OR created_at < DATE_SUB(NOW(), INTERVAL 1 DAY)',
+        'DELETE FROM fcm_wake_queue WHERE attempts >= 10 '
+        . 'OR created_at < DATE_SUB(NOW(), INTERVAL 7 DAY)',
         []
     );
 }
 
 // 8. Weekly table optimization (Sunday 03:xx UTC window only,
 //    so the 15-minute cron stays cheap the rest of the week).
-if ((int)gmdate('w') === 0 && (int)gmdate('G') === 3) {
+if ((int)gmdate('w') === 0 && (int)gmdate('G') === 3 && time() < $deadline - 20) {
     foreach (['messages', 'push_jobs', 'push_deliveries'] as $table) {
         if (xg_table_exists($table)) {
             $pdo->exec('OPTIMIZE TABLE ' . $table);

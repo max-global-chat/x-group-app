@@ -15,11 +15,15 @@ ALTER TABLE messages ADD INDEX idx_room_expires (room, expires_at);
 -- Push fanout: pending jobs oldest-first, preview nulling.
 ALTER TABLE push_jobs ADD INDEX idx_pending_room (processed_at, room, created_at);
 
--- FCM wake queue due scan + dead-token cleanup by device.
-ALTER TABLE fcm_wake_queue ADD INDEX idx_due_room (next_attempt_at, room);
-
 -- Bundle sync freshness checks without loading the bundle.
 ALTER TABLE account_bundles ADD INDEX idx_bundle_updated (updated_at);
 
 -- Rate-limit window prune.
 ALTER TABLE rate_limits ADD INDEX idx_window (window_start);
+
+-- LAST, and only once fcm.php has created its tables (it does
+-- so opportunistically on first registration): if this errors
+-- with "table doesn't exist", everything above still applied;
+-- re-run just this line after the first FCM registration.
+-- FCM wake queue due scan + dead-token cleanup by device.
+ALTER TABLE fcm_wake_queue ADD INDEX idx_due_room (next_attempt_at, room);

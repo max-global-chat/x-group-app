@@ -33,6 +33,18 @@ if ($method === 'POST' && $seg(0) === 'messages' && $seg(1) === 'ack') {
     if (!xg_pub_proof_ok(is_string($pub) ? $pub : '', $room, $body['proof'] ?? null)) {
         xg_error(403, 'bad_proof', 'a signed proof is required');
     }
+    /* Content binds this exact cursor write (a proof captured
+       for one ack must not advance another room/cursor). */
+    $upToRaw = isset($body['upTo']) && is_numeric($body['upTo']) ? (int)$body['upTo'] : 0;
+    $proofContent = (isset($body['proof']['content']) && is_string($body['proof']['content']))
+        ? json_decode($body['proof']['content'], true) : null;
+    if (!is_array($proofContent)
+        || ($proofContent['type'] ?? null) !== 'messages-ack'
+        || ($proofContent['room'] ?? null) !== $room
+        || ($proofContent['pub'] ?? null) !== $pub
+        || ($proofContent['upTo'] ?? null) !== $upToRaw) {
+        xg_error(403, 'bad_proof', 'proof content does not match this ack');
+    }
     $upTo = isset($body['upTo']) && is_numeric($body['upTo']) ? (int)$body['upTo'] : 0;
     $ok = xg_ack_advance(xg_db(), hash('sha256', $pub), $room, $upTo);
     xg_json(array('ok' => $ok, 'time' => time()));
@@ -68,6 +80,50 @@ if ($method === 'POST' && $seg(0) === 'messages' && $seg(1) === 'batch') {
     xg_json(array('ok' => true, 'results' => $results, 'time' => time()));
 }
 
+/* Signed proof for upload writes (authz matrix: 'proof').
+   Without it anyone could park gigabytes of chunks in the DB.
+   Kind-1 event, tag c=upload, content binds the exact action:
+   session {type:'upload-session', size, sha256},
+   chunk   {type:'upload-chunk', session, index},
+   complete{type:'upload-complete', session}. Fresh, signature
+   verified fail-closed, same model as relay ACK. */
+function xg_upload_proof($body, $expect) {
+    $proof = $body['proof'] ?? null;
+    if (!is_array($proof)) xg_error(403, 'proof_required', 'a signed proof is required');
+    if (($proof['kind'] ?? null) !== 1 || !xg_valid_pubkey($proof['pubkey'] ?? '')
+        || !xg_valid_hex64($proof['id'] ?? '') || !xg_valid_hex128($proof['sig'] ?? '')) {
+        xg_error(403, 'bad_proof', 'proof event is malformed');
+    }
+    $created = $proof['created_at'] ?? null;
+    $fresh = function_exists('xg_proof_fresh')
+        ? xg_proof_fresh($created)
+        : (is_int($created) && $created >= time() - 300 && $created <= time() + 600);
+    if (!$fresh) xg_error(403, 'stale_proof', 'proof is not fresh');
+    $chanOk = false;
+    if (is_array($proof['tags'] ?? null)) {
+        foreach ($proof['tags'] as $t) {
+            if (is_array($t) && ($t[0] ?? '') === 'c' && ($t[1] ?? '') === 'upload') $chanOk = true;
+        }
+    }
+    if (!$chanOk) xg_error(403, 'bad_proof', 'proof tags do not bind upload');
+    $content = (isset($proof['content']) && is_string($proof['content'])
+        && strlen($proof['content']) <= 1024)
+        ? json_decode($proof['content'], true) : null;
+    if (!is_array($content)) xg_error(403, 'bad_proof', 'proof content is missing');
+    foreach ($expect as $k => $v) {
+        if (!array_key_exists($k, $content) || $content[$k] !== $v) {
+            xg_error(403, 'bad_proof', 'proof content does not match this write');
+        }
+    }
+    if (!function_exists('xg_verify_nostr_event')) {
+        xg_error(503, 'proof_unverifiable', 'signature verification is not available on this server');
+    }
+    $verified = xg_verify_nostr_event($proof);
+    if ($verified === null) xg_error(503, 'proof_unverifiable', 'signature verification is not available on this server');
+    if ($verified !== true) xg_error(403, 'bad_proof', 'proof signature does not verify');
+    return $proof['pubkey'];
+}
+
 /* POST /api/upload/session|chunk|complete — resumable upload with
  * checksum + MIME quarantine. Bytes land in upload_chunks (staged
  * schema); completion verifies size+sha256+MIME before returning
@@ -87,6 +143,8 @@ if ($method === 'POST' && $seg(0) === 'upload') {
         if ($size < 1 || $size > 2147483648 || preg_match('/^[0-9a-f]{64}$/', $sha) !== 1) {
             xg_error(400, 'bad_upload', 'size and sha256 are required');
         }
+        xg_upload_proof($body, array('type' => 'upload-session',
+            'size' => $size, 'sha256' => $sha));
         $id = bin2hex(random_bytes(16));
         $st = $pdo->prepare(
             'INSERT INTO upload_sessions (id, size_bytes, sha256, declared_mime, expires_at) '
@@ -104,9 +162,15 @@ if ($method === 'POST' && $seg(0) === 'upload') {
     if ($action === 'chunk') {
         $index = isset($body['index']) && is_numeric($body['index']) ? (int)$body['index'] : -1;
         $data = isset($body['data']) && is_string($body['data']) ? base64_decode($body['data'], true) : false;
-        if ($index < 0 || $data === false || strlen($data) > 262144) {
+        $chunkCount = (int)ceil((int)$session['size_bytes'] / 262144);
+        $expectLen = $index >= 0 && $index < $chunkCount
+            ? min(262144, (int)$session['size_bytes'] - $index * 262144) : -1;
+        if ($index < 0 || $index >= $chunkCount || $data === false
+            || strlen($data) !== $expectLen) {
             xg_error(400, 'bad_chunk', 'chunk index/data invalid');
         }
+        xg_upload_proof($body, array('type' => 'upload-chunk',
+            'session' => $sessionId, 'index' => $index));
         /* Idempotent ack: re-sending an acked chunk is a no-op. */
         $ins = $pdo->prepare(
             'INSERT IGNORE INTO upload_chunks (session_id, chunk_index, data) VALUES (?, ?, ?)'
@@ -120,17 +184,31 @@ if ($method === 'POST' && $seg(0) === 'upload') {
             'time' => time()));
     }
     if ($action === 'complete') {
+        xg_upload_proof($body, array('type' => 'upload-complete',
+            'session' => $sessionId));
+        /* Stream the hash chunk by chunk: a 2 GB file must never
+           be concatenated into PHP memory to verify it. */
         $st = $pdo->prepare(
             'SELECT chunk_index, data FROM upload_chunks WHERE session_id = ? ORDER BY chunk_index ASC'
         );
         $st->execute(array($sessionId));
-        $bytes = '';
-        foreach ($st->fetchAll() as $row) $bytes .= $row['data'];
-        if (strlen($bytes) !== (int)$session['size_bytes']
-            || !xg_checksum_ok($session['sha256'], hash('sha256', $bytes))) {
+        $ctx = hash_init('sha256');
+        $total = 0;
+        $head = '';
+        $expectIndex = 0;
+        $ordered = true;
+        while ($row = $st->fetch()) {
+            if ((int)$row['chunk_index'] !== $expectIndex) $ordered = false;
+            $expectIndex++;
+            if ($head === '') $head = substr((string)$row['data'], 0, 16);
+            $total += strlen((string)$row['data']);
+            hash_update($ctx, (string)$row['data']);
+        }
+        if (!$ordered || $total !== (int)$session['size_bytes']
+            || !xg_checksum_ok($session['sha256'], hash_final($ctx))) {
             xg_error(422, 'checksum_mismatch', 'uploaded file does not match its checksum');
         }
-        $verdict = xg_media_verdict(substr($bytes, 0, 16), $session['declared_mime'], strlen($bytes));
+        $verdict = xg_media_verdict($head, $session['declared_mime'], $total);
         $upd = $pdo->prepare('UPDATE upload_sessions SET verdict = ? WHERE id = ?');
         $upd->execute(array($verdict, $sessionId));
         /* Quarantine/reject: no URL is ever issued here; the caller
