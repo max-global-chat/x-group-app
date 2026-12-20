@@ -76,7 +76,13 @@ function xg_df_group_row($row) {
    c tag = channel, content binds the exact write, signature
    verified fail-closed, signer must be a known member (and a
    server room admin when an admin list exists). */
-function xg_df_admin_proof($body, $room, $channel, $expect) {
+/* Shape+signature half of the proof gate, shared by admin
+   writes, relay ACK and leave: fresh kind-1 event, g/c tags,
+   content binding every expected field (+ pub = signer when
+   the content carries it), BIP340 verified fail-closed.
+   Returns the signer pubkey. Authority checks live in the
+   callers (xg_df_admin_proof adds admin/creator rules). */
+function xg_df_admin_proof_shape($body, $room, $channel, $expect) {
     $proof = isset($body['proof']) ? $body['proof'] : null;
     if (!is_array($proof)) xg_error(403, 'proof_required', 'a signed proof is required');
     if (($proof['kind'] ?? null) !== 1 || !xg_valid_pubkey($proof['pubkey'] ?? '')
@@ -84,9 +90,10 @@ function xg_df_admin_proof($body, $room, $channel, $expect) {
         xg_error(403, 'bad_proof', 'proof event is malformed');
     }
     $created = isset($proof['created_at']) ? $proof['created_at'] : null;
-    if (!is_int($created) || abs(time() - $created) > 300) {
-        xg_error(403, 'stale_proof', 'proof is not fresh');
-    }
+    $fresh = function_exists('xg_proof_fresh')
+        ? xg_proof_fresh($created)
+        : (is_int($created) && $created >= time() - 300 && $created <= time() + 600);
+    if (!$fresh) xg_error(403, 'stale_proof', 'proof is not fresh');
     $gOk = false; $cOk = false;
     if (isset($proof['tags']) && is_array($proof['tags'])) {
         foreach ($proof['tags'] as $t) {
@@ -96,9 +103,13 @@ function xg_df_admin_proof($body, $room, $channel, $expect) {
         }
     }
     if (!$gOk || !$cOk) xg_error(403, 'bad_proof', 'proof tags do not bind this group');
-    $content = (isset($proof['content']) && is_string($proof['content']))
+    $content = (isset($proof['content']) && is_string($proof['content'])
+        && strlen($proof['content']) <= 2048)
         ? json_decode($proof['content'], true) : null;
     if (!is_array($content)) xg_error(403, 'bad_proof', 'proof content is missing');
+    if (isset($content['pub']) && $content['pub'] !== $proof['pubkey']) {
+        xg_error(403, 'bad_proof', 'proof content does not match this write');
+    }
     foreach ($expect as $k => $v) {
         if (!array_key_exists($k, $content) || $content[$k] !== $v) {
             xg_error(403, 'bad_proof', 'proof content does not match this write');
@@ -110,26 +121,59 @@ function xg_df_admin_proof($body, $room, $channel, $expect) {
     $verified = xg_verify_nostr_event($proof);
     if ($verified === null) xg_error(503, 'proof_unverifiable', 'signature verification is not available on this server');
     if ($verified !== true) xg_error(403, 'bad_proof', 'proof signature does not verify');
-    $signer = $proof['pubkey'];
+    return $proof['pubkey'];
+}
+
+function xg_df_admin_proof($body, $room, $channel, $expect) {
+    $signer = xg_df_admin_proof_shape($body, $room, $channel, $expect);
     $pdo = xg_db();
-    /* If the server has an admin list for this room, the caller
-       must also present an account token for one of those
-       admins. With no server list yet, a known member signer
-       (has published here) may set relay/explore options. */
+    /* Authority, fail-closed (no empty-admins takeover):
+       - Server admin list exists: caller needs an account token
+         for one of those admins AND the proof signer must be a
+         known member (published here or the recorded meta
+         publisher), so a borrowed token alone cannot sign.
+       - No server admin list: ONLY the recorded group-meta
+         publisher, or — before any meta — the room's first-ever
+         sender (its creator) may change relay/explore options.
+         Any other member (or stranger who sent one message)
+         gets 403: an admin-less room is not claimable by
+         whoever asks first. A room with neither publisher nor
+         messages has no established creator yet: refuse until
+         the creator publishes meta/a message. */
     try {
         $st = $pdo->prepare('SELECT COUNT(*) AS c FROM room_admins WHERE room = ?');
         $st->execute(array($room));
         $admins = (int)$st->fetch()['c'];
     } catch (Throwable $e) { $admins = 0; }
+    $publisher = null;
+    try {
+        if (xg_table_has_column('group_meta', 'publisher_pubkey')) {
+            $st = $pdo->prepare('SELECT publisher_pubkey FROM group_meta WHERE room = ? LIMIT 1');
+            $st->execute(array($room));
+            $row = $st->fetch();
+            if ($row && !empty($row['publisher_pubkey'])) $publisher = $row['publisher_pubkey'];
+        }
+    } catch (Throwable $e) { $publisher = null; }
+    $st = $pdo->prepare('SELECT 1 FROM messages WHERE room = ? AND sender_pubkey = ? LIMIT 1');
+    $st->execute(array($room, $signer));
+    $knownMember = (bool)$st->fetch() || $publisher === $signer;
     if ($admins > 0) {
         $account = xg_token_account($body);
-        if ($account === null || !xg_is_room_admin((int)$account['id'], $room)) {
+        if ($account === null || !xg_is_room_admin((int)$account['id'], $room) || !$knownMember) {
             xg_error(403, 'not_admin', 'only a group admin can change this');
         }
+    } elseif ($publisher !== null) {
+        if ($publisher !== $signer) {
+            xg_error(403, 'not_admin', 'only the group creator can change this');
+        }
     } else {
-        $st = $pdo->prepare('SELECT 1 FROM messages WHERE room = ? AND sender_pubkey = ? LIMIT 1');
-        $st->execute(array($room, $signer));
-        if (!$st->fetch()) xg_error(403, 'not_member', 'only a known member can change this');
+        $st = $pdo->prepare(
+            'SELECT sender_pubkey FROM messages WHERE room = ? ORDER BY id ASC LIMIT 1');
+        $st->execute(array($room));
+        $first = $st->fetch();
+        if (!$first || $first['sender_pubkey'] !== $signer) {
+            xg_error(403, 'not_admin', 'only the group creator can change this');
+        }
     }
     return $signer;
 }
@@ -188,52 +232,96 @@ function xg_df_audit($pdo, $action, $target, $detail = '') {
    message/expiry, plus stale acks/reports/broadcasts. Every
    sweep is feature-detected; a missing table skips, never
    fails the run. Returns counts (metadata only). */
-function xg_df_cleanup($pdo) {
+function xg_df_cleanup($pdo, $deadlineTs = null) {
+    if ($deadlineTs === null) $deadlineTs = time() + 45;
     $counts = array('dm' => 0, 'group' => 0, 'status' => 0, 'chunks' => 0,
                     'acks' => 0, 'reports' => 0, 'broadcasts' => 0);
-    $run = function ($sql, $params = array()) use ($pdo) {
-        try {
-            $st = $pdo->prepare($sql);
-            $st->execute($params);
-            return (int)$st->rowCount();
-        } catch (Throwable $e) { return 0; }
+    /* Batched deletes under a deadline: one unbounded DELETE
+       over a 30-day backlog holds row locks through the whole
+       sweep and stalls publishes. Each sweep deletes in
+       1,000-row batches until drained or out of time; the next
+       cron run continues. Multi-table conditions use an
+       id-subselect so LIMIT stays single-table legal. */
+    $run = function ($sql, $params = array()) use ($pdo, $deadlineTs) {
+        $total = 0;
+        for ($i = 0; $i < 50 && time() < $deadlineTs; $i++) {
+            try {
+                $st = $pdo->prepare($sql);
+                $st->execute($params);
+                $n = (int)$st->rowCount();
+            } catch (Throwable $e) { break; }
+            $total += $n;
+            if ($n < 1000) break;
+        }
+        return $total;
     };
+    /* Owner-set default group TTL (admin set_default_ttl),
+       clamped 24-72h; per-group settings override it. */
+    $defaultTtl = 48;
+    try {
+        if (xg_table_exists('owner_settings')) {
+            $st = $pdo->prepare(
+                "SELECT v FROM owner_settings WHERE k = 'default_group_ttl_hours' LIMIT 1");
+            $st->execute();
+            $row = $st->fetch();
+            if ($row) $defaultTtl = xg_df_clamp_ttl($row['v']);
+        }
+    } catch (Throwable $e) { $defaultTtl = 48; }
     /* DM relay copies: 72h backstop (ACK purges sooner). */
     $counts['dm'] = $run(
-        "DELETE FROM messages WHERE room LIKE 'dm-%' AND created_at < DATE_SUB(NOW(), INTERVAL 72 HOUR)");
-    /* Group relay copies: per-group TTL, default 48h. */
+        "DELETE FROM messages WHERE room LIKE 'dm-%'
+           AND created_at < DATE_SUB(NOW(), INTERVAL 72 HOUR) LIMIT 1000");
+    /* Group relay copies: per-group TTL, else owner default. */
     if (xg_df_ready()) {
         $counts['group'] = $run(
-            "DELETE m FROM messages m
-             LEFT JOIN group_relay_settings s ON s.room = m.room
-             WHERE m.room NOT LIKE 'dm-%'
-               AND m.created_at < DATE_SUB(NOW(), INTERVAL LEAST(72, GREATEST(24, COALESCE(s.ttl_hours, 48))) HOUR)");
+            "DELETE FROM messages WHERE id IN (
+                SELECT id FROM (
+                    SELECT m.id AS id FROM messages m
+                    LEFT JOIN group_relay_settings s ON s.room = m.room
+                    WHERE m.room NOT LIKE 'dm-%'
+                      AND m.created_at < DATE_SUB(NOW(),
+                          INTERVAL LEAST(72, GREATEST(24,
+                              COALESCE(s.ttl_hours, " . (int)$defaultTtl . "))) HOUR)
+                    LIMIT 1000
+                ) x)");
     } else {
         $counts['group'] = $run(
-            "DELETE FROM messages WHERE room NOT LIKE 'dm-%' AND created_at < DATE_SUB(NOW(), INTERVAL 48 HOUR)");
+            "DELETE FROM messages WHERE room NOT LIKE 'dm-%'
+               AND created_at < DATE_SUB(NOW(), INTERVAL " . (int)$defaultTtl . " HOUR)
+             LIMIT 1000");
     }
     if (xg_table_exists('status_relay')) {
         $counts['status'] = $run(
             'DELETE FROM status_relay WHERE (expires_at IS NOT NULL AND expires_at <= NOW())
-             OR created_at < DATE_SUB(NOW(), INTERVAL 24 HOUR)');
+             OR created_at < DATE_SUB(NOW(), INTERVAL 24 HOUR) LIMIT 1000');
     }
     if (xg_table_exists('media_chunks')) {
         $counts['chunks'] = $run(
-            'DELETE c FROM media_chunks c
-             LEFT JOIN messages m ON m.room = c.room AND m.message_id = c.message_id
-             WHERE m.id IS NULL
-                OR (c.expires_at IS NOT NULL AND c.expires_at <= NOW())
-                OR c.created_at < DATE_SUB(NOW(), INTERVAL 72 HOUR)');
+            "DELETE FROM media_chunks WHERE id IN (
+                SELECT id FROM (
+                    SELECT c.id AS id FROM media_chunks c
+                    LEFT JOIN messages m
+                      ON m.room = c.room AND m.message_id = c.message_id
+                    WHERE m.id IS NULL
+                       OR (c.expires_at IS NOT NULL AND c.expires_at <= NOW())
+                       OR c.created_at < DATE_SUB(NOW(), INTERVAL 72 HOUR)
+                    LIMIT 1000
+                ) x)");
     }
     if (xg_table_exists('relay_acks')) {
-        $counts['acks'] = $run('DELETE FROM relay_acks WHERE acked_at < ?', array(time() - 7 * 86400));
+        $counts['acks'] = $run(
+            'DELETE FROM relay_acks WHERE acked_at < ? LIMIT 1000',
+            array(time() - 7 * 86400));
     }
     if (xg_table_exists('reports')) {
         $counts['reports'] = $run(
-            "DELETE FROM reports WHERE status <> 'open' AND created_at < ?", array(time() - 90 * 86400));
+            "DELETE FROM reports WHERE status <> 'open' AND created_at < ? LIMIT 1000",
+            array(time() - 90 * 86400));
     }
     if (xg_table_exists('broadcasts')) {
-        $counts['broadcasts'] = $run('DELETE FROM broadcasts WHERE created_at < ?', array(time() - 30 * 86400));
+        $counts['broadcasts'] = $run(
+            'DELETE FROM broadcasts WHERE created_at < ? LIMIT 1000',
+            array(time() - 30 * 86400));
     }
     return $counts;
 }
@@ -244,7 +332,7 @@ function xg_df_cleanup($pdo) {
 function xg_df_route($method, $seg) {
     $head = $seg(0);
     if (!in_array($head, array('relay','explore','invite','reports','admin','announcements'), true)
-        && !($head === 'groups' && in_array($seg(1), array('ttl','visibility'), true))) {
+        && !($head === 'groups' && in_array($seg(1), array('ttl','visibility','leave'), true))) {
         return false;
     }
     if (!xg_df_ready() && $head !== 'admin') {
@@ -253,26 +341,79 @@ function xg_df_route($method, $seg) {
     $pdo = xg_db();
 
     /* POST /api/relay/ack — "stored on my device, purge yours".
-       DM: recipient ACK purges immediately (sender ACK does
-       not). Group: purge when every known member ACKed; TTL
-       covers members who never return. Ids only, no content. */
+       Signed proof REQUIRED (DM and group): kind-1 event,
+       tags g=room + c=relayack, content
+       {type:'relay-ack', room, pub, deviceId,
+        idsHash: sha256hex(json_encode(sorted unique ids))},
+       fresh, signature verified fail-closed, signer = pub.
+       An unsigned ACK used to let anyone who knew a room+id
+       purge other people's relay copies before they downloaded.
+       DM: the recipient's ACK purges immediately (sender ACK
+       never does). Group: purge only when every ROSTER member
+       (room_members, not distinct senders — silent members
+       count, departed senders do not block forever) except
+       the sender has ACKed; with no roster the copy lives
+       until TTL rather than purging on sender-count maths.
+       Purge is per message id, chunks included. */
     if ($method === 'POST' && $head === 'relay' && $seg(1) === 'ack') {
         $body = xg_input();
         if (!xg_rate_limit('ack:ip:' . xg_client_ip(), 600, 60)) xg_error(429, 'rate_limited', 'too many requests');
         $room = isset($body['room']) ? $body['room'] : null;
         if (!xg_valid_room($room)) xg_error(400, 'bad_room', 'room is missing or invalid');
         $ids = isset($body['messageIds']) && is_array($body['messageIds']) ? $body['messageIds'] : array();
+        $cleanIds = array();
+        foreach ($ids as $mid) {
+            if (is_string($mid) && $mid !== '' && strlen($mid) <= 128
+                && !in_array($mid, $cleanIds, true)) $cleanIds[] = $mid;
+        }
         $deviceId = isset($body['deviceId']) && is_string($body['deviceId']) ? substr($body['deviceId'], 0, 128) : '';
-        $pubkey = isset($body['pubkey']) && xg_valid_pubkey($body['pubkey']) ? $body['pubkey'] : null;
-        if ($deviceId === '' || count($ids) === 0 || count($ids) > 200) {
+        if ($deviceId === '' || count($cleanIds) === 0 || count($cleanIds) > 200) {
             xg_error(400, 'bad_ack', 'deviceId and 1-200 messageIds are required');
         }
-        if (xg_is_dm_room($room) && $pubkey !== null && !xg_dm_sender_is_party($room, $pubkey)) {
-            xg_error(403, 'not_party', 'only a party to this DM can ACK it');
+        $sortedIds = $cleanIds;
+        sort($sortedIds, SORT_STRING);
+        $signer = xg_df_admin_proof_shape($body, $room, 'relayack', array(
+            'type' => 'relay-ack', 'room' => $room,
+            'deviceId' => $deviceId,
+            'idsHash' => hash('sha256', json_encode($sortedIds, JSON_UNESCAPED_SLASHES)),
+        ));
+        $pubkey = $signer;
+        if (isset($body['pubkey']) && $body['pubkey'] !== $signer) {
+            xg_error(403, 'bad_proof', 'pubkey does not match the proof signer');
+        }
+        if (xg_is_dm_room($room)) {
+            if (!xg_dm_sender_is_party($room, $pubkey)) {
+                xg_error(403, 'not_party', 'only a party to this DM can ACK it');
+            }
+        } else {
+            /* Group ACKer must be on the roster when one exists;
+               pre-roster rooms accept a known sender's ACK
+               (recorded, but it cannot purge — see below). */
+            $onRoster = false;
+            $rosterKnown = false;
+            if (xg_table_exists('room_members')) {
+                $st = $pdo->prepare('SELECT COUNT(*) AS c FROM room_members WHERE room = ?');
+                $st->execute(array($room));
+                $rosterKnown = (int)$st->fetch()['c'] > 0;
+                if ($rosterKnown) {
+                    $st = $pdo->prepare('SELECT 1 FROM room_members WHERE room = ? AND pubkey = ? LIMIT 1');
+                    $st->execute(array($room, $pubkey));
+                    $onRoster = (bool)$st->fetch();
+                }
+            }
+            if ($rosterKnown && !$onRoster) {
+                xg_error(403, 'not_member', 'only a group member can ACK this group');
+            }
+            if (!$rosterKnown) {
+                $st = $pdo->prepare('SELECT 1 FROM messages WHERE room = ? AND sender_pubkey = ? LIMIT 1');
+                $st->execute(array($room, $pubkey));
+                if (!$st->fetch()) {
+                    xg_error(403, 'not_member', 'only a known member can ACK this group');
+                }
+            }
         }
         $purged = 0;
-        foreach ($ids as $mid) {
-            if (!is_string($mid) || $mid === '' || strlen($mid) > 128) continue;
+        foreach ($cleanIds as $mid) {
             $st = $pdo->prepare(
                 'INSERT INTO relay_acks (room, message_id, device_id, pubkey, acked_at)
                  VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE acked_at = VALUES(acked_at), pubkey = VALUES(pubkey)');
@@ -282,36 +423,64 @@ function xg_df_route($method, $seg) {
             $msg = $st->fetch();
             if (!$msg) continue;
             $sender = $msg['sender_pubkey'];
-            if ($pubkey !== null && $pubkey === $sender) continue; /* sender ACK never purges */
+            if ($pubkey === $sender) continue; /* sender ACK never purges */
+            $purgeThis = false;
             if (xg_is_dm_room($room)) {
+                $purgeThis = true; /* proof-bound recipient stored it */
+            } elseif (xg_table_exists('room_members')) {
+                $st = $pdo->prepare('SELECT COUNT(*) AS c FROM room_members WHERE room = ?');
+                $st->execute(array($room));
+                $roster = (int)$st->fetch()['c'];
+                if ($roster > 0) {
+                    /* ACKed roster members other than the sender.
+                       The sender need not be on the roster (left
+                       after sending): required = roster minus
+                       (sender-on-roster ? 1 : 0). */
+                    $st = $pdo->prepare(
+                        'SELECT COUNT(DISTINCT a.pubkey) AS c FROM relay_acks a
+                         JOIN room_members r
+                           ON r.room = a.room AND r.pubkey = a.pubkey
+                         WHERE a.room = ? AND a.message_id = ? AND a.pubkey <> ?');
+                    $st->execute(array($room, $mid, $sender));
+                    $acked = (int)$st->fetch()['c'];
+                    $st = $pdo->prepare('SELECT 1 FROM room_members WHERE room = ? AND pubkey = ? LIMIT 1');
+                    $st->execute(array($room, $sender));
+                    $required = $roster - ($st->fetch() ? 1 : 0);
+                    $purgeThis = $required > 0 && $acked >= $required;
+                }
+                /* No roster: never purge early; TTL is the purge. */
+            }
+            if ($purgeThis) {
                 $del = $pdo->prepare('DELETE FROM messages WHERE room = ? AND message_id = ?');
                 $del->execute(array($room, $mid));
-                $purged += (int)$del->rowCount();
-            } else {
-                /* Group: all known members (distinct senders
-                   seen in this room) must have ACKed. */
-                $st = $pdo->prepare('SELECT COUNT(DISTINCT sender_pubkey) AS c FROM messages WHERE room = ?');
-                $st->execute(array($room));
-                $known = max(1, (int)$st->fetch()['c']);
-                $st = $pdo->prepare(
-                    'SELECT COUNT(DISTINCT pubkey) AS c FROM relay_acks
-                     WHERE room = ? AND message_id = ? AND pubkey IS NOT NULL AND pubkey <> ?');
-                $st->execute(array($room, $mid, $sender));
-                $acked = (int)$st->fetch()['c'];
-                if ($acked >= $known - 1) {
-                    $del = $pdo->prepare('DELETE FROM messages WHERE room = ? AND message_id = ?');
-                    $del->execute(array($room, $mid));
-                    $purged += (int)$del->rowCount();
+                $n = (int)$del->rowCount();
+                $purged += $n;
+                if ($n > 0 && xg_table_exists('media_chunks')) {
+                    try {
+                        $del = $pdo->prepare('DELETE FROM media_chunks WHERE room = ? AND message_id = ?');
+                        $del->execute(array($room, $mid));
+                    } catch (Throwable $e) { /* chunks also expire by TTL */ }
                 }
             }
-            if ($purged > 0 && xg_table_exists('media_chunks')) {
-                try {
-                    $del = $pdo->prepare('DELETE FROM media_chunks WHERE room = ? AND message_id = ?');
-                    $del->execute(array($room, $mid));
-                } catch (Throwable $e) { /* chunks also expire by TTL */ }
-            }
         }
-        xg_json(array('ok' => true, 'purged' => $purged));
+        xg_json(array('ok' => true, 'purged' => $purged, 'time' => time()));
+    }
+
+    /* POST /api/groups/leave — release my cap slot. Signed
+       proof (c=leave, content {type:'group-leave', room, pub})
+       so only the member themself can free their roster row;
+       the counter decrements with it (xg_cap_release). */
+    if ($method === 'POST' && $head === 'groups' && $seg(1) === 'leave') {
+        $body = xg_input();
+        if (!xg_rate_limit('leave:ip:' . xg_client_ip(), 60, 60)) xg_error(429, 'rate_limited', 'too many requests');
+        $room = isset($body['room']) ? $body['room'] : null;
+        if (!xg_valid_room($room) || xg_is_dm_room($room)) xg_error(400, 'bad_room', 'room is missing or invalid');
+        $signer = xg_df_admin_proof_shape($body, $room, 'leave', array(
+            'type' => 'group-leave', 'room' => $room));
+        $freed = function_exists('xg_cap_release')
+            ? xg_cap_release($pdo, $room, $signer) : false;
+        xg_json(array('ok' => true, 'room' => $room, 'released' => $freed,
+                      'time' => time()));
     }
 
     /* POST /api/groups/ttl — group-admin relay TTL 24-72h. */
@@ -349,8 +518,13 @@ function xg_df_route($method, $seg) {
         }
         $description = isset($body['description']) && is_string($body['description'])
             ? substr(trim((string)preg_replace('/[\x00-\x1F\x7F]/u', '', $body['description'])), 0, 280) : '';
+        /* Proof binds the WHOLE write — visibility, category,
+           slug and description — so a captured proof for one
+           listing cannot be replayed to rename/re-slug it. */
         xg_df_admin_proof($body, $room, 'explore', array(
-            'type' => 'group-visibility', 'room' => $room, 'visibility' => $visibility));
+            'type' => 'group-visibility', 'room' => $room,
+            'visibility' => $visibility, 'category' => $category,
+            'slug' => $slug, 'description' => $description));
         if ($slug !== null) {
             $st = $pdo->prepare('SELECT room FROM group_relay_settings WHERE slug = ? AND room <> ? LIMIT 1');
             $st->execute(array($slug, $room));
@@ -372,10 +546,17 @@ function xg_df_route($method, $seg) {
         if (!xg_rate_limit('explore:ip:' . xg_client_ip(), 300, 60)) xg_error(429, 'rate_limited', 'too many requests');
         $category = isset($_GET['category']) ? (string)$_GET['category'] : '';
         $q = isset($_GET['q']) ? substr(trim((string)$_GET['q']), 0, 64) : '';
+        /* member_count is the roster (room_members), not
+           distinct senders: silent members count, departed
+           senders stop counting after leave/ban release.
+           Pre-roster-schema servers fall back to senders. */
+        $memberCountSql = xg_table_exists('room_members')
+            ? '(SELECT COUNT(*) FROM room_members rm WHERE rm.room = s.room)'
+            : '(SELECT COUNT(DISTINCT m.sender_pubkey) FROM messages m WHERE m.room = s.room)';
         $sql = "SELECT s.room, s.category, s.slug, s.description, s.ttl_hours,
                        s.verified, s.featured, s.sponsored, s.visibility,
                        gm.name, gm.logo,
-                       (SELECT COUNT(DISTINCT m.sender_pubkey) FROM messages m WHERE m.room = s.room) AS member_count
+                       " . $memberCountSql . " AS member_count
                 FROM group_relay_settings s
                 LEFT JOIN group_meta gm ON gm.room = s.room
                 WHERE s.visibility = 'public' AND s.suspended = 0";
@@ -407,11 +588,14 @@ function xg_df_route($method, $seg) {
         if (preg_match('/^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])?$/', $slug) !== 1) {
             xg_error(404, 'not_found', 'invite not found');
         }
+        $memberCountSql = xg_table_exists('room_members')
+            ? '(SELECT COUNT(*) FROM room_members rm WHERE rm.room = s.room)'
+            : '(SELECT COUNT(DISTINCT m.sender_pubkey) FROM messages m WHERE m.room = s.room)';
         $st = $pdo->prepare(
             "SELECT s.room, s.category, s.slug, s.description, s.ttl_hours,
                     s.verified, s.featured, s.sponsored, s.visibility,
                     gm.name, gm.logo,
-                    (SELECT COUNT(DISTINCT m.sender_pubkey) FROM messages m WHERE m.room = s.room) AS member_count
+                    " . $memberCountSql . " AS member_count
              FROM group_relay_settings s
              LEFT JOIN group_meta gm ON gm.room = s.room
              WHERE s.slug = ? AND s.visibility = 'public' AND s.suspended = 0 LIMIT 1");
@@ -521,7 +705,7 @@ function xg_df_route($method, $seg) {
         $message = 'Done.';
         $extra = array();
         if ($action === 'cleanup') {
-            $extra['cleaned'] = xg_df_cleanup($pdo);
+            $extra['cleaned'] = xg_df_cleanup($pdo, time() + 30);
             $message = 'Cleanup finished.';
         } elseif ($action === 'broadcast') {
             $text = isset($body['text']) && is_string($body['text'])
@@ -565,6 +749,12 @@ function xg_df_route($method, $seg) {
                     'INSERT INTO banned_pubkeys (pubkey, reason, created_at) VALUES (?, ?, ?)
                      ON DUPLICATE KEY UPDATE reason = VALUES(reason)');
                 $st->execute(array($target, 'owner action', time()));
+                /* A banned pubkey frees its cap slot in every
+                   group (roster row deleted, counters
+                   decremented) — it must not squat a seat. */
+                if (function_exists('xg_cap_release')) {
+                    xg_cap_release($pdo, null, $target);
+                }
                 $message = 'Pubkey banned from server relay.';
             } else {
                 $st = $pdo->prepare('DELETE FROM banned_pubkeys WHERE pubkey = ?');

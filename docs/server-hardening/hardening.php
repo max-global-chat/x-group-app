@@ -92,7 +92,19 @@ function xg_route_authz($method, $seg0, $seg1) {
         'POST upload/session' => 'proof',
         'POST upload/chunk' => 'proof',
         'POST upload/complete' => 'proof',
+        'POST relay/ack' => 'proof',         /* signed ACK, ids-hash bound */
+        'POST groups/ttl' => 'admin',        /* proof + admin/publisher */
+        'POST groups/visibility' => 'admin', /* proof binds category/slug/desc */
+        'POST groups/leave' => 'proof',      /* own cap-slot release */
+        'GET explore' => 'public',
+        'GET invite' => 'public',            /* slug segment varies; see below */
+        'POST reports' => 'public',          /* rate-limited, metadata only */
+        'GET announcements' => 'public',
+        'POST admin/login' => 'public',      /* owner password, rate-limited */
+        'GET admin/stats' => 'owner',
+        'POST admin/action' => 'owner',
     );
+    if ($seg0 === 'invite') $seg1 = null; /* /invite/<slug>: slug is data, not a route */
     $key = $method . ' ' . $seg0 . ($seg1 !== null && $seg1 !== '' ? '/' . $seg1 : '');
     return isset($table[$key]) ? $table[$key] : 'deny';
 }
@@ -109,7 +121,11 @@ function xg_pub_proof_ok($pub, $room, $proof) {
     if (!is_array($proof)) return false;
     if (($proof['pubkey'] ?? null) !== $pub) return false;
     $created = $proof['created_at'] ?? null;
-    if (!is_int($created) || abs(time() - $created) > 300) return false; /* clock-skew leeway */
+    if (function_exists('xg_proof_fresh')) {
+        if (!xg_proof_fresh($created)) return false;
+    } elseif (!is_int($created) || $created < time() - 300 || $created > time() + 600) {
+        return false; /* -5min replay bound, +10min clock-ahead leeway */
+    }
     $tagsOk = false;
     if (is_array($proof['tags'] ?? null)) {
         foreach ($proof['tags'] as $t) {
@@ -129,24 +145,55 @@ function xg_pub_proof_ok($pub, $room, $proof) {
  * cap is refused, count is O(1). Falls back to the legacy count
  * until schema-phase4.sql is imported. */
 function xg_cap_admit($pdo, $room, $pubkey) {
-    if (!function_exists('xg_table_exists') || !xg_table_exists('room_members')) {
-        return null; /* caller keeps legacy behaviour */
+    if (!is_string($room) || strpos($room, 'gc-') !== 0) return true; /* DMs: 2 parties */
+    if (!function_exists('xg_table_exists') || !xg_table_exists('room_members')
+        || !xg_table_exists('room_counters')) {
+        return null; /* schema not imported: caller legacy count (fail-closed) */
     }
-    $st = $pdo->prepare('SELECT 1 FROM room_members WHERE room = ? AND pubkey = ? LIMIT 1');
-    $st->execute(array($room, $pubkey));
-    if ($st->fetch()) return true; /* existing member: never locked out */
-    $pdo->beginTransaction();
     try {
+        $st = $pdo->prepare('SELECT 1 FROM room_members WHERE room = ? AND pubkey = ? LIMIT 1');
+        $st->execute(array($room, $pubkey));
+        if ($st->fetch()) return true; /* existing member: never locked out */
+    } catch (Throwable $e) {
+        return false; /* fail closed for a sender we cannot prove is existing */
+    }
+    $ownTxn = !$pdo->inTransaction();
+    try {
+        if ($ownTxn) $pdo->beginTransaction();
+        /* Counter row first, then lock it: two new senders at
+           4,999 serialize on this row instead of both reading a
+           stale count. A brand-new counter is reconciled from
+           the roster (backfilled once from distinct senders)
+           inside the same transaction, so a room that predates
+           the schema starts from its real COUNT, not zero. */
+        $ins = $pdo->prepare('INSERT IGNORE INTO room_counters (room, member_count) VALUES (?, 0)');
+        $ins->execute(array($room));
+        $created = (int)$ins->rowCount() === 1;
         $st = $pdo->prepare('SELECT member_count FROM room_counters WHERE room = ? FOR UPDATE');
         $st->execute(array($room));
         $row = $st->fetch();
-        $count = $row ? (int)$row['member_count'] : 0;
-        if (!$row) {
-            $ins = $pdo->prepare('INSERT IGNORE INTO room_counters (room, member_count) VALUES (?, 0)');
-            $ins->execute(array($room));
+        if (!$row) throw new RuntimeException('counter row missing');
+        $count = (int)$row['member_count'];
+        if ($created) {
+            $bf = $pdo->prepare(
+                'INSERT IGNORE INTO room_members (room, pubkey)
+                 SELECT DISTINCT room, sender_pubkey FROM messages WHERE room = ?');
+            $bf->execute(array($room));
+            $cnt = $pdo->prepare('SELECT COUNT(*) AS c FROM room_members WHERE room = ?');
+            $cnt->execute(array($room));
+            $count = (int)$cnt->fetch()['c'];
+            $upd = $pdo->prepare('UPDATE room_counters SET member_count = ? WHERE room = ?');
+            $upd->execute(array($count, $room));
+            /* The backfill may have just rostered this sender. */
+            $st = $pdo->prepare('SELECT 1 FROM room_members WHERE room = ? AND pubkey = ? LIMIT 1');
+            $st->execute(array($room, $pubkey));
+            if ($st->fetch()) {
+                if ($ownTxn) $pdo->commit();
+                return true;
+            }
         }
         if ($count >= 5000) {
-            $pdo->rollBack();
+            if ($ownTxn) $pdo->rollBack();
             return false;
         }
         $ins = $pdo->prepare('INSERT IGNORE INTO room_members (room, pubkey) VALUES (?, ?)');
@@ -155,13 +202,126 @@ function xg_cap_admit($pdo, $room, $pubkey) {
             $upd = $pdo->prepare('UPDATE room_counters SET member_count = member_count + 1 WHERE room = ?');
             $upd->execute(array($room));
         }
-        $pdo->commit();
+        if ($ownTxn) $pdo->commit();
         return true;
     } catch (Throwable $e) {
-        if ($pdo->inTransaction()) $pdo->rollBack();
+        if ($ownTxn && $pdo->inTransaction()) $pdo->rollBack();
         xg_log_event('cap_admit_failed', array('reason' => get_class($e)));
-        return null; /* degrade to legacy, never wedge publish */
+        /* Fail closed for NEW senders: a cap we cannot verify
+           must refuse the join, not wave member 5,001 in.
+           Existing members already returned true above. */
+        return false;
     }
+}
+
+/* Release a cap slot (leave / ban / removal): delete the
+   roster row and decrement the counter in one transaction,
+   floored at zero. Returns true when a slot was freed.
+   $room null = every room (global pubkey ban). */
+function xg_cap_release($pdo, $room, $pubkey) {
+    if (!function_exists('xg_table_exists') || !xg_table_exists('room_members')
+        || !xg_table_exists('room_counters')) {
+        return false;
+    }
+    $ownTxn = !$pdo->inTransaction();
+    try {
+        if ($ownTxn) $pdo->beginTransaction();
+        if ($room !== null) {
+            $rooms = array($room);
+        } else {
+            $st = $pdo->prepare('SELECT room FROM room_members WHERE pubkey = ?');
+            $st->execute(array($pubkey));
+            $rooms = array();
+            foreach ($st->fetchAll() as $r) $rooms[] = $r['room'];
+        }
+        $freed = false;
+        foreach ($rooms as $r) {
+            /* Lock the counter before touching the roster so a
+               concurrent admit cannot interleave its increment. */
+            $ins = $pdo->prepare('INSERT IGNORE INTO room_counters (room, member_count) VALUES (?, 0)');
+            $ins->execute(array($r));
+            $st = $pdo->prepare('SELECT member_count FROM room_counters WHERE room = ? FOR UPDATE');
+            $st->execute(array($r));
+            $st->fetch();
+            $del = $pdo->prepare('DELETE FROM room_members WHERE room = ? AND pubkey = ?');
+            $del->execute(array($r, $pubkey));
+            if ((int)$del->rowCount() === 1) {
+                $freed = true;
+                $upd = $pdo->prepare(
+                    'UPDATE room_counters SET member_count = GREATEST(0, member_count - 1) WHERE room = ?');
+                $upd->execute(array($r));
+            }
+        }
+        if ($ownTxn) $pdo->commit();
+        return $freed;
+    } catch (Throwable $e) {
+        if ($ownTxn && $pdo->inTransaction()) $pdo->rollBack();
+        xg_log_event('cap_release_failed', array('reason' => get_class($e)));
+        return false;
+    }
+}
+
+/* Reconcile counters against the roster COUNT (drift from a
+   publish that admitted then failed, a manual edit, or the
+   pre-schema era). Bounded rooms per call + deadline; the
+   cron rides this until every counter equals COUNT(*).
+   Also backfills roster rows for rooms with messages but no
+   counter yet. Returns rooms reconciled. */
+function xg_cap_reconcile($pdo, $maxRooms = 20, $deadlineTs = null) {
+    if (!function_exists('xg_table_exists') || !xg_table_exists('room_members')
+        || !xg_table_exists('room_counters')) {
+        return 0;
+    }
+    if ($deadlineTs === null) $deadlineTs = time() + 10;
+    $done = 0;
+    try {
+        /* Rooms whose counter disagrees with the roster, plus
+           message rooms with no counter at all. */
+        $st = $pdo->prepare(
+            "SELECT room FROM (
+                SELECT c.room AS room FROM room_counters c
+                LEFT JOIN (SELECT room, COUNT(*) AS n FROM room_members GROUP BY room) m
+                  ON m.room = c.room
+                WHERE c.member_count <> COALESCE(m.n, 0)
+                UNION
+                SELECT DISTINCT room FROM messages
+                WHERE room LIKE 'gc-%'
+                  AND room NOT IN (SELECT room FROM room_counters)
+             ) drift LIMIT ?");
+        $st->bindValue(1, max(1, (int)$maxRooms), PDO::PARAM_INT);
+        $st->execute();
+        $rooms = array();
+        foreach ($st->fetchAll() as $r) $rooms[] = $r['room'];
+        foreach ($rooms as $room) {
+            if (time() >= $deadlineTs) break;
+            $ownTxn = !$pdo->inTransaction();
+            try {
+                if ($ownTxn) $pdo->beginTransaction();
+                $ins = $pdo->prepare('INSERT IGNORE INTO room_counters (room, member_count) VALUES (?, 0)');
+                $ins->execute(array($room));
+                $lock = $pdo->prepare('SELECT member_count FROM room_counters WHERE room = ? FOR UPDATE');
+                $lock->execute(array($room));
+                $lock->fetch();
+                $bf = $pdo->prepare(
+                    'INSERT IGNORE INTO room_members (room, pubkey)
+                     SELECT DISTINCT room, sender_pubkey FROM messages WHERE room = ?');
+                $bf->execute(array($room));
+                $upd = $pdo->prepare(
+                    'UPDATE room_counters SET member_count =
+                        (SELECT COUNT(*) FROM room_members WHERE room = ?)
+                     WHERE room = ?');
+                $upd->execute(array($room, $room));
+                if ($ownTxn) $pdo->commit();
+                $done++;
+            } catch (Throwable $e) {
+                if ($ownTxn && $pdo->inTransaction()) $pdo->rollBack();
+                xg_log_event('cap_reconcile_failed', array('reason' => get_class($e)));
+            }
+        }
+    } catch (Throwable $e) {
+        xg_log_event('cap_reconcile_failed', array('reason' => get_class($e)));
+    }
+    return $done;
 }
 
 /* ---- fanout N+1 -------------------------------------------------------
@@ -174,9 +334,18 @@ function xg_fanout_batch($pdo, $rooms) {
     $ph = implode(',', array_fill(0, count($rooms), '?'));
     $subs = array();
     try {
+        $hasPub = function_exists('xg_table_has_column')
+            && xg_table_has_column('push_subscriptions', 'pubkey');
+        $hasQuiet = function_exists('xg_table_has_column')
+            && xg_table_has_column('push_subscriptions', 'quiet_enabled');
+        $cols = 'room, endpoint, endpoint_hash, p256dh, auth, device_id'
+            . ($hasPub ? ', pubkey' : '')
+            . ($hasQuiet ? ', quiet_enabled, quiet_start_min, quiet_end_min, tz_offset_min' : '')
+            . ", (EXISTS (SELECT 1 FROM push_subscriptions pm"
+            . " WHERE pm.endpoint_hash = push_subscriptions.endpoint_hash"
+            . " AND pm.room = '!preview-off')) AS preview_off";
         $st = $pdo->prepare(
-            'SELECT room, endpoint, endpoint_hash, p256dh, auth, device_id, pubkey '
-            . 'FROM push_subscriptions WHERE room IN (' . $ph . ')'
+            'SELECT ' . $cols . ' FROM push_subscriptions WHERE room IN (' . $ph . ')'
         );
         $st->execute($rooms);
         foreach ($st->fetchAll() as $row) $subs[$row['room']][] = $row;
@@ -200,14 +369,15 @@ function xg_fanout_batch($pdo, $rooms) {
  * GAP (audit): unbounded DELETEs in cron hold row locks for the
  * whole backlog. Delete in LIMIT batches until a deadline; the
  * next cron run continues. Returns rows deleted. */
-function xg_batched_delete($pdo, $sqlWithLimit, $params, $deadlineTs, $maxBatches = 20) {
+function xg_batched_delete($pdo, $sqlWithLimit, $params, $deadlineTs, $maxBatches = 20, $batchSize = 1000) {
+    if (stripos($sqlWithLimit, 'LIMIT') === false) return 0; /* never unbounded */
     $total = 0;
     for ($i = 0; $i < $maxBatches && time() < $deadlineTs; $i++) {
         $st = $pdo->prepare($sqlWithLimit);
         $st->execute($params);
         $n = (int)$st->rowCount();
         $total += $n;
-        if ($n === 0) break;
+        if ($n < $batchSize) break; /* short batch = backlog drained */
     }
     return $total;
 }
@@ -347,20 +517,37 @@ function xg_ack_advance($pdo, $deviceHash, $room, $upTo) {
  * more than the leeway still requires re-login. */
 function xg_token_refresh($pdo, $oldTokenHash) {
     if (!function_exists('xg_mint_token')) return null;
+    $ownTxn = !$pdo->inTransaction();
     try {
+        if ($ownTxn) $pdo->beginTransaction();
+        /* Lock the old row: two concurrent refreshes of the same
+           token must mint exactly one successor, not two live
+           sessions from one rotation. */
         $st = $pdo->prepare(
             'SELECT account_id, device_id, pubkey FROM account_tokens '
-            . 'WHERE token_hash = ? AND expires_at > DATE_SUB(NOW(), INTERVAL 60 SECOND) LIMIT 1'
+            . 'WHERE token_hash = ? AND expires_at > DATE_SUB(NOW(), INTERVAL 60 SECOND) LIMIT 1 FOR UPDATE'
         );
         $st->execute(array($oldTokenHash));
         $row = $st->fetch();
-        if (!$row) return null;
-        $new = xg_mint_token((int)$row['account_id'], $row['device_id'] ?? null, $row['pubkey'] ?? null);
-        if ($new === null) return null;
+        if (!$row) {
+            if ($ownTxn) $pdo->rollBack();
+            return null;
+        }
         $del = $pdo->prepare('DELETE FROM account_tokens WHERE token_hash = ?');
         $del->execute(array($oldTokenHash));
+        if ((int)$del->rowCount() !== 1) {
+            if ($ownTxn) $pdo->rollBack();
+            return null;
+        }
+        $new = xg_mint_token((int)$row['account_id'], $row['device_id'] ?? null, $row['pubkey'] ?? null);
+        if ($new === null) {
+            if ($ownTxn) $pdo->rollBack(); /* old token restored */
+            return null;
+        }
+        if ($ownTxn) $pdo->commit();
         return $new;
     } catch (Throwable $e) {
+        if ($ownTxn && $pdo->inTransaction()) $pdo->rollBack();
         xg_log_event('token_refresh_failed', array('reason' => get_class($e)));
         return null;
     }

@@ -124,12 +124,23 @@ async function xgOneTapSave(blob, fileName) {
 }
 
 /* ACK: stored on this device -> purge the server relay copy. */
-async function xgAckStored(apiBase, room, messageIds, deviceId, pubkey) {
+/* Relay ACK (signed proof REQUIRED by the staged server, DM
+   and group alike): `proof` is the signed kind-1 event whose
+   content binds {type:'relay-ack',room,pub,deviceId,idsHash}
+   (idsHash = sha256hex(JSON.stringify(sortedUniqueIds))) with
+   tags g=room, c=relayack — build it with
+   xgQaRelayAckProofContent() in web/qa-interop/qa-interop.js
+   and the device signer. An unsigned ACK answers 403 and the
+   relay copy simply lives until its TTL. */
+async function xgAckStored(apiBase, room, messageIds, deviceId, pubkey, proof) {
   try {
+    const ids = [...new Set(messageIds)].sort().slice(0, 200);
     const res = await fetch(`${apiBase}/relay/ack`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ room, messageIds: [...new Set(messageIds)].slice(0, 200),
-                             deviceId, storedOnDevice: true, ...(pubkey ? { pubkey } : {}) }),
+      body: JSON.stringify({ room, messageIds: ids,
+                             deviceId, storedOnDevice: true,
+                             ...(pubkey ? { pubkey } : {}),
+                             ...(proof ? { proof } : {}) }),
     });
     const body = await res.json().catch(() => ({}));
     return body.purged || 0;

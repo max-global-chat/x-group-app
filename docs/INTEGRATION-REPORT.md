@@ -89,7 +89,8 @@ Device-first / explore / owner (phase 3):
 - `server/device-first/device_first.php`
 - `server/device-first/schema-device-first.sql`
 - `server/device-first/cron_cleanup.php`
-- `server/device-first/api.php.patch.txt` (apply to live `api.php` by hand)
+- `server/device-first/api.php.patch.txt` (LEGACY manual equivalent;
+  the fixed api copy below already contains these edits — not both)
 - `server/device-first/config.device-first.example.php`
   (incl. `owner_password_hash` → private `config.php`)
 - `server/device-first/README.md`
@@ -101,14 +102,38 @@ Media sync:
 - `docs/hostinger-media-sync/README.md`
 
 Hardening (phase 4):
-- `docs/server-hardening/schema-phase4.sql`
-- `docs/server-hardening/hardening.php`
-- `docs/server-hardening/routes-phase4.php`
+- `docs/server-hardening/schema-phase4.sql` (active idempotent
+  roster backfill + counter = COUNT(*) reconcile)
+- `docs/server-hardening/hardening.php` (atomic cap admit/release/
+  reconcile, proof helpers, atomic token refresh)
+- `docs/server-hardening/routes-phase4.php` (signed upload +
+  messages-ack proofs)
 - `docs/server-hardening/INTEGRATION.md`
+
+QA-fixed API copies (branch `qa-fix-server`, staged-not-deployed;
+live `~/workspace/global-chat/tools/server-api/` untouched):
+- `server/tools-server-api/{api,lib,fcm}.php` + `README.md`
+  (original/fixed SHA-256 hashes, full deploy + rollback order).
+  FCM immediate cap 200 + queue + drain deadline, dead-token
+  hygiene (UNREGISTERED/SENDER_ID_MISMATCH/invalid), proof
+  clock −300/+600 with server time on errors, cap wiring +
+  owner-ban on publish, signed relay ACK (roster purge),
+  admin proof binds category/slug/description, explore roster
+  count, shared cron lock/deadlines/TTL, health minimal
+  (flags behind `?detail=1` + `X-Cron-Secret`), push-preview
+  plaintext never stored, view-once pub proof.
 
 ## Web patches (NOT deployed — parent handles web/browser)
 
-- `web/device-first/device-first.js` (+ `en.json`, `hi.json`, README)
+- `web/device-first/device-first.js` (+ `en.json`, `hi.json`, README;
+  ACK helper now sends the signed proof)
+- `web/qa-interop/{qa-interop.js,qa-interop.test.js,README.md}` —
+  sanitizer keep url/chunks/contact/username/quiz with caps,
+  hosted media types, receipts/status/privacy/reports channels
+  (E2EE-only; checklist already web), meta/safety unknown-field
+  preservation (roles/removed/banned/automod), moderator
+  delete/moderate semantics, `/u/` + `/join/` landing parsing,
+  signed-proof content builders. Node tests: 59 assertions.
 - `docs/server-hardening/web-hardening.js`
 - Branch docs describing web parity: `docs/STICKERS-CONTACT-EVENT.md`,
   `docs/GROUP-CAP-5000.md`, `docs/FEATURE-GAPS.md`, `docs/AUTH.md`,
@@ -116,23 +141,37 @@ Hardening (phase 4):
 
 ## Deploy order
 
-1. Back up live DB + `api.php`/`config.php`.
+Canonical detail + hashes + rollback: `server/tools-server-api/README.md`.
+
+1. Back up live DB + `api.php`/`lib.php`/`fcm.php`/`config.php`;
+   compare live hashes with the staged README table first.
 2. Apply SQL schemas (auth, device-first, media-sync, phase-4) —
-   additive/idempotent; verify with `SHOW TABLES`.
-3. Fill private `config.php` from the two example files (SMTP, Google
-   client IDs, owner password hash) — **owner values required, see
-   blockers**. Never commit real values.
+   additive/idempotent (phase-4 backfill/reconcile active;
+   media-sync fcm index last); verify `SHOW TABLES` and per-room
+   `member_count` = roster `COUNT(*)`.
+3. Fill private `config.php` from the example files (SMTP, Google
+   client IDs, owner password hash, cron secret ≥16) — **owner
+   values required, see blockers**. Never commit real values.
 4. Upload PHP includes (`auth.php`, `device_first.php`,
-   `hardening.php`, `routes-phase4.php`), apply `api.php.patch.txt`
-   by hand, `php -l` everything.
+   `hardening.php`, `routes-phase4.php`, cron files), `php -l`
+   each, then fixed `lib.php` → `fcm.php` → `api.php` from
+   `server/tools-server-api/`, `php -l` each. Do NOT also apply
+   `api.php.patch.txt` (legacy manual equivalent).
 5. Install crons (device-first cleanup, media-sync) only after schema
-   + routes verify; check first run logs.
-6. Verify endpoints: health, auth v2, `GET /api/explore`, owner login,
-   ACK-purge, push registration.
-7. Deploy web patches (device-first JS + i18n, web-hardening) after
-   server compatibility is live.
+   + routes verify; both share the `xg_cron` lock and skip when
+   locked; check first run logs.
+6. Verify endpoints: health public minimal + `?detail=1` with
+   `X-Cron-Secret`, auth v2, `GET /api/explore` roster counts,
+   owner login, signed ACK-purge (unsigned 403), cap admit/leave,
+   push/FCM registration proof+clock, spoofed-pub view-once withheld.
+7. Deploy web patches (`web/qa-interop` + device-first JS/i18n +
+   web-hardening, SW cache bump) with or before the server where
+   possible — old clients degrade safely (ACK 403 → TTL purge,
+   view-once withheld) but should not lag.
 8. Ship native 1.1.0+10 only after the phone-proof matrix passes on a
-   real device; live web app stays until then.
+   real device; live web app stays until then. Native relay-ACK
+   proof sender is a required follow-up before ACK-purge works
+   from native.
 
 ## Phone-proof matrix (none of this is proven by CI/analyze/tests)
 
