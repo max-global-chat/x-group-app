@@ -330,6 +330,26 @@ class AppStrings {
 
   // Group info / gallery
   String get share => hindi ? 'साझा करें' : 'Share';
+  String get addToList => hindi ? 'सूची में जोड़ें' : 'Add to list';
+  String get addMembers => hindi ? 'सदस्य जोड़ें' : 'Add members';
+  String get editGroupName => hindi ? 'ग्रुप का नाम बदलें' : 'Edit group name';
+  String get editGroupDescription =>
+      hindi ? 'ग्रुप विवरण बदलें' : 'Edit group description';
+  String get createSimilarGroup =>
+      hindi ? 'ऐसा ही ग्रुप बनाएँ' : 'Create similar group';
+  String get exportChat => hindi ? 'चैट निर्यात करें' : 'Export chat';
+  String get mediaVisibility =>
+      hindi ? 'मीडिया गैलरी में दिखाएँ' : 'Media visibility';
+  String get chatLock => hindi ? 'चैट लॉक' : 'Chat lock';
+  String get restrictedChat => hindi ? 'प्रतिबंधित चैट' : 'Restricted chat';
+  String get translateMessages =>
+      hindi ? 'संदेशों का अनुवाद करें' : 'Translate messages';
+  String get addToFavorites =>
+      hindi ? 'पसंदीदा में जोड़ें' : 'Add to Favorites';
+  String get clearChat => hindi ? 'चैट साफ़ करें' : 'Clear chat';
+  String get leaveGroup => hindi ? 'ग्रुप छोड़ें' : 'Leave group';
+  String get reportGroup => hindi ? 'ग्रुप की रिपोर्ट करें' : 'Report group';
+  String memberCapLabel(int n) => hindi ? '$n/5,000 सदस्य' : '$n/5,000 members';
   String get groupInfoLoadError => hindi
       ? 'ग्रुप जानकारी लोड नहीं हो सकी। यह ग्रुप इस फ़ोन से हटाया '
             'गया हो सकता है।'
