@@ -22,23 +22,58 @@ class PermissionFlowScreen extends StatefulWidget {
 
 class _PermissionFlowScreenState extends State<PermissionFlowScreen> {
   bool _busy = false;
+  bool _asked = false;
+  String? _error;
   Map<AppPermission, PermissionState> _results = const {};
 
+  bool get _anyDenied => _results.values.any((r) => !r.usable);
+
   Future<void> _allow() async {
-    setState(() => _busy = true);
-    final results = await widget.state.permissions.requestFirstOpen();
-    await widget.state.completePermissionFlow();
-    if (!mounted) return;
+    if (_busy) return;
     setState(() {
-      _results = results;
-      _busy = false;
+      _busy = true;
+      _error = null;
     });
-    widget.onDone();
+    try {
+      final results = await widget.state.permissions.requestFirstOpen();
+      await widget.state.completePermissionFlow(results);
+      if (!mounted) return;
+      setState(() {
+        _results = results;
+        _asked = true;
+      });
+      // Results are shown first; only auto-continue when
+      // everything was allowed. Denials get honest guidance.
+      if (!_anyDenied) widget.onDone();
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _error =
+              'Permissions could not be requested. You can allow '
+              'them later in Settings > Permissions.',
+        );
+      }
+      try {
+        await widget.state.completePermissionFlow();
+      } catch (_) {}
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _skip() async {
-    await widget.state.completePermissionFlow();
-    if (mounted) widget.onDone();
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await widget.state.completePermissionFlow();
+    } catch (_) {
+      // Never trap the user on this screen.
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+        widget.onDone();
+      }
+    }
   }
 
   @override
@@ -79,15 +114,48 @@ class _PermissionFlowScreenState extends State<PermissionFlowScreen> {
                   title: Text(p.label),
                   subtitle: Text(_results[p]?.label ?? p.why),
                 ),
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+              if (_asked && _anyDenied) ...[
+                const SizedBox(height: 12),
+                const Text(
+                  'Some permissions are off. Chat still works — '
+                  'without notifications, messages only alert you '
+                  'when you open the app. You can change this any '
+                  'time in Settings > Permissions or your phone '
+                  'Settings.',
+                  textAlign: TextAlign.center,
+                ),
+              ],
               const Spacer(),
-              FilledButton(
-                onPressed: _busy ? null : _allow,
-                child: Text(_busy ? 'Asking…' : 'Allow notifications & media'),
-              ),
-              TextButton(
-                onPressed: _busy ? null : _skip,
-                child: const Text('Not now'),
-              ),
+              if (_asked && _anyDenied) ...[
+                FilledButton(
+                  onPressed: _busy ? null : widget.onDone,
+                  child: const Text('Continue'),
+                ),
+                TextButton(
+                  onPressed: _busy
+                      ? null
+                      : () => widget.state.permissions.openSettings(),
+                  child: const Text('Open phone Settings'),
+                ),
+              ] else ...[
+                FilledButton(
+                  onPressed: _busy ? null : _allow,
+                  child: Text(
+                    _busy ? 'Asking…' : 'Allow notifications & media',
+                  ),
+                ),
+                TextButton(
+                  onPressed: _busy ? null : _skip,
+                  child: const Text('Not now'),
+                ),
+              ],
             ],
           ),
         ),

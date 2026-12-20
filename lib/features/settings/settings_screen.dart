@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../app/app_state.dart';
+import '../../app/app_version.dart';
+import '../../data/account_service.dart';
 import '../../data/database.dart';
 import '../../data/device_first.dart';
 import '../admin/admin_screen.dart';
@@ -73,14 +75,36 @@ class SettingsScreen extends StatelessWidget {
                     ),
                   );
                 } else {
-                  await state.signOut();
+                  try {
+                    await state.signOut();
+                    if (context.mounted) _snack(context, 'Signed out.');
+                  } catch (e) {
+                    if (context.mounted) {
+                      _snack(
+                        context,
+                        'Signed out on this phone. The server '
+                        'session may still be active — sign out '
+                        'other devices after signing in again.',
+                      );
+                    }
+                  }
                 }
               },
             ),
             if (state.accountUsername != null) ...[
               ListTile(
                 leading: const Icon(Icons.password),
-                title: const Text('Change password'),
+                title: Text(
+                  state.hasPassword == false
+                      ? 'Set a password'
+                      : 'Change password',
+                ),
+                subtitle: state.hasPassword == false
+                    ? const Text(
+                        'Google-only account: add a password + '
+                        'recovery code as a backup sign-in.',
+                      )
+                    : null,
                 onTap: () => _changePassword(context),
               ),
               ListTile(
@@ -124,8 +148,8 @@ class SettingsScreen extends StatelessWidget {
                 leading: const Icon(Icons.delete_outline),
                 title: const Text('Delete account'),
                 subtitle: const Text(
-                  'Deletes the server account + encrypted backup. '
-                  'Chats on this phone stay.',
+                  '7-day grace period, password required. Chats '
+                  'on this phone stay.',
                 ),
                 onTap: () => _deleteAccount(context),
               ),
@@ -185,8 +209,9 @@ class SettingsScreen extends StatelessWidget {
               leading: Image.asset('assets/logo.png', width: 40, height: 40),
               title: Text(state.strings.about),
               subtitle: const Text(
-                'Version 1.0.4 · Unlimited messages. Chats stay on '
-                'your phone, unlimited, until you delete them.',
+                '${AppVersion.label} · Unlimited messages. Chats '
+                'stay on your phone, unlimited, until you delete '
+                'them.',
               ),
               onTap: () => _about(context),
             ),
@@ -214,8 +239,8 @@ class SettingsScreen extends StatelessWidget {
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
             ),
             const Text(
-              'Version 1.0.3\nUnlimited, encrypted group chat. '
-              'Your chats live on your phone.',
+              '${AppVersion.label}\nUnlimited, encrypted group '
+              'chat. Your chats live on your phone.',
               textAlign: TextAlign.center,
             ),
           ],
@@ -245,18 +270,36 @@ class SettingsScreen extends StatelessWidget {
               maxLength: 30,
               decoration: const InputDecoration(labelText: 'Display name'),
             ),
-            TextField(
-              controller: username,
-              autocorrect: false,
-              decoration: InputDecoration(
-                labelText: '@username (unique)',
-                prefixText: '@',
-                helperText: switch (state.usernameStatus) {
-                  'saved' => 'Saved — you do not need to enter it again.',
-                  'pending' => 'Saved on this phone — claiming when online.',
-                  'taken' => 'Taken — pick another name.',
-                  _ => 'Saved on this phone as soon as you tap Save.',
+            StatefulBuilder(
+              builder: (context, setLocal) => TextField(
+                controller: username,
+                autocorrect: false,
+                onChanged: (value) {
+                  // Draft persists as typed, even when invalid.
+                  state.saveUsernameDraft(value);
+                  setLocal(() {});
                 },
+                decoration: InputDecoration(
+                  labelText: '@username (unique)',
+                  prefixText: '@',
+                  errorText:
+                      username.text.trim().isNotEmpty &&
+                          Usernames.validate(username.text) != null
+                      ? '3–20 chars: lowercase letters, digits, '
+                            'dots, underscores.'
+                      : null,
+                  helperText: state.usernameClaiming
+                      ? 'Claiming…'
+                      : switch (state.usernameStatus) {
+                          'saved' =>
+                            'Saved — you do not need to enter it again.',
+                          'pending' =>
+                            'Saved on this phone — claiming when online.',
+                          'taken' => 'Taken — pick another name.',
+                          'invalid' => 'Saved as a draft — fix it to claim it.',
+                          _ => 'Saved on this phone as soon as you type.',
+                        },
+                ),
               ),
             ),
             ListTile(
@@ -327,7 +370,16 @@ class SettingsScreen extends StatelessWidget {
       ),
     );
     if (save != true || !context.mounted) return;
-    if (name.text.trim().isNotEmpty) await state.setDisplayName(name.text);
+    if (name.text.trim().isNotEmpty) {
+      try {
+        await state.setDisplayName(name.text);
+      } catch (e) {
+        if (context.mounted) {
+          _snack(context, '$e'.replaceFirst('Invalid argument(s): ', ''));
+        }
+        return;
+      }
+    }
     final wanted = username.text.trim();
     if (wanted.isNotEmpty && wanted != (state.profile.username ?? '')) {
       try {
@@ -337,7 +389,12 @@ class SettingsScreen extends StatelessWidget {
         }
       } catch (e) {
         if (context.mounted) {
-          _snack(context, e.toString().replaceFirst('Bad state: ', ''));
+          _snack(
+            context,
+            '$e'
+                .replaceFirst('Bad state: ', '')
+                .replaceFirst('Invalid argument(s): ', ''),
+          );
         }
       }
     }
@@ -381,10 +438,43 @@ class SettingsScreen extends StatelessWidget {
     );
     if (save != true || !context.mounted) return;
     try {
-      await state.changeAccountPassword(current.text, next.text);
-      if (context.mounted) _snack(context, 'Password changed.');
+      final recoveryCode = await state.changeAccountPassword(
+        current.text,
+        next.text,
+      );
+      current.clear();
+      next.clear();
+      if (!context.mounted) return;
+      if (recoveryCode != null) {
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) => AlertDialog(
+            title: const Text('Your recovery code'),
+            content: SelectableText(
+              '$recoveryCode\n\nSave it somewhere safe. It is '
+              'shown once and opens your encrypted backup.',
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('I saved it'),
+              ),
+            ],
+          ),
+        );
+      } else {
+        _snack(context, 'Password changed.');
+      }
     } catch (e) {
-      if (context.mounted) _snack(context, '$e');
+      if (context.mounted) {
+        _snack(
+          context,
+          '$e'
+              .replaceFirst('Bad state: ', '')
+              .replaceFirst('Invalid argument(s): ', ''),
+        );
+      }
     }
   }
 
@@ -415,13 +505,27 @@ class SettingsScreen extends StatelessWidget {
   }
 
   Future<void> _deleteAccount(BuildContext context) async {
+    final password = TextEditingController();
     final sure = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Delete account?'),
-        content: const Text(
-          'The server account and its encrypted backup are deleted. '
-          'Chats and identity on this phone stay.',
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Deletion starts a 7-day grace period: sign in '
+              'within 7 days to cancel. After that the server '
+              'account and encrypted backup are removed. Chats '
+              'and identity on this phone stay.',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: password,
+              obscureText: true,
+              decoration: const InputDecoration(labelText: 'Password'),
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -437,10 +541,20 @@ class SettingsScreen extends StatelessWidget {
     );
     if (sure != true || !context.mounted) return;
     try {
-      await state.deleteAccount();
-      if (context.mounted) _snack(context, 'Account deleted.');
+      await state.deleteAccount(password.text);
+      password.clear();
+      if (context.mounted) {
+        _snack(context, 'Deletion scheduled. Sign in within 7 days to cancel.');
+      }
     } catch (e) {
-      if (context.mounted) _snack(context, '$e');
+      if (context.mounted) {
+        _snack(
+          context,
+          '$e'
+              .replaceFirst('Bad state: ', '')
+              .replaceFirst('Invalid argument(s): ', ''),
+        );
+      }
     }
   }
 }

@@ -7,6 +7,7 @@ import '../chat/chat_screen.dart';
 import '../group/group_avatar.dart';
 import '../privacy/lock_screen.dart';
 import '../privacy/report_dialog.dart';
+import '../auth/onboarding_screen.dart';
 import '../search/search_screen.dart';
 import '../status/status_screen.dart';
 import '../../core/theme.dart';
@@ -244,6 +245,39 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
         ),
+        if (state.showIdentityBanner)
+          MaterialBanner(
+            content: const Text(
+              'Set up your ID so friends can find you by '
+              '@username or code.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => SetupIdScreen(
+                      state: state,
+                      onDone: () => Navigator.of(context).pop(),
+                    ),
+                  ),
+                ),
+                child: const Text('Set up ID'),
+              ),
+            ],
+          ),
+        if (state.notificationsDenied)
+          MaterialBanner(
+            content: const Text(
+              'Notifications are off — messages only alert you '
+              'when you open the app.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => state.permissions.openSettings(),
+                child: const Text('Allow'),
+              ),
+            ],
+          ),
         ListTile(
           dense: true,
           leading: const CircleAvatar(
@@ -387,6 +421,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         subtitle: Text(
                           chat.left
                               ? 'You left this group'
+                              : chat.joinState == 'checking'
+                              ? 'Checking this group… messaging locked'
                               : chat.joinState == 'waiting'
                               ? strings.waitingApproval
                               : chat.joinState == 'full'

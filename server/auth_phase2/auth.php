@@ -325,14 +325,39 @@ function xg_auth2_config() {
     return is_array($cfg) ? $cfg : array();
 }
 
+/* Placeholder config values must fail closed, never operate:
+   a copied example config is not a configured server. */
+function xg_auth2_is_placeholder($v) {
+    if (!is_string($v) || trim($v) === '') return true;
+    $lower = strtolower(trim($v));
+    foreach (array('replace', 'placeholder', 'example.com',
+                   'change-me', 'changeme', 'your-', 'todo',
+                   'x-group-auth2-unconfigured') as $needle) {
+        if (strpos($lower, $needle) !== false) return true;
+    }
+    return false;
+}
+
+/* HMAC secret or null. Callers must fail closed on null —
+   there is no fallback secret (a known fallback would make
+   OTP/lockout/CSRF hashes forgeable). */
 function xg_auth2_secret() {
     $cfg = xg_auth2_config();
     foreach (array('auth_hmac_secret', 'rate_hmac_secret', 'cron_secret') as $k) {
-        if (!empty($cfg[$k]) && is_string($cfg[$k]) && strlen($cfg[$k]) >= 16) {
+        if (!empty($cfg[$k]) && is_string($cfg[$k])
+            && strlen($cfg[$k]) >= 32
+            && !xg_auth2_is_placeholder($cfg[$k])) {
             return $cfg[$k];
         }
     }
-    return 'x-group-auth2-unconfigured-secret';
+    return null;
+}
+
+function xg_auth2_smtp_configured() {
+    $cfg = xg_auth2_config();
+    return !xg_auth2_is_placeholder($cfg['smtp_host'] ?? null)
+        && !xg_auth2_is_placeholder($cfg['smtp_user'] ?? null)
+        && !xg_auth2_is_placeholder($cfg['smtp_pass'] ?? null);
 }
 
 function xg_auth2_google_audiences() {
@@ -340,7 +365,10 @@ function xg_auth2_google_audiences() {
     $out = array();
     foreach (array('google_web_client_id', 'google_android_client_id',
                    'google_ios_client_id') as $k) {
-        if (!empty($cfg[$k]) && is_string($cfg[$k])) $out[] = trim($cfg[$k]);
+        if (!empty($cfg[$k]) && is_string($cfg[$k])
+            && !xg_auth2_is_placeholder($cfg[$k])) {
+            $out[] = trim($cfg[$k]);
+        }
     }
     return $out;
 }
@@ -502,12 +530,15 @@ function xg_auth2_ensure_schema($pdo) {
    is unconfigured the row stays 'queued' for the cron/admin —
    mail is never silently dropped, and bodies (which may contain
    a one-time code/link) are deleted from the queue after send. */
-function xg_auth2_queue_email($pdo, $to, $subject, $body, $kind = 'auth') {
+function xg_auth2_queue_email($pdo, $to, $subject, $body, $kind = 'auth',
+                              $sendNow = true) {
     $st = $pdo->prepare('INSERT INTO email_outbox (to_email, subject, body, kind)
         VALUES (?, ?, ?, ?)');
     $st->execute(array($to, substr($subject, 0, 200), $body, $kind));
     $id = (int)$pdo->lastInsertId();
-    xg_auth2_send_queued($pdo, $id);
+    /* Anti-enumeration routes pass $sendNow=false: queue only,
+       cron sends — response timing must not reveal existence. */
+    if ($sendNow) xg_auth2_send_queued($pdo, $id);
     return $id;
 }
 
@@ -518,8 +549,7 @@ function xg_auth2_smtp_send($to, $subject, $body) {
     $pass = $cfg['smtp_pass'] ?? '';
     $from = $cfg['smtp_from'] ?? $user;
     $port = isset($cfg['smtp_port']) ? (int)$cfg['smtp_port'] : 465;
-    if (!is_string($host) || $host === '' || !is_string($user) || $user === ''
-        || !is_string($pass) || $pass === '') {
+    if (!xg_auth2_smtp_configured()) {
         return array(false, 'smtp_not_configured');
     }
     $scheme = ($port === 465) ? 'ssl' : 'tcp';
@@ -665,7 +695,8 @@ function xg_auth2_mint_session($pdo, $account, $body, $familyId = null) {
         : '';
     $pubkey = isset($body['pubkey']) && is_string($body['pubkey'])
         && preg_match('/^[0-9a-f]{64}$/', $body['pubkey']) ? $body['pubkey'] : null;
-    $ipHash = hash_hmac('sha256', 'ip:' . xg_client_ip(), xg_auth2_secret());
+    $ipHash = hash_hmac('sha256', 'ip:' . xg_client_ip(),
+        (string)xg_auth2_secret());
     $st = $pdo->prepare('INSERT INTO account_tokens
         (account_id, token_hash, device_id, pubkey, expires_at)
         VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND))');
@@ -722,7 +753,12 @@ function xg_auth2_current_account($pdo, $body = null) {
         WHERE t.token_hash = ? AND t.expires_at > NOW() LIMIT 1');
     $st->execute(array(xg_auth2_token_hash($token)));
     $row = $st->fetch();
-    return $row ? $row : null;
+    if (!$row) return null;
+    /* A deactivated account's tokens are dead. deletion_pending
+       keeps a narrow path (cancel/logout handled by routes
+       checking status); refresh already refuses both. */
+    if (($row['status'] ?? 'active') === 'deactivated') return null;
+    return $row;
 }
 
 function xg_auth2_require_account($pdo, $body = null) {
@@ -752,22 +788,63 @@ function xg_auth2_revoke_family($pdo, $familyId) {
     $st->execute(array($familyId));
 }
 
+/* Revoke every session + access token for an account,
+   including legacy tokens (same account_tokens table),
+   optionally sparing the current access hash. */
+function xg_auth2_revoke_all($pdo, $accountId, $exceptAccessHash = null) {
+    $st = $pdo->prepare('SELECT access_hash FROM auth_sessions
+        WHERE account_id = ? AND revoked_at IS NULL');
+    $st->execute(array((int)$accountId));
+    foreach ($st->fetchAll() as $r) {
+        if ($exceptAccessHash !== null
+            && hash_equals((string)$r['access_hash'],
+                           (string)$exceptAccessHash)) {
+            continue;
+        }
+        xg_auth2_revoke_access($pdo, $r['access_hash']);
+    }
+    if ($exceptAccessHash !== null) {
+        $up = $pdo->prepare('UPDATE auth_sessions SET revoked_at = NOW()
+            WHERE account_id = ? AND revoked_at IS NULL
+            AND access_hash <> ?');
+        $up->execute(array((int)$accountId, $exceptAccessHash));
+        $del = $pdo->prepare('DELETE FROM account_tokens
+            WHERE account_id = ? AND token_hash <> ?');
+        $del->execute(array((int)$accountId, $exceptAccessHash));
+    } else {
+        $up = $pdo->prepare('UPDATE auth_sessions SET revoked_at = NOW()
+            WHERE account_id = ? AND revoked_at IS NULL');
+        $up->execute(array((int)$accountId));
+        $del = $pdo->prepare('DELETE FROM account_tokens
+            WHERE account_id = ?');
+        $del->execute(array((int)$accountId));
+    }
+}
+
 /* ---------- lockout ---------- */
 
-function xg_auth2_lockout_keys($identifier) {
+/* Keys: account id (when known — identifier rotation cannot
+   dodge it), identifier, and IP+identifier. HMAC-hashed. */
+function xg_auth2_lockout_keys($identifier, $accountId = null) {
+    $secret = (string)xg_auth2_secret();
     $id = strtolower(trim((string)$identifier));
-    return array(
-        hash_hmac('sha256', 'login:' . $id, xg_auth2_secret()),
-        hash_hmac('sha256', 'login:' . $id . ':' . xg_client_ip(),
-            xg_auth2_secret()),
+    $keys = array(
+        hash_hmac('sha256', 'login:' . $id, $secret),
+        hash_hmac('sha256', 'login:' . $id . ':' . xg_client_ip(), $secret),
     );
+    if ($accountId) {
+        $keys[] = hash_hmac('sha256', 'login-account:' . (int)$accountId,
+            $secret);
+    }
+    return $keys;
 }
 
 /* Seconds remaining, 0 when not locked. */
-function xg_auth2_locked_for($pdo, $identifier) {
-    $keys = xg_auth2_lockout_keys($identifier);
+function xg_auth2_locked_for($pdo, $identifier, $accountId = null) {
+    $keys = xg_auth2_lockout_keys($identifier, $accountId);
+    $marks = implode(',', array_fill(0, count($keys), '?'));
     $st = $pdo->prepare('SELECT locked_until FROM auth_login_attempts
-        WHERE k IN (?, ?)');
+        WHERE k IN (' . $marks . ')');
     $st->execute($keys);
     $until = 0;
     foreach ($st->fetchAll() as $r) {
@@ -776,27 +853,45 @@ function xg_auth2_locked_for($pdo, $identifier) {
     return max(0, $until - time());
 }
 
-function xg_auth2_record_login_fail($pdo, $identifier) {
-    foreach (xg_auth2_lockout_keys($identifier) as $k) {
-        $st = $pdo->prepare('SELECT fails FROM auth_login_attempts
-            WHERE k = ? LIMIT 1');
-        $st->execute(array($k));
-        $row = $st->fetch();
-        list($fails, $lockedUntil) = xg_auth2_lockout_after_fail(
-            $row ? (int)$row['fails'] : 0, time());
+/* Atomic increment with 1-hour decay: concurrent failures
+   cannot lose counts, and old failures stop counting. */
+function xg_auth2_record_login_fail($pdo, $identifier, $accountId = null) {
+    $now = time();
+    $decayBefore = $now - 3600;
+    foreach (xg_auth2_lockout_keys($identifier, $accountId) as $k) {
         $st = $pdo->prepare('INSERT INTO auth_login_attempts
-            (k, fails, locked_until, updated_at) VALUES (?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE fails = VALUES(fails),
-            locked_until = VALUES(locked_until),
-            updated_at = VALUES(updated_at)');
-        $st->execute(array($k, $fails, $lockedUntil, time()));
+            (k, fails, locked_until, updated_at) VALUES (?, 1, 0, ?)
+            ON DUPLICATE KEY UPDATE
+            locked_until = IF(
+                IF(updated_at < ?, 1, fails + 1) >= ?, ?,
+                IF(locked_until > ?, locked_until, 0)),
+            fails = IF(updated_at < ?, 1, fails + 1),
+            updated_at = ?');
+        $st->execute(array($k, $now, $decayBefore,
+            XG_AUTH2_LOCKOUT_FAILS, $now + XG_AUTH2_LOCKOUT_SECONDS,
+            $now, $decayBefore, $now));
     }
 }
 
-function xg_auth2_clear_login_fails($pdo, $identifier) {
-    $keys = xg_auth2_lockout_keys($identifier);
-    $st = $pdo->prepare('DELETE FROM auth_login_attempts WHERE k IN (?, ?)');
+function xg_auth2_clear_login_fails($pdo, $identifier, $accountId = null) {
+    $keys = xg_auth2_lockout_keys($identifier, $accountId);
+    $marks = implode(',', array_fill(0, count($keys), '?'));
+    $st = $pdo->prepare('DELETE FROM auth_login_attempts
+        WHERE k IN (' . $marks . ')');
     $st->execute($keys);
+}
+
+/* Clear by account alone (password reset/change): every
+   identifier spelling that pointed at this account is moot
+   once the credential rotated. */
+function xg_auth2_clear_account_lockout($pdo, $account) {
+    if (!$account) return;
+    xg_auth2_clear_login_fails($pdo, $account['username'] ?? '',
+        $account['id'] ?? null);
+    if (!empty($account['email'])) {
+        xg_auth2_clear_login_fails($pdo, $account['email'],
+            $account['id'] ?? null);
+    }
 }
 
 /* ---------- email tokens (verify / reset / change) ---------- */
@@ -804,8 +899,20 @@ function xg_auth2_clear_login_fails($pdo, $identifier) {
 /* Creates token+OTP, queues the email. Returns false when the
    60 s resend cooldown applies (caller still answers generically
    for anti-enumeration routes). */
+function xg_auth2_email_code_cooldown($pdo, $accountId, $purpose) {
+    $st = $pdo->prepare('SELECT created_at FROM auth_email_tokens
+        WHERE account_id = ? AND purpose = ? AND used_at IS NULL
+        ORDER BY id DESC LIMIT 1');
+    $st->execute(array((int)$accountId, $purpose));
+    $row = $st->fetch();
+    if (!$row) return 0;
+    $left = strtotime($row['created_at'])
+        + XG_AUTH2_RESEND_COOLDOWN - time();
+    return $left > 0 ? $left : 0;
+}
+
 function xg_auth2_send_email_code($pdo, $account, $purpose, $toEmail,
-                                  $subject, $intro) {
+                                  $subject, $intro, $queueOnly = false) {
     $st = $pdo->prepare('SELECT created_at FROM auth_email_tokens
         WHERE account_id = ? AND purpose = ? AND used_at IS NULL
         ORDER BY id DESC LIMIT 1');
@@ -825,7 +932,8 @@ function xg_auth2_send_email_code($pdo, $account, $purpose, $toEmail,
         VALUES (?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND))');
     $st->execute(array((int)$account['id'], $purpose, $toEmail,
         xg_auth2_token_hash($token),
-        xg_auth2_otp_hash($otp, $account['id'], $purpose, xg_auth2_secret()),
+        xg_auth2_otp_hash($otp, $account['id'], $purpose,
+            (string)xg_auth2_secret()),
         $ttl));
     $cfg = xg_auth2_config();
     $base = !empty($cfg['app_base_url']) && is_string($cfg['app_base_url'])
@@ -835,7 +943,8 @@ function xg_auth2_send_email_code($pdo, $account, $purpose, $toEmail,
         . "\nOr open this link: " . $link
         . "\n\nThe code and link expire in 15 minutes. "
         . "If you did not request this, ignore this email.\n\n— X Group";
-    xg_auth2_queue_email($pdo, $toEmail, $subject, $body, $purpose);
+    xg_auth2_queue_email($pdo, $toEmail, $subject, $body, $purpose,
+        !$queueOnly);
     return true;
 }
 
@@ -851,29 +960,44 @@ function xg_auth2_consume_email_code($pdo, $purpose, $token, $email, $otp) {
         $row = $st->fetch();
     } elseif (is_string($email) && is_string($otp)
               && preg_match('/^[0-9]{6}$/', trim($otp))) {
+        /* change_email: the code must have been sent to the
+           exact pending address — an old-address code or a
+           verify/reset code never confirms a change. */
+        $match = $purpose === 'change_email'
+            ? 't.email = ?'
+            : '(t.email = ? OR a.email = ? OR a.pending_email = ?)';
         $st = $pdo->prepare('SELECT t.* FROM auth_email_tokens t
             JOIN accounts a ON a.id = t.account_id
             WHERE t.purpose = ? AND t.used_at IS NULL
             AND t.expires_at > NOW()
-            AND (t.email = ? OR a.email = ? OR a.pending_email = ?)
+            AND ' . $match . '
             ORDER BY t.id DESC LIMIT 1');
         $e = xg_auth2_normalize_email($email);
-        $st->execute(array($purpose, $e, $e, $e));
+        $st->execute($purpose === 'change_email'
+            ? array($purpose, $e)
+            : array($purpose, $e, $e, $e));
         $candidate = $st->fetch();
         if ($candidate) {
-            if ((int)$candidate['attempts'] >= 5) {
-                $up = $pdo->prepare('UPDATE auth_email_tokens
+            /* Atomic attempt claim: parallel guesses share the
+               same 5-try budget, none slip past the cap. */
+            $up = $pdo->prepare('UPDATE auth_email_tokens
+                SET attempts = attempts + 1
+                WHERE id = ? AND used_at IS NULL AND attempts < 5');
+            $up->execute(array($candidate['id']));
+            if ($up->rowCount() !== 1) {
+                $burn = $pdo->prepare('UPDATE auth_email_tokens
                     SET used_at = NOW() WHERE id = ?');
-                $up->execute(array($candidate['id']));
+                $burn->execute(array($candidate['id']));
             } else {
                 $expected = xg_auth2_otp_hash(trim($otp),
-                    $candidate['account_id'], $purpose, xg_auth2_secret());
+                    $candidate['account_id'], $purpose,
+                    (string)xg_auth2_secret());
                 if (hash_equals((string)$candidate['otp_hash'], $expected)) {
                     $row = $candidate;
-                } else {
-                    $up = $pdo->prepare('UPDATE auth_email_tokens
-                        SET attempts = attempts + 1 WHERE id = ?');
-                    $up->execute(array($candidate['id']));
+                } elseif ((int)$candidate['attempts'] + 1 >= 5) {
+                    $burn = $pdo->prepare('UPDATE auth_email_tokens
+                        SET used_at = NOW() WHERE id = ?');
+                    $burn->execute(array($candidate['id']));
                 }
             }
         }
@@ -893,7 +1017,8 @@ function xg_auth2_consume_email_code($pdo, $purpose, $token, $email, $otp) {
 function xg_auth2_wrap_master_key() {
     $cfg = xg_auth2_config();
     $raw = $cfg['auth_wrap_master_key'] ?? '';
-    if (!is_string($raw) || $raw === '') return null;
+    if (!is_string($raw) || $raw === ''
+        || xg_auth2_is_placeholder($raw)) return null;
     $key = base64_decode($raw, true);
     return ($key !== false && strlen($key) === 32) ? $key : null;
 }
@@ -933,6 +1058,16 @@ function xg_auth2_rate($key, $limit, $window) {
     if (!xg_rate_limit('auth2:' . $key . ':' . xg_client_ip(), $limit, $window)) {
         xg_error(429, 'rate_limited',
             'Too many requests. Wait a minute and try again.');
+    }
+}
+
+/* Per-account rate limit for password-reauth routes, on top
+   of the per-IP route limit. */
+function xg_auth2_reauth_rate($account, $action, $limit = 10) {
+    if (!xg_rate_limit('auth2:reauth:' . $action . ':'
+            . (int)$account['id'], $limit, 3600)) {
+        xg_error(429, 'rate_limited',
+            'Too many attempts. Wait a while and try again.');
     }
 }
 
@@ -978,10 +1113,17 @@ function xg_auth2_handle($method, $parts) {
     }
     $route = $isSupport ? 'bug-report' : (string)$seg(2);
     $sub = $seg(3);
+    /* Fail closed on missing/placeholder HMAC secret: OTP,
+       lockout and CSRF hashes would otherwise be forgeable.
+       Health stays up so deployment can diagnose. */
+    if ($route !== 'health' && xg_auth2_secret() === null) {
+        xg_error(500, 'auth_unavailable',
+            'Sign-in is not configured on the server yet.');
+    }
 
     /* GET /auth/v2/csrf — web double-submit token. */
     if ($method === 'GET' && $route === 'csrf') {
-        $token = xg_auth2_csrf_token(xg_auth2_secret());
+        $token = xg_auth2_csrf_token((string)xg_auth2_secret());
         header('Set-Cookie: xg_csrf=' . $token
             . '; Path=/api; Secure; SameSite=Lax; Max-Age=86400');
         xg_json(array('ok' => true, 'csrfToken' => $token));
@@ -993,7 +1135,8 @@ function xg_auth2_handle($method, $parts) {
         xg_json(array(
             'ok' => true,
             'google' => count(xg_auth2_google_audiences()) > 0,
-            'smtp' => !empty($cfg['smtp_host']) && !empty($cfg['smtp_user']),
+            'smtp' => xg_auth2_smtp_configured(),
+            'secretConfigured' => xg_auth2_secret() !== null,
             'argon2id' => defined('PASSWORD_ARGON2ID'),
             'googleWrap' => xg_auth2_wrap_master_key() !== null,
         ));
@@ -1071,6 +1214,15 @@ function xg_auth2_handle($method, $parts) {
             xg_error(409, 'email_taken',
                 'An account already uses that email. Try signing in instead.');
         }
+        /* A live 30-day alias reserves the old handle. */
+        $st = $pdo->prepare('SELECT 1 FROM username_aliases
+            WHERE alias = ? AND expires_at > NOW() LIMIT 1');
+        $st->execute(array($username));
+        if ($st->fetch()) {
+            xg_json(array('ok' => false, 'error' => 'username_taken',
+                'message' => 'That username is taken. Try one of the suggestions.',
+                'suggestions' => xg_auth2_username_suggestions($username)), 409);
+        }
         $recoveryHash = null;
         if (!empty($body['recoveryCode']) && is_string($body['recoveryCode'])) {
             $norm = strtoupper(preg_replace('/[^A-Za-z0-9]/', '',
@@ -1095,11 +1247,16 @@ function xg_auth2_handle($method, $parts) {
         if (!empty($body['bundle'])) {
             xg_auth2_bundle_write($pdo, $account['id'], $body['bundle']);
         }
-        xg_auth2_send_email_code($pdo, $account, 'verify', $email,
+        $queued = xg_auth2_send_email_code($pdo, $account, 'verify', $email,
             'Verify your X Group email',
             'Welcome to X Group, @' . $username . '. Verify your email:');
         $session = xg_auth2_mint_session($pdo, $account, $body);
-        xg_json(xg_auth2_session_response($pdo, $account, $session), 201);
+        /* Honest: only claim sent when SMTP is configured and
+           the code was queued; otherwise it waits in the queue. */
+        xg_json(xg_auth2_session_response($pdo, $account, $session, array(
+            'verificationSent' => $queued && xg_auth2_smtp_configured(),
+            'verificationQueued' => $queued,
+        )), 201);
     }
 
     /* POST /auth/v2/login — username OR email + password.
@@ -1111,12 +1268,6 @@ function xg_auth2_handle($method, $parts) {
         if ($identifier === '' || $password === '') {
             xg_error(400, 'invalid_credentials',
                 'Enter your username or email and password.');
-        }
-        $lockedFor = xg_auth2_locked_for($pdo, $identifier);
-        if ($lockedFor > 0) {
-            xg_json(array('ok' => false, 'error' => 'locked',
-                'message' => 'Too many tries. Please wait for the countdown, then try again.',
-                'retryAfterSec' => $lockedFor), 429);
         }
         $account = null;
         if (strpos($identifier, '@') !== false) {
@@ -1137,14 +1288,23 @@ function xg_auth2_handle($method, $parts) {
                 $account = $st->fetch();
             }
         }
+        /* Account-keyed lockout: rotating identifier spellings
+           (username/email/alias) cannot dodge the counter. */
+        $accountId = $account ? (int)$account['id'] : null;
+        $lockedFor = xg_auth2_locked_for($pdo, $identifier, $accountId);
+        if ($lockedFor > 0) {
+            xg_json(array('ok' => false, 'error' => 'locked',
+                'message' => 'Too many tries. Please wait for the countdown, then try again.',
+                'retryAfterSec' => $lockedFor), 429);
+        }
         $hash = ($account && !empty($account['password_hash']))
             ? $account['password_hash']
             : '$2y$12$usesomesillystringforeaBcDeFgHiJkLmNoPqRsTuVwXyZ01234';
         $ok = false;
         try { $ok = password_verify($password, $hash); } catch (Throwable $e) {}
         if (!$account || empty($account['password_hash']) || !$ok) {
-            xg_auth2_record_login_fail($pdo, $identifier);
-            $lockedFor = xg_auth2_locked_for($pdo, $identifier);
+            xg_auth2_record_login_fail($pdo, $identifier, $accountId);
+            $lockedFor = xg_auth2_locked_for($pdo, $identifier, $accountId);
             if ($lockedFor > 0) {
                 xg_json(array('ok' => false, 'error' => 'locked',
                     'message' => 'Too many tries. Please wait for the countdown, then try again.',
@@ -1153,7 +1313,8 @@ function xg_auth2_handle($method, $parts) {
             xg_error(401, 'invalid_credentials',
                 'That username/email or password is not right. Check both and try again.');
         }
-        xg_auth2_clear_login_fails($pdo, $identifier);
+        xg_auth2_clear_account_lockout($pdo, $account);
+        xg_auth2_clear_login_fails($pdo, $identifier, $accountId);
         if (xg_auth2_password_needs_rehash($account['password_hash'])) {
             $st = $pdo->prepare('UPDATE accounts SET password_hash = ?
                 WHERE id = ?');
@@ -1179,8 +1340,14 @@ function xg_auth2_handle($method, $parts) {
                 'Google sign-in is not set up yet. Use username/email.');
         }
         $jwks = xg_auth2_google_jwks();
+        $idToken = (string)($body['idToken'] ?? '');
+        /* Unknown kid (key rotation): force one JWKS refetch. */
+        if ($jwks !== null && !xg_auth2_jwks_has_kid($jwks, $idToken)) {
+            $fresh = xg_auth2_google_jwks(true);
+            if ($fresh !== null) $jwks = $fresh;
+        }
         $claims = $jwks === null ? null : xg_auth2_verify_google_id_token(
-            (string)($body['idToken'] ?? ''), $jwks, $audiences);
+            $idToken, $jwks, $audiences);
         if ($claims === null) {
             xg_error(401, 'google_invalid',
                 'Google could not confirm that sign-in. Try again, or use username/email.');
@@ -1193,10 +1360,19 @@ function xg_auth2_handle($method, $parts) {
         if (!$account && $email !== '' && !empty($claims['_email_verified'])) {
             $st = $pdo->prepare('SELECT * FROM accounts WHERE email = ? LIMIT 1');
             $st->execute(array($email));
-            $account = $st->fetch();
-            if ($account) {
-                $up = $pdo->prepare('UPDATE accounts SET google_sub = ?,
-                    email_verified_at = COALESCE(email_verified_at, NOW())
+            $byEmail = $st->fetch();
+            if ($byEmail && empty($byEmail['email_verified_at'])) {
+                /* Never auto-link to an unverified-email account:
+                   whoever registered that email first has not
+                   proven they own it. Password sign-in first. */
+                xg_error(409, 'google_link_required',
+                    'An account with this email exists but its email '
+                    . 'is not verified. Sign in with your password '
+                    . 'and verify your email, then use Google.');
+            }
+            if ($byEmail) {
+                $account = $byEmail;
+                $up = $pdo->prepare('UPDATE accounts SET google_sub = ?
                     WHERE id = ?');
                 $up->execute(array($sub, $account['id']));
                 $account = xg_auth2_account_by_id($pdo, $account['id']);
@@ -1222,7 +1398,14 @@ function xg_auth2_handle($method, $parts) {
             }
             $st = $pdo->prepare('SELECT 1 FROM accounts WHERE username = ? LIMIT 1');
             $st->execute(array($username));
-            if ($st->fetch()) {
+            $taken = (bool)$st->fetch();
+            if (!$taken) {
+                $st = $pdo->prepare('SELECT 1 FROM username_aliases
+                    WHERE alias = ? AND expires_at > NOW() LIMIT 1');
+                $st->execute(array($username));
+                $taken = (bool)$st->fetch();
+            }
+            if ($taken) {
                 xg_json(array('ok' => false, 'error' => 'username_taken',
                     'message' => 'That username is taken. Try one of the suggestions.',
                     'suggestions' => xg_auth2_username_suggestions($username)), 409);
@@ -1273,7 +1456,12 @@ function xg_auth2_handle($method, $parts) {
                 'Your session expired. Please sign in again.');
         }
         $account = xg_auth2_account_by_id($pdo, $row['account_id']);
-        if (!$account) {
+        if (!$account
+            || (($account['status'] ?? 'active') !== 'active')) {
+            /* Deactivated / deletion-pending accounts cannot
+               refresh back to life; password sign-in is the
+               documented reactivation path. */
+            xg_auth2_revoke_family($pdo, $row['family_id']);
             xg_error(401, 'session_expired',
                 'Your session expired. Please sign in again.');
         }
@@ -1357,17 +1545,9 @@ function xg_auth2_handle($method, $parts) {
                 xg_auth2_revoke_access($pdo, $row['access_hash']);
             }
         } else {
-            $st = $pdo->prepare('SELECT access_hash FROM auth_sessions
-                WHERE account_id = ? AND revoked_at IS NULL
-                AND access_hash <> ?');
-            $st->execute(array((int)$account['id'], $account['_access_hash']));
-            foreach ($st->fetchAll() as $r) {
-                xg_auth2_revoke_access($pdo, $r['access_hash']);
-            }
-            $up = $pdo->prepare('UPDATE auth_sessions SET revoked_at = NOW()
-                WHERE account_id = ? AND revoked_at IS NULL
-                AND access_hash <> ?');
-            $up->execute(array((int)$account['id'], $account['_access_hash']));
+            /* Includes legacy account_tokens. */
+            xg_auth2_revoke_all($pdo, $account['id'],
+                $account['_access_hash']);
         }
         xg_json(array('ok' => true));
     }
@@ -1406,7 +1586,7 @@ function xg_auth2_handle($method, $parts) {
             if ($account) {
                 xg_auth2_send_email_code($pdo, $account, 'verify', $email,
                     'Verify your X Group email',
-                    'Verify your X Group email:');
+                    'Verify your X Group email:', true);
             }
         }
         xg_json(array('ok' => true,
@@ -1435,7 +1615,7 @@ function xg_auth2_handle($method, $parts) {
                 'Reset your X Group password. Note: this changes '
                 . 'your password only — your encrypted backup still '
                 . 'needs your recovery code (or Google recovery) '
-                . 'to open on a new phone.');
+                . 'to open on a new phone.', true);
         }
         xg_json(array('ok' => true,
             'message' => 'If that account exists, a reset link and code are on their way. Check Spam/Promotions.'));
@@ -1453,8 +1633,24 @@ function xg_auth2_handle($method, $parts) {
             xg_error(400, 'weak_password',
                 'That password is too weak. Use 8+ characters with a mix of letters and numbers.');
         }
+        /* Step 2 may carry a username identifier instead of
+           the email (the code was emailed to the account). */
+        $resetEmail = $body['email'] ?? null;
+        if (empty($resetEmail) && !empty($body['identifier'])
+            && is_string($body['identifier'])) {
+            $ident = trim($body['identifier']);
+            if (strpos($ident, '@') !== false) {
+                $resetEmail = $ident;
+            } else {
+                $st = $pdo->prepare('SELECT email FROM accounts
+                    WHERE username = ? LIMIT 1');
+                $st->execute(array(xg_auth2_normalize_username($ident)));
+                $row = $st->fetch();
+                $resetEmail = $row ? $row['email'] : $ident;
+            }
+        }
         $account = xg_auth2_consume_email_code($pdo, 'reset',
-            $body['token'] ?? null, $body['email'] ?? null,
+            $body['token'] ?? null, $resetEmail,
             $body['code'] ?? null);
         if (!$account) {
             xg_error(400, 'otp_invalid',
@@ -1468,15 +1664,10 @@ function xg_auth2_handle($method, $parts) {
             bundle_password_stale = 1 WHERE id = ?');
         $st->execute(array(xg_auth2_password_hash($newPassword),
             (int)$account['id']));
-        $st = $pdo->prepare('SELECT access_hash FROM auth_sessions
-            WHERE account_id = ? AND revoked_at IS NULL');
-        $st->execute(array((int)$account['id']));
-        foreach ($st->fetchAll() as $r) {
-            xg_auth2_revoke_access($pdo, $r['access_hash']);
-        }
-        $up = $pdo->prepare('UPDATE auth_sessions SET revoked_at = NOW()
-            WHERE account_id = ? AND revoked_at IS NULL');
-        $up->execute(array((int)$account['id']));
+        /* Revoke everything, legacy tokens included, and
+           clear lockout — the credential just rotated. */
+        xg_auth2_revoke_all($pdo, $account['id']);
+        xg_auth2_clear_account_lockout($pdo, $account);
         $account = xg_auth2_note_signin($pdo,
             xg_auth2_account_by_id($pdo, $account['id']));
         $session = xg_auth2_mint_session($pdo, $account, $body);
@@ -1497,11 +1688,43 @@ function xg_auth2_handle($method, $parts) {
                     'Your X Group username',
                     'Your X Group username is @' . $row['username']
                     . ".\n\nIf you did not request this, ignore "
-                    . "this email.\n\n— X Group", 'forgot-username');
+                    . "this email.\n\n— X Group", 'forgot-username',
+                    false);
             }
         }
         xg_json(array('ok' => true,
             'message' => 'If an account uses that email, we have sent the username to it. Check Spam/Promotions.'));
+    }
+
+    /* GET|POST /auth/v2/bundle — opaque backup fetch/upload
+       with the access token (sync pull without re-login).
+       Uploading an envelope carrying a google wrap activates
+       a pending Google-wrap pepper (two-phase enable). */
+    if ($route === 'bundle' && $sub === null
+        && ($method === 'GET' || $method === 'POST')) {
+        $account = xg_auth2_require_account($pdo, $body);
+        if ($method === 'GET') {
+            xg_json(array('ok' => true,
+                'bundle' => xg_auth2_bundle($pdo, $account['id']),
+                'serverTime' => time()));
+        }
+        xg_auth2_rate('bundle', 120, 3600);
+        if (empty($body['bundle'])
+            || !xg_auth2_bundle_write($pdo, $account['id'],
+                                      $body['bundle'])) {
+            xg_error(400, 'bad_bundle', 'That backup could not be saved.');
+        }
+        $decoded = json_decode($body['bundle'], true);
+        $hasGoogleWrap = is_array($decoded)
+            && isset($decoded['wraps']['google'])
+            && is_array($decoded['wraps']['google']);
+        if ($hasGoogleWrap
+            && !empty($account['google_wrap_pepper_enc'])) {
+            $up = $pdo->prepare('UPDATE accounts
+                SET google_wrap_enabled = 1 WHERE id = ?');
+            $up->execute(array((int)$account['id']));
+        }
+        xg_json(array('ok' => true, 'serverTime' => time()));
     }
 
     /* POST /auth/v2/change-password — current password (or set
@@ -1510,6 +1733,7 @@ function xg_auth2_handle($method, $parts) {
     if ($method === 'POST' && $route === 'change-password') {
         xg_auth2_rate('change-password', 20, 3600);
         $account = xg_auth2_require_account($pdo, $body);
+        xg_auth2_reauth_rate($account, 'change-password');
         $current = (string)($body['currentPassword'] ?? '');
         $newPassword = (string)($body['newPassword'] ?? '');
         if (!empty($account['password_hash'])) {
@@ -1533,17 +1757,10 @@ function xg_auth2_handle($method, $parts) {
         if (!empty($body['bundle'])) {
             xg_auth2_bundle_write($pdo, $account['id'], $body['bundle']);
         }
-        $st = $pdo->prepare('SELECT access_hash FROM auth_sessions
-            WHERE account_id = ? AND revoked_at IS NULL
-            AND access_hash <> ?');
-        $st->execute(array((int)$account['id'], $account['_access_hash']));
-        foreach ($st->fetchAll() as $r) {
-            xg_auth2_revoke_access($pdo, $r['access_hash']);
-        }
-        $up = $pdo->prepare('UPDATE auth_sessions SET revoked_at = NOW()
-            WHERE account_id = ? AND revoked_at IS NULL
-            AND access_hash <> ?');
-        $up->execute(array((int)$account['id'], $account['_access_hash']));
+        /* Other sessions + legacy tokens revoked; lockout cleared. */
+        xg_auth2_revoke_all($pdo, $account['id'],
+            $account['_access_hash']);
+        xg_auth2_clear_account_lockout($pdo, $account);
         xg_json(array('ok' => true));
     }
 
@@ -1552,6 +1769,7 @@ function xg_auth2_handle($method, $parts) {
     if ($method === 'POST' && $route === 'change-email' && $sub === null) {
         xg_auth2_rate('change-email', 10, 3600);
         $account = xg_auth2_require_account($pdo, $body);
+        xg_auth2_reauth_rate($account, 'change-email');
         $newEmail = xg_auth2_normalize_email($body['newEmail'] ?? '');
         $current = (string)($body['currentPassword'] ?? '');
         if (!xg_auth2_email_valid($newEmail)) {
@@ -1574,12 +1792,26 @@ function xg_auth2_handle($method, $parts) {
             xg_error(409, 'email_taken',
                 'An account already uses that email.');
         }
+        /* Cooldown is honest here (authenticated route): no
+           fake 'code sent' while the 60 s window runs. */
+        $cooldown = xg_auth2_email_code_cooldown($pdo,
+            $account['id'], 'change_email');
+        if ($cooldown > 0) {
+            xg_json(array('ok' => false, 'error' => 'rate_limited',
+                'message' => 'Wait a minute before requesting another code.',
+                'retryAfterSec' => $cooldown), 429);
+        }
         $up = $pdo->prepare('UPDATE accounts SET pending_email = ?
             WHERE id = ?');
         $up->execute(array($newEmail, (int)$account['id']));
-        xg_auth2_send_email_code($pdo, $account, 'change_email', $newEmail,
-            'Confirm your new X Group email',
+        $sent = xg_auth2_send_email_code($pdo, $account, 'change_email',
+            $newEmail, 'Confirm your new X Group email',
             'Confirm this as your new X Group email:');
+        if (!$sent) {
+            xg_json(array('ok' => false, 'error' => 'rate_limited',
+                'message' => 'Wait a minute before requesting another code.',
+                'retryAfterSec' => XG_AUTH2_RESEND_COOLDOWN), 429);
+        }
         xg_json(array('ok' => true,
             'message' => 'Code sent to the new email. Check Spam/Promotions.'));
     }
@@ -1591,7 +1823,9 @@ function xg_auth2_handle($method, $parts) {
             $body['token'] ?? null,
             $account['pending_email'] ?? null, $body['code'] ?? null);
         if (!$found || (int)$found['id'] !== (int)$account['id']
-            || empty($account['pending_email'])) {
+            || empty($account['pending_email'])
+            || xg_auth2_normalize_email($found['_token_email'] ?? '')
+                !== xg_auth2_normalize_email($account['pending_email'])) {
             xg_error(400, 'otp_invalid',
                 'That code is not right or has expired.');
         }
@@ -1607,7 +1841,8 @@ function xg_auth2_handle($method, $parts) {
                 . "If this was not you, reset your password "
                 . "immediately.\n\n— X Group", 'security');
         }
-        xg_json(array('ok' => true, 'emailVerified' => true));
+        xg_json(array('ok' => true, 'emailVerified' => true,
+            'email' => $account['pending_email']));
     }
 
     /* POST /auth/v2/google-wrap/enable|disable — opt-in only.
@@ -1615,7 +1850,9 @@ function xg_auth2_handle($method, $parts) {
        client wraps the bundle key locally and uploads the
        rewrapped envelope. Server never sees the bundle key. */
     if ($method === 'POST' && $route === 'google-wrap') {
+        xg_auth2_rate('google-wrap', 10, 3600);
         $account = xg_auth2_require_account($pdo, $body);
+        xg_auth2_reauth_rate($account, 'google-wrap');
         if ($sub === 'enable') {
             if (empty($account['google_sub'])) {
                 xg_error(400, 'google_not_linked',
@@ -1627,11 +1864,16 @@ function xg_auth2_handle($method, $parts) {
                 xg_error(503, 'wrap_unavailable',
                     'Google recovery is not set up on the server yet.');
             }
+            /* Two-phase: pepper stored PENDING (enabled=0).
+               It activates only when the client uploads a
+               bundle carrying the google wrap (POST bundle),
+               so a half-finished enable can never release a
+               secret that opens nothing / blocks restore. */
             $st = $pdo->prepare('UPDATE accounts
-                SET google_wrap_enabled = 1,
+                SET google_wrap_enabled = 0,
                 google_wrap_pepper_enc = ? WHERE id = ?');
             $st->execute(array($enc, (int)$account['id']));
-            xg_json(array('ok' => true,
+            xg_json(array('ok' => true, 'googleWrapPending' => true,
                 'googleSecret' => $pepper . '.' . $account['google_sub']));
         }
         if ($sub === 'disable') {
@@ -1653,6 +1895,7 @@ function xg_auth2_handle($method, $parts) {
             $st->execute(array((int)$account['id']));
             xg_json(array('ok' => true));
         }
+        xg_auth2_reauth_rate($account, $route);
         $current = (string)($body['currentPassword'] ?? '');
         if (!empty($account['password_hash'])) {
             $ok = false;
@@ -1669,6 +1912,7 @@ function xg_auth2_handle($method, $parts) {
                 SET status = 'deactivated', deactivated_at = NOW()
                 WHERE id = ?");
             $st->execute(array((int)$account['id']));
+            xg_auth2_revoke_all($pdo, $account['id']);
             xg_json(array('ok' => true, 'accountStatus' => 'deactivated'));
         }
         $deleteAfter = gmdate('Y-m-d H:i:s', time() + XG_AUTH2_DELETE_GRACE);
@@ -1676,6 +1920,7 @@ function xg_auth2_handle($method, $parts) {
             SET status = 'deletion_pending', delete_after = ?
             WHERE id = ?");
         $st->execute(array($deleteAfter, (int)$account['id']));
+        xg_auth2_revoke_all($pdo, $account['id']);
         if (!empty($account['email'])) {
             xg_auth2_queue_email($pdo, $account['email'],
                 'Your X Group account is scheduled for deletion',
@@ -1842,21 +2087,55 @@ function xg_auth2_handle($method, $parts) {
     return false;
 }
 
-/* Google JWKS fetch with a short file cache in the system temp
-   dir (public keys only — safe to cache). */
-function xg_auth2_google_jwks() {
-    $cache = sys_get_temp_dir() . '/xg-google-jwks.json';
-    if (is_file($cache) && filemtime($cache) > time() - 3600) {
+/* Does this JWKS contain the token header's kid? */
+function xg_auth2_jwks_has_kid($jwks, $jwt) {
+    $parts = explode('.', (string)$jwt);
+    if (count($parts) !== 3) return false;
+    $header = json_decode((string)xg_auth2_b64url_decode($parts[0]), true);
+    $kid = is_array($header) ? ($header['kid'] ?? '') : '';
+    if ($kid === '') return false;
+    foreach (($jwks['keys'] ?? array()) as $k) {
+        if (is_array($k) && ($k['kid'] ?? '') === $kid) return true;
+    }
+    return false;
+}
+
+/* Google JWKS fetch with a PRIVATE cache: config auth_cache_dir
+   when set, else a secret-named file in the system temp dir
+   with 0600 perms (never a predictable web/temp path another
+   local user could pre-plant). $force bypasses the cache for
+   kid-rotation refetch. */
+function xg_auth2_google_jwks($force = false) {
+    $cfg = xg_auth2_config();
+    $dir = $cfg['auth_cache_dir'] ?? null;
+    if (is_string($dir) && $dir !== '' && is_dir($dir)) {
+        $cache = rtrim($dir, '/') . '/xg-google-jwks.json';
+    } else {
+        $cache = sys_get_temp_dir() . '/xg-jwks-'
+            . hash_hmac('sha256', 'jwks-cache',
+                        (string)xg_auth2_secret()) . '.json';
+    }
+    if (!$force && is_file($cache)
+        && filemtime($cache) > time() - 3600) {
         $data = json_decode((string)file_get_contents($cache), true);
         if (is_array($data) && !empty($data['keys'])) return $data;
     }
     $ctx = stream_context_create(array('http' => array('timeout' => 5)));
     $raw = @file_get_contents(
         'https://www.googleapis.com/oauth2/v3/certs', false, $ctx);
-    if ($raw === false) return null;
+    if ($raw === false) {
+        /* Stale cache beats no verification keys on a blip. */
+        if (is_file($cache)) {
+            $data = json_decode((string)file_get_contents($cache), true);
+            if (is_array($data) && !empty($data['keys'])) return $data;
+        }
+        return null;
+    }
     $data = json_decode($raw, true);
     if (!is_array($data) || empty($data['keys'])) return null;
-    @file_put_contents($cache, $raw, LOCK_EX);
+    if (@file_put_contents($cache, $raw, LOCK_EX) !== false) {
+        @chmod($cache, 0600);
+    }
     return $data;
 }
 

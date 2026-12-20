@@ -53,6 +53,14 @@ class _SignInScreenState extends State<SignInScreen> {
     _identifier.text = known;
     _username.text = known;
     _password.addListener(() => setState(() {}));
+    unawaited(
+      widget.state.loadLockout().then((lockout) {
+        if (mounted) {
+          setState(() => _lockout = lockout);
+          if (_lockout.isLocked()) _startTick();
+        }
+      }),
+    );
   }
 
   @override
@@ -156,7 +164,8 @@ class _SignInScreenState extends State<SignInScreen> {
   }
 
   Future<void> _submit() async {
-    if (_busy || _lockout.isLocked()) return;
+    // Lockout gates sign-in only — create/forgot/verify stay open.
+    if (_busy || (_mode == 'signin' && _lockout.isLocked())) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -189,6 +198,7 @@ class _SignInScreenState extends State<SignInScreen> {
             _password.text,
           );
           _lockout = const LockoutState();
+          unawaited(widget.state.saveLockout(_lockout));
           if (!mounted) return;
           _snack(outcome);
           await _maybeOnboard();
@@ -196,16 +206,21 @@ class _SignInScreenState extends State<SignInScreen> {
       }
     } on ApiException catch (e) {
       if (!mounted) return;
-      if (e.code == 'locked' || e.retryAfterSec != null) {
+      // Lockout counts ONLY sign-in invalid-credentials (and a
+      // server 'locked'), never network/other-mode failures.
+      if (_mode == 'signin' && e.code == 'locked') {
         _lockout = LockoutState(
           failedAttempts: LockoutState.maxAttempts,
           lockedUntil: DateTime.now().add(
             Duration(seconds: e.retryAfterSec ?? 600),
           ),
         );
+        unawaited(widget.state.saveLockout(_lockout));
         _startTick();
-      } else if (_mode == 'signin') {
+      } else if (_mode == 'signin' &&
+          (e.code == 'invalid_credentials' || e.code == 'bad_credentials')) {
         _lockout = _lockout.recordFailure();
+        unawaited(widget.state.saveLockout(_lockout));
         if (_lockout.isLocked()) _startTick();
       }
       setState(() => _error = e.message);
@@ -270,7 +285,10 @@ class _SignInScreenState extends State<SignInScreen> {
             '${ResendCooldown.spamNote}';
       });
     } else {
-      _snack('Account created.');
+      _snack(
+        'Account created. Email verification has not been sent '
+        'yet — it starts once the server update is deployed.',
+      );
       await _maybeOnboard();
       if (mounted) Navigator.of(context).pop(true);
     }
@@ -299,25 +317,32 @@ class _SignInScreenState extends State<SignInScreen> {
         );
         return;
       }
-      // Step 2: code + new password.
-      final email = EmailAddress.looksLikeEmail(_identifier.text)
+      // Step 2: code + new password. Identifier may be a
+      // username (code was emailed to the account address) or
+      // the email itself — server resolves either.
+      final identifier = _identifier.text.trim().isNotEmpty
           ? _identifier.text.trim()
           : _email.text.trim();
       final result = await widget.state.api.resetPasswordEmail(
-        email: email,
+        email: EmailAddress.looksLikeEmail(identifier) ? identifier : null,
+        identifier: identifier,
         code: _code.text.trim(),
         newPassword: _password.text,
         deviceId: widget.state.identity.deviceId,
         deviceLabel: 'This phone',
       );
+      final outcome = await widget.state.applyEmailResetResult(
+        result,
+        _password.text,
+      );
       if (!mounted) return;
       _snack(
         result.bundlePasswordStale
-            ? 'Password reset. Sign in, then use your recovery '
-                  'code to open the saved backup.'
+            ? 'Password reset. $outcome'
             : 'Password reset. You are signed in.',
       );
-      Navigator.of(context).pop(true);
+      await _maybeOnboard();
+      if (mounted) Navigator.of(context).pop(true);
     } else {
       final outcome = await widget.state.forgotPassword(
         _identifier.text.trim(),
@@ -409,7 +434,7 @@ class _SignInScreenState extends State<SignInScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final locked = _lockout.isLocked();
+    final locked = _mode == 'signin' && _lockout.isLocked();
     return Scaffold(
       appBar: AppBar(
         title: Text(switch (_mode) {
@@ -434,7 +459,7 @@ class _SignInScreenState extends State<SignInScreen> {
           if (_mode == 'signin' || _mode == 'create') ...[
             FilledButton.icon(
               key: const Key('google-sign-in'),
-              onPressed: _busy ? null : _google,
+              onPressed: _busy || !GoogleAuthConfig.configured ? null : _google,
               icon: const Icon(Icons.login),
               label: const Text('Continue with Google'),
             ),

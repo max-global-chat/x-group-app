@@ -36,6 +36,7 @@ class _SearchScreenState extends State<SearchScreen>
       const [];
   String? _error;
   bool _loading = false;
+  bool _searchedPeople = false;
   MessageSearchKind _kind = MessageSearchKind.all;
 
   @override
@@ -70,6 +71,7 @@ class _SearchScreenState extends State<SearchScreen>
         setState(() {
           _people = const [];
           _error = null;
+          _searchedPeople = false;
         });
         return;
       }
@@ -80,6 +82,7 @@ class _SearchScreenState extends State<SearchScreen>
         setState(() {
           _people = results;
           _error = null;
+          _searchedPeople = true;
         });
       } on ApiException catch (e) {
         if (mounted) setState(() => _error = e.message);
@@ -233,6 +236,14 @@ class _SearchScreenState extends State<SearchScreen>
 
   Widget _peopleTab() {
     if (_people.isEmpty) {
+      if (_loading) return _empty('Searching…');
+      if (_searchedPeople) {
+        return _empty(
+          'No people found for "${_query.text.trim()}". '
+          'Check the @username or code — they may not be '
+          'findable yet.',
+        );
+      }
       return _empty('Search by name, @username or 4-char code.');
     }
     return ListView.builder(
@@ -253,10 +264,35 @@ class _SearchScreenState extends State<SearchScreen>
           ),
           trailing: const Icon(Icons.chat_bubble_outline),
           onTap: () async {
-            final chat = await widget.state.openDm(person);
-            if (!context.mounted) return;
-            Navigator.of(context).pop();
-            await openChat(context, widget.state, chat);
+            final state = widget.state;
+            if (person.pubkey == state.identity.publicKeyHex ||
+                (person.username != null &&
+                    person.username == state.effectiveUsername)) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('That is you. Use Saved messages for notes.'),
+                ),
+              );
+              return;
+            }
+            try {
+              final chat = await state.openDm(person);
+              if (!context.mounted) return;
+              Navigator.of(context).pop();
+              await openChat(context, state, chat);
+            } catch (e) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      '$e'
+                          .replaceFirst('Bad state: ', '')
+                          .replaceFirst('Invalid argument(s): ', ''),
+                    ),
+                  ),
+                );
+              }
+            }
           },
         );
       },

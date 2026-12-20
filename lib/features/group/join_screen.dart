@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../app/app_state.dart';
+import '../../app/deep_link.dart';
 import '../../data/group_meta.dart';
 import '../../data/group_roles.dart';
 import '../../data/models.dart';
@@ -15,9 +16,19 @@ import 'group_avatar.dart';
 /// only known once the retained group meta arrives after joining,
 /// and the button says so honestly when it is not known yet.
 class JoinGroupScreen extends StatefulWidget {
-  const JoinGroupScreen({super.key, required this.state, required this.roomId});
+  const JoinGroupScreen({
+    super.key,
+    required this.state,
+    required this.roomId,
+    this.previewName,
+    this.previewLogo,
+    this.previewMemberCount,
+  });
   final AppState state;
   final String roomId;
+  final String? previewName;
+  final String? previewLogo;
+  final int? previewMemberCount;
 
   @override
   State<JoinGroupScreen> createState() => _JoinGroupScreenState();
@@ -33,6 +44,9 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
   bool _full = false;
   bool _banned = false;
   bool _joining = false;
+  int? _memberCount;
+  String? _joinState; // checking|waiting|joined|full|...
+  bool _checking = false;
 
   @override
   void initState() {
@@ -41,9 +55,13 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
   }
 
   Future<void> _load() async {
+    _name = widget.previewName;
+    _logo = widget.previewLogo;
+    _memberCount = widget.previewMemberCount;
     final existing = await widget.state.db.chat(widget.roomId);
     if (existing != null && !existing.left) {
-      _alreadyMember = true;
+      _alreadyMember = existing.joinState == 'joined';
+      if (existing.joinState == 'checking') _joinState = 'checking';
       _name = existing.title;
       _logo = existing.logo;
     }
@@ -56,15 +74,18 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
       final safety = GroupSafety.fromMeta(meta['safety']);
       _approveJoin = safety.approveJoin;
       _banned = safety.isBanned(widget.state.identity.deviceId ?? '');
-      _full =
-          !_alreadyMember &&
-          GroupRoles.isFull(widget.state.groups.memberCountOf(meta));
+      _memberCount ??= widget.state.groups.memberCountOf(meta);
+      _full = !_alreadyMember && GroupRoles.isFull(_memberCount ?? 0);
     }
     try {
       final preview = await widget.state.api.groupPreview(widget.roomId);
       if (preview != null) {
         _name = preview.name;
         if (preview.logo.isNotEmpty) _logo = preview.logo;
+        _memberCount ??= preview.memberCount;
+        if (_memberCount != null) {
+          _full = !_alreadyMember && GroupRoles.isFull(_memberCount!);
+        }
       } else if (_name == null) {
         _notFound = true;
       }
@@ -75,7 +96,10 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
   }
 
   Future<void> _join() async {
-    setState(() => _joining = true);
+    setState(() {
+      _joining = true;
+      _checking = true;
+    });
     final Chat chat;
     try {
       chat = await widget.state.joinGroup(
@@ -85,23 +109,53 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
       );
     } on StateError catch (e) {
       if (mounted) {
-        setState(() => _joining = false);
+        setState(() {
+          _joining = false;
+          _checking = false;
+        });
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(e.message)));
       }
       return;
     }
-    // Give the retained meta a moment to resolve checking ->
-    // joined/waiting/full/banned; then enter either way (the
-    // chat screen shows the state honestly).
-    await Future<void>.delayed(const Duration(seconds: 2));
-    await widget.state.resolveJoinCheck(widget.roomId);
+    // Fail-closed: poll retained meta briefly; if it never
+    // arrives we stay in 'checking' with Retry — never auto-join.
+    var resolved = chat.joinState;
+    for (var i = 0; i < 4 && resolved == 'checking'; i++) {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      resolved = await widget.state.resolveJoinCheck(widget.roomId);
+    }
     if (!mounted) return;
-    final fresh = await widget.state.db.chat(chat.id) ?? chat;
+    setState(() {
+      _joining = false;
+      _checking = false;
+      _joinState = resolved;
+      _alreadyMember = resolved == 'joined';
+    });
+    if (resolved == 'joined' || resolved == 'waiting') {
+      final fresh = await widget.state.db.chat(chat.id) ?? chat;
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      await openChat(context, widget.state, fresh);
+    }
+  }
+
+  Future<void> _retryCheck() async {
+    setState(() => _checking = true);
+    final resolved = await widget.state.retryJoinCheck(widget.roomId);
     if (!mounted) return;
-    Navigator.of(context).pop();
-    await openChat(context, widget.state, fresh);
+    setState(() {
+      _checking = false;
+      _joinState = resolved;
+      _alreadyMember = resolved == 'joined';
+    });
+    if (resolved == 'joined' || resolved == 'waiting') {
+      final chat = await widget.state.db.chat(widget.roomId);
+      if (chat == null || !mounted) return;
+      Navigator.of(context).pop();
+      await openChat(context, widget.state, chat);
+    }
   }
 
   @override
@@ -125,9 +179,28 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                   style: Theme.of(context).textTheme.headlineSmall,
                   textAlign: TextAlign.center,
                 ),
+                if (_memberCount != null && !_notFound) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    _memberCount == 1 ? '1 member' : '$_memberCount members',
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Text(
-                  _alreadyMember
+                  _joinState == 'checking'
+                      ? 'Checking this group… We have not heard back '
+                            'from the group yet, so messaging stays '
+                            'locked until it confirms you (approval '
+                            'groups and full groups are checked too).'
+                      : _joinState == 'full'
+                      ? 'This group is full (5,000 members).'
+                      : _joinState == 'declined'
+                      ? 'An admin declined your join request.'
+                      : _joinState == 'banned'
+                      ? 'You were banned from this group.'
+                      : _joinState == 'removed'
+                      ? 'You were removed from this group.'
+                      : _alreadyMember
                       ? 'You are already in this group.'
                       : _notFound
                       ? 'This invite link may be wrong, or the group '
@@ -147,7 +220,21 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 24),
-                if (_alreadyMember)
+                if (_joinState == 'checking') ...[
+                  FilledButton(
+                    onPressed: _checking ? null : _retryCheck,
+                    child: Text(_checking ? 'Checking…' : 'Retry check'),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      final chat = await widget.state.db.chat(widget.roomId);
+                      if (chat == null || !context.mounted) return;
+                      Navigator.of(context).pop();
+                      await openChat(context, widget.state, chat);
+                    },
+                    child: const Text('Open group (messaging locked)'),
+                  ),
+                ] else if (_alreadyMember)
                   FilledButton(
                     onPressed: () async {
                       final chat = await widget.state.db.chat(widget.roomId);
@@ -162,7 +249,7 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                     onPressed: _joining || _full || _banned ? null : _join,
                     child: Text(
                       _joining
-                          ? 'Joining…'
+                          ? 'Checking…'
                           : _notFound
                           ? 'Join anyway'
                           : _approveJoin
@@ -183,15 +270,132 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
   }
 }
 
-/// Paste-an-invite dialog (Home FAB / menu). Validates strictly:
-/// junk never creates a phantom group.
+/// Open a /u/USERNAME invite: exact-match person search,
+/// then DM. Honest when not found / it is you.
+Future<void> openUsernameLink(
+  BuildContext context,
+  AppState state,
+  String username,
+) async {
+  if (username == state.effectiveUsername ||
+      username == state.accountUsername) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('That invite link is yours.')));
+    return;
+  }
+  try {
+    final people = await state.api.searchPeople(username);
+    final exact = people
+        .where((p) => p.username?.toLowerCase() == username.toLowerCase())
+        .firstOrNull;
+    if (!context.mounted) return;
+    if (exact == null) {
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Person not found'),
+          content: Text(
+            'No one with @$username was found. They may not be '
+            'findable yet — ask them to check their username, '
+            'or search by name or code.',
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    final chat = await state.openDm(exact);
+    if (context.mounted) await openChat(context, state, chat);
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '$e'
+                .replaceFirst('Bad state: ', '')
+                .replaceFirst('Invalid argument(s): ', ''),
+          ),
+        ),
+      );
+    }
+  }
+}
+
+/// Resolve a slug invite to its group, then Join Now screen.
+Future<void> openSlugLink(
+  BuildContext context,
+  AppState state,
+  String slug,
+) async {
+  try {
+    final preview = await state.api.invitePreview(slug);
+    if (!context.mounted) return;
+    if (preview == null || preview.room.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'That invite link was not found. It may be private '
+            'or no longer active.',
+          ),
+        ),
+      );
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => JoinGroupScreen(
+          state: state,
+          roomId: preview.room,
+          previewName: preview.name,
+          previewLogo: preview.logo.isEmpty ? null : preview.logo,
+          previewMemberCount: preview.memberCount,
+        ),
+      ),
+    );
+  } catch (_) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not load that invite. Check your connection.'),
+        ),
+      );
+    }
+  }
+}
+
+Future<void> openDeepLink(
+  BuildContext context,
+  AppState state,
+  DeepLink link,
+) async {
+  if (link.roomId != null) {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => JoinGroupScreen(state: state, roomId: link.roomId!),
+      ),
+    );
+  } else if (link.slug != null) {
+    await openSlugLink(context, state, link.slug!);
+  } else if (link.username != null) {
+    await openUsernameLink(context, state, link.username!);
+  }
+}
+
+/// Paste-an-invite dialog (Home FAB / menu). Accepts group,
+/// slug and /u/username links; junk never creates a phantom.
 Future<void> showJoinWithLinkDialog(
   BuildContext context,
   AppState state,
 ) async {
   final controller = TextEditingController();
   String? error;
-  final roomId = await showDialog<String>(
+  final link = await showDialog<DeepLink>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setState) => AlertDialog(
@@ -216,7 +420,7 @@ Future<void> showJoinWithLinkDialog(
           ),
           FilledButton(
             onPressed: () {
-              final parsed = GroupMetaProtocol.parseInvite(controller.text);
+              final parsed = DeepLinks.parse(controller.text);
               if (parsed == null) {
                 setState(() => error = 'That is not a valid invite link.');
               } else {
@@ -229,10 +433,6 @@ Future<void> showJoinWithLinkDialog(
       ),
     ),
   );
-  if (roomId == null || !context.mounted) return;
-  await Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => JoinGroupScreen(state: state, roomId: roomId),
-    ),
-  );
+  if (link == null || !context.mounted) return;
+  await openDeepLink(context, state, link);
 }

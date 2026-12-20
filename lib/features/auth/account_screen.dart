@@ -146,7 +146,13 @@ class _AccountScreenState extends State<AccountScreen> {
       setState(() => _error = FriendlyAuthErrors.message('bad_email'));
       return;
     }
-    await _run(() async {
+    // Honest outcomes: 'Later' or a failed confirm never
+    // reports 'Email updated'.
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
       await widget.state.api.changeEmail(email.text.trim(), password.text);
       password.clear();
       if (!mounted) return;
@@ -176,12 +182,97 @@ class _AccountScreenState extends State<AccountScreen> {
           ],
         ),
       );
-      if (confirm == true) {
-        await widget.state.api.confirmEmailChange(code.text.trim());
-        widget.state.accountEmail = email.text.trim();
-        widget.state.emailVerified = true;
+      if (!mounted) return;
+      if (confirm != true) {
+        _snack(
+          'Code sent to ${email.text.trim()}. Your email has '
+          'not changed yet.',
+        );
+        return;
       }
-    }, 'Email updated.');
+      final confirmed = await widget.state.api.confirmEmailChange(
+        code.text.trim(),
+      );
+      widget.state.accountEmail = confirmed ?? email.text.trim();
+      widget.state.emailVerified = true;
+      if (mounted) {
+        setState(() {});
+        _snack('Email updated.');
+      }
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = '$e'.replaceFirst('Bad state: ', ''));
+      }
+    } finally {
+      password.clear();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _setPassword() async {
+    final next = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Set a password'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'A password plus a recovery code lets you sign in '
+              'and open your encrypted backup even without Google.',
+            ),
+            TextField(
+              controller: next,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'New password (8+ characters)',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Set password'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    String? recoveryCode;
+    await _run(() async {
+      recoveryCode = await widget.state.changeAccountPassword('', next.text);
+      next.clear();
+    }, 'Password set.');
+    if (!mounted) return;
+    setState(() {});
+    if (recoveryCode != null) {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: const Text('Your recovery code'),
+          content: SelectableText(
+            '$recoveryCode\n\nSave it somewhere safe. It is '
+            'shown once and opens your encrypted backup if you '
+            'forget your password.',
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('I saved it'),
+            ),
+          ],
+        ),
+      );
+    }
   }
 
   Future<void> _changeUsername() async {
@@ -348,15 +439,17 @@ class _AccountScreenState extends State<AccountScreen> {
                   }, 'Other devices signed out.'),
           ),
           if (state.hasPassword == false)
-            const ListTile(
-              leading: Icon(Icons.info_outline),
-              title: Text('Google-only account'),
-              subtitle: Text(
-                'Set a password (Change password in Settings) and '
-                'save a recovery code, so you can still get in if '
-                'Google access is lost. Google alone cannot open '
-                'your encrypted backup unless Google recovery is on.',
+            ListTile(
+              leading: const Icon(Icons.password),
+              title: const Text('Google-only account — set a password'),
+              subtitle: const Text(
+                'Set a password and save a recovery code, so you '
+                'can still get in if Google access is lost. '
+                'Google alone cannot open your encrypted backup '
+                'unless Google recovery is on.',
               ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: _busy ? null : _setPassword,
             ),
           if (state.accountUsername != null)
             Padding(
@@ -411,9 +504,12 @@ class _AccountScreenState extends State<AccountScreen> {
                     );
                     if (pw == null) return;
                     await _run(
-                      () => state.api.deactivateAccount(pw),
-                      'Account deactivated.',
+                      () => state.deactivateAccount(pw),
+                      'Account deactivated. You are signed out here.',
                     );
+                    if (context.mounted && state.accountUsername == null) {
+                      Navigator.of(context).pop();
+                    }
                   },
           ),
           ListTile(
@@ -434,9 +530,11 @@ class _AccountScreenState extends State<AccountScreen> {
                     );
                     if (pw == null) return;
                     await _run(() async {
-                      state.deleteAfter = await state.api.scheduleDeletion(pw);
+                      await state.deleteAccount(pw);
                     }, 'Deletion scheduled. Sign in within 7 days to cancel.');
-                    if (mounted) setState(() {});
+                    if (context.mounted && state.accountUsername == null) {
+                      Navigator.of(context).pop();
+                    }
                   },
           ),
           if (state.deleteAfter != null)

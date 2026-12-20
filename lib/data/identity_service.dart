@@ -39,16 +39,29 @@ class IdentityService {
     return secret;
   }
 
+  /// Thrown when a stored identity exists but cannot be read.
+  /// NEVER overwrite it with a fresh key: that silently destroys
+  /// the user's identity, chats' keys and @username binding.
+  /// Bootstrap shows recovery guidance instead.
+  static const corruptMessage =
+      'Your saved identity on this phone could not be read, so '
+      'nothing was changed. Restart the app; if this keeps '
+      'happening, sign in with your account + recovery code to '
+      'restore it. Do not clear app data.';
+
   Future<String> ensureIdentity() async {
     if (_publicKeyHex != null) return _publicKeyHex!;
     final existing = await _storage.read(key: _secretKey);
     List<int>? secret;
-    if (existing != null) {
+    if (existing != null && existing.isNotEmpty) {
       try {
         final decoded = base64Decode(existing);
         if (Secp256k1.isValidSecret(decoded)) secret = decoded;
       } catch (_) {
         secret = null;
+      }
+      if (secret == null) {
+        throw StateError(corruptMessage);
       }
     }
     if (secret == null) {

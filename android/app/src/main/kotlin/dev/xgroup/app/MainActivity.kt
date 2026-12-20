@@ -19,8 +19,49 @@ import io.flutter.plugin.common.MethodChannel
 // own media needs no permission on Android 10+; Dart only calls
 // it when Save-to-Gallery is ON for that chat).
 class MainActivity : FlutterFragmentActivity() {
+    // Deep links: cold start intent is handed to Dart once via
+    // getInitialLink; warm links (singleTop onNewIntent) are
+    // pushed through onLink so a tapped invite while the app is
+    // open actually opens instead of being dropped.
+    private var deepLinkChannel: MethodChannel? = null
+    private var initialLink: String? = null
+    private var initialLinkTaken = false
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        initialLink = intent?.dataString
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val link = intent.dataString ?: return
+        val channel = deepLinkChannel
+        if (channel != null) {
+            channel.invokeMethod("onLink", link)
+        } else {
+            // Engine not up yet: treat as the cold link.
+            initialLink = link
+            initialLinkTaken = false
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        deepLinkChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "dev.xgroup.app/deep_link"
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                if (call.method == "getInitialLink") {
+                    val link = if (initialLinkTaken) null else initialLink
+                    initialLinkTaken = true
+                    result.success(link)
+                } else {
+                    result.notImplemented()
+                }
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.xgroup.app/calendar")
             .setMethodCallHandler { call, result ->
                 if (call.method != "insertEvent") {
