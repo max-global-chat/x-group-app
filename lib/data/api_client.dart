@@ -42,6 +42,8 @@ class AuthResult {
     this.googleSecret,
     this.hasPassword,
     this.serverTime,
+    this.accessExpiresInSec,
+    this.verificationSent,
   });
   final String username;
   final String token;
@@ -75,6 +77,14 @@ class AuthResult {
   final bool? hasPassword;
   final int? serverTime;
 
+  /// Access-token lifetime from the server (v2 sends
+  /// accessExpiresInSec); drives proactive refresh.
+  final int? accessExpiresInSec;
+
+  /// True only when the server says a verification email was
+  /// actually sent/queued for sending — never assumed.
+  final bool? verificationSent;
+
   factory AuthResult.fromJson(Map<String, dynamic> body, String fallback) =>
       AuthResult(
         username: (body['username'] as String?) ?? fallback,
@@ -94,6 +104,8 @@ class AuthResult {
         googleSecret: body['googleSecret'] as String?,
         hasPassword: body['hasPassword'] as bool?,
         serverTime: (body['serverTime'] as num?)?.toInt(),
+        accessExpiresInSec: (body['accessExpiresInSec'] as num?)?.toInt(),
+        verificationSent: body['verificationSent'] as bool?,
       );
 }
 
@@ -116,6 +128,12 @@ class ApiClient {
   int? tokenExpiresAtMs;
   bool _clockSeeded = false;
 
+  /// Set by AppState: rotate the refresh token and install the
+  /// new access token. Called once on a 401 (never for the
+  /// auth-entry routes themselves), then the request retries.
+  Future<bool> Function()? refreshHandler;
+  bool _refreshing = false;
+
   int serverNowMs() => clock.adjustedNow(DateTime.now().millisecondsSinceEpoch);
 
   bool get sessionNeedsRefresh =>
@@ -124,6 +142,9 @@ class ApiClient {
         expiresAtMs: tokenExpiresAtMs,
         localNowMs: DateTime.now().millisecondsSinceEpoch,
         offsetMs: clock.offsetMs,
+        // Access tokens live ~1 h: refresh in the last 5 min,
+        // not constantly (the 24 h default suits legacy tokens).
+        marginMs: 5 * 60 * 1000,
       );
 
   void _observeServerTime(Map<String, dynamic> body) {
@@ -140,6 +161,52 @@ class ApiClient {
     if (exp is num) {
       // Server may send seconds or ms; normalise.
       tokenExpiresAtMs = exp > 100000000000 ? exp.toInt() : exp.toInt() * 1000;
+    }
+    final ttl = body['accessExpiresInSec'];
+    if (ttl is num && ttl > 0) {
+      tokenExpiresAtMs =
+          DateTime.now().millisecondsSinceEpoch + ttl.toInt() * 1000;
+    }
+  }
+
+  static const _noRetryPaths = {
+    '/auth/v2/login',
+    '/auth/v2/register',
+    '/auth/v2/google',
+    '/auth/v2/refresh',
+    '/auth/login',
+    '/auth/register',
+    '/auth/forgot',
+    '/auth/forgot/bundle',
+  };
+
+  /// Run an authed request; on 401 refresh once and retry once.
+  /// A second 401 (or no refresh handler) surfaces honestly.
+  Future<Map<String, dynamic>> _authed(
+    String path,
+    Future<http.Response> Function() make,
+  ) async {
+    try {
+      return await _json(make());
+    } on ApiException catch (e) {
+      final handler = refreshHandler;
+      if (e.statusCode != 401 ||
+          handler == null ||
+          _refreshing ||
+          _noRetryPaths.contains(path)) {
+        rethrow;
+      }
+      _refreshing = true;
+      bool ok;
+      try {
+        ok = await handler();
+      } catch (_) {
+        ok = false;
+      } finally {
+        _refreshing = false;
+      }
+      if (!ok) rethrow;
+      return _json(make());
     }
   }
 
@@ -251,13 +318,19 @@ class ApiClient {
   }
 
   Future<Map<String, dynamic>> _post(String path, Map<String, dynamic> body) =>
-      _json(
-        _client.post(
+      _authed(
+        path,
+        () => _client.post(
           Uri.parse('$baseUrl$path'),
           headers: _headers,
           body: jsonEncode(body),
         ),
       );
+
+  Future<Map<String, dynamic>> _get(String path) => _authed(
+    path,
+    () => _client.get(Uri.parse('$baseUrl$path'), headers: _headers),
+  );
 
   /// POST /api/auth/bundle — replace encrypted backup (signed in).
   Future<void> uploadBundle(String bundle) async {
@@ -312,20 +385,6 @@ class ApiClient {
     final result = AuthResult.fromJson(body, username);
     token = result.token.isEmpty ? null : result.token;
     return result;
-  }
-
-  Future<void> deleteAccount() async {
-    try {
-      await _json(
-        _client.delete(
-          Uri.parse('$baseUrl/auth/account'),
-          headers: _headers,
-          body: '{}',
-        ),
-      );
-    } finally {
-      token = null;
-    }
   }
 
   Future<void> logout() async {
@@ -455,7 +514,9 @@ class ApiClient {
   /// (name/logo only). Null when the group never published one
   /// (404) — the join screen then relies on the retained MQTT
   /// meta, or says the group could not be found.
-  Future<({String name, String logo})?> groupPreview(String room) async {
+  Future<({String name, String logo, int? memberCount})?> groupPreview(
+    String room,
+  ) async {
     try {
       final body = await _json(
         _client.get(
@@ -468,7 +529,13 @@ class ApiClient {
       if (body['ok'] != true) return null;
       final name = GroupMetaProtocol.cleanName(body['name']);
       final logo = GroupMetaProtocol.validLogo(body['logo']) ?? '';
-      return name.isEmpty ? null : (name: name, logo: logo);
+      if (name.isEmpty) return null;
+      final count = (body['memberCount'] as num?)?.toInt();
+      return (
+        name: name,
+        logo: logo,
+        memberCount: count?.clamp(0, 5000),
+      );
     } on ApiException catch (e) {
       if (e.statusCode == 404) return null;
       rethrow;
@@ -514,8 +581,7 @@ class ApiClient {
     Map<String, dynamic> body,
   ) => _post(path, body);
 
-  Future<Map<String, dynamic>> getJson(String path) =>
-      _json(_client.get(Uri.parse('$baseUrl$path'), headers: _headers));
+  Future<Map<String, dynamic>> getJson(String path) => _get(path);
 
   AuthResult _authResult(Map<String, dynamic> body, String fallback) {
     final result = AuthResult.fromJson(body, fallback);
@@ -659,6 +725,7 @@ class ApiClient {
   Future<AuthResult> resetPasswordEmail({
     String? token,
     String? email,
+    String? identifier,
     String? code,
     required String newPassword,
     String? deviceId,
@@ -667,6 +734,7 @@ class ApiClient {
     await _post('/auth/v2/reset-password', {
       'token': ?token,
       'email': ?email,
+      'identifier': ?identifier,
       'code': ?code,
       'newPassword': newPassword,
       'deviceId': ?deviceId,
@@ -681,15 +749,88 @@ class ApiClient {
     await _post('/auth/v2/forgot-username', {'email': email});
   }
 
-  Future<void> changeEmail(String newEmail, String currentPassword) async {
-    await _post('/auth/v2/change-email', {
+  /// Returns the server message; throws on cooldown (429) so
+  /// the UI never claims a code was sent when it was not.
+  Future<String?> changeEmail(String newEmail, String currentPassword) async {
+    final body = await _post('/auth/v2/change-email', {
       'newEmail': newEmail,
       'currentPassword': currentPassword,
     });
+    return body['message'] as String?;
   }
 
-  Future<void> confirmEmailChange(String code) async {
-    await _post('/auth/v2/change-email/confirm', {'code': code});
+  /// Returns the confirmed new email from the server.
+  Future<String?> confirmEmailChange(String code) async {
+    final body = await _post('/auth/v2/change-email/confirm', {'code': code});
+    return body['email'] as String?;
+  }
+
+  Future<void> logoutV2() async {
+    try {
+      await _post('/auth/v2/logout', {});
+    } finally {
+      token = null;
+      tokenExpiresAtMs = null;
+    }
+  }
+
+  /// GET /auth/v2/bundle — fetch the opaque backup with the
+  /// access token (no password re-login for sync pulls).
+  Future<String?> fetchBundle() async {
+    final body = await _get('/auth/v2/bundle');
+    final bundle = body['bundle'];
+    return bundle is String && bundle.isNotEmpty ? bundle : null;
+  }
+
+  /// POST /auth/v2/bundle — also activates a pending Google
+  /// wrap server-side when the envelope carries one (two-phase).
+  Future<void> uploadBundleV2(String bundle) async {
+    await _post('/auth/v2/bundle', {'bundle': bundle});
+  }
+
+  Future<void> changePasswordV2({
+    required String currentPassword,
+    required String newPassword,
+    String? bundle,
+  }) async {
+    await _post('/auth/v2/change-password', {
+      'currentPassword': currentPassword,
+      'newPassword': newPassword,
+      'bundle': ?bundle,
+    });
+  }
+
+  /// Directory publish (findable toggle). POST /directory with
+  /// a signed proof when turning on, DELETE when turning off.
+  /// Returns false when the server has no such route yet — the
+  /// caller keeps an honest 'pending' state, never fake-live.
+  Future<bool> publishDirectory({
+    required bool findable,
+    required Map<String, dynamic> proof,
+    required Map<String, dynamic> profile,
+  }) async {
+    try {
+      if (findable) {
+        final body = await _post('/directory', {
+          'proof': proof,
+          'profile': profile,
+          'findable': true,
+        });
+        return body['ok'] == true;
+      }
+      final body = await _authed(
+        '/directory',
+        () => _client.delete(
+          Uri.parse('$baseUrl/directory'),
+          headers: _headers,
+          body: jsonEncode({'proof': proof}),
+        ),
+      );
+      return body['ok'] == true;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 405) return false;
+      rethrow;
+    }
   }
 
   /// Opt-in Google recovery: server returns the pepper secret
@@ -747,7 +888,13 @@ class ApiClient {
       'appVersion': ?appVersion,
       'platform': 'android',
     });
-    return (body['ticketId'] as String?) ?? '';
+    final ticket = (body['ticketId'] as String?) ?? '';
+    if (ticket.isEmpty) {
+      throw ApiException(
+        'The report was not accepted. Please try again later.',
+      );
+    }
+    return ticket;
   }
 
   /// Register an FCM device token for wake-up-only push

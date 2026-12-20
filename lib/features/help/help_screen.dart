@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../app/app_state.dart';
+import '../../app/app_version.dart';
 import '../../data/api_client.dart';
 import '../../data/auth/auth_models.dart';
 
@@ -128,7 +129,7 @@ class _BugReportScreenState extends State<BugReportScreen> {
         screenshotBase64: _screenshot == null
             ? null
             : base64Encode(_screenshot!),
-        appVersion: '1.0.7',
+        appVersion: AppVersion.full,
       );
       if (mounted) setState(() => _ticketId = ticket);
     } on ApiException catch (e) {

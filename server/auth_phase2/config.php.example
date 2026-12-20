@@ -33,4 +33,7 @@ return array(
     'auth_hmac_secret' => 'REPLACE-WITH-A-LONG-RANDOM-STRING',
     'auth_wrap_master_key' => '',
     'app_base_url' => 'https://x-group.is-a.dev',
+    /* Optional private (non-web) dir for the Google JWKS cache.
+       Default: secret-named 0600 file in the system temp dir. */
+    'auth_cache_dir' => '',
 );

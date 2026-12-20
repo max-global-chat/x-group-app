@@ -243,6 +243,27 @@ class LockoutState {
     return 'Try again in ${m}m ${r.toString().padLeft(2, '0')}s';
   }
 
+  /// Persisted across app restarts (settings store) so closing
+  /// the app does not reset the countdown.
+  String encode() =>
+      '$failedAttempts|${lockedUntil?.millisecondsSinceEpoch ?? 0}';
+
+  static LockoutState decode(String? raw, [DateTime? now]) {
+    if (raw == null) return const LockoutState();
+    final parts = raw.split('|');
+    if (parts.length != 2) return const LockoutState();
+    final fails = int.tryParse(parts[0]) ?? 0;
+    final untilMs = int.tryParse(parts[1]) ?? 0;
+    final until = untilMs > 0
+        ? DateTime.fromMillisecondsSinceEpoch(untilMs)
+        : null;
+    // An expired lock resets the counter too.
+    if (until != null && !until.isAfter(now ?? DateTime.now())) {
+      return const LockoutState();
+    }
+    return LockoutState(failedAttempts: fails, lockedUntil: until);
+  }
+
   LockoutState recordFailure([DateTime? now]) {
     final fails = failedAttempts + 1;
     return LockoutState(
@@ -263,11 +284,21 @@ abstract final class InviteLinks {
       '$base/u/${Uri.encodeComponent(Usernames.normalize(username))}';
 
   static String? usernameFromLink(String link) {
-    final uri = Uri.tryParse(link.trim());
-    if (uri == null) return null;
-    final seg = uri.pathSegments;
-    if (seg.length == 2 && seg[0] == 'u') {
-      final u = Usernames.normalize(seg[1]);
+    final text = link.trim();
+    final uri = Uri.tryParse(text);
+    if (uri != null) {
+      final seg = uri.pathSegments.where((e) => e.isNotEmpty).toList();
+      final parts = [
+        if (uri.scheme == 'xgroup' && uri.host.isNotEmpty) uri.host,
+        ...seg,
+      ];
+      if (parts.length == 2 && parts[0] == 'u') {
+        final u = Usernames.normalize(parts[1]);
+        return Usernames.validate(u) == null ? u : null;
+      }
+    }
+    if (text.startsWith('@')) {
+      final u = Usernames.normalize(text);
       return Usernames.validate(u) == null ? u : null;
     }
     return null;

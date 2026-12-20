@@ -4,7 +4,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../app/app_state.dart';
 import '../../data/device_first.dart';
 import '../group/group_avatar.dart';
-import '../home/home_screen.dart';
+import '../group/join_screen.dart';
 
 /// Explore public groups by category. Private groups are
 /// hidden (server never lists them; client filters again).
@@ -100,12 +100,18 @@ class _ExploreScreenState extends State<ExploreScreen> {
       ),
     );
     if (join != true || !mounted) return;
-    final chat = await widget.state.joinGroup(
-      group.room,
-      previewName: group.name,
-      previewLogo: group.logo,
+    // Same fail-closed Join Now path as invite links.
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => JoinGroupScreen(
+          state: widget.state,
+          roomId: group.room,
+          previewName: group.name,
+          previewLogo: group.logo.isEmpty ? null : group.logo,
+          previewMemberCount: group.memberCount,
+        ),
+      ),
     );
-    if (mounted) await openChat(context, widget.state, chat);
   }
 
   @override

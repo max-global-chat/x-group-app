@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import '../core/theme.dart';
 import '../data/group_meta.dart';
+import '../features/auth/onboarding_screen.dart';
 import '../features/explore/explore_screen.dart';
 import '../features/group/join_screen.dart';
 import '../features/home/home_screen.dart';
@@ -12,6 +16,7 @@ import '../features/permissions/permission_flow_screen.dart';
 import '../features/search/search_screen.dart';
 import '../features/settings/settings_screen.dart';
 import 'app_state.dart';
+import 'deep_link.dart';
 
 class XGroupApp extends StatelessWidget {
   const XGroupApp({super.key, required this.state});
@@ -74,7 +79,11 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
   bool _splashDone = false;
   bool _restored = false;
   bool? _needsPermissions;
+  bool _setupDone = false;
   int _tab = 0; // 0 chats, 1 status
+  static const _deepLinkChannel = MethodChannel('dev.xgroup.app/deep_link');
+  DeepLink? _pendingLink;
+  bool _handlingLink = false;
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -105,13 +114,17 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
         await openChat(context, widget.state, chat);
       }
     };
+    // Warm deep links (onNewIntent) queue until the app is
+    // past permissions/setup/unlock, then open.
+    _deepLinkChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onLink' && call.arguments is String) {
+        _queueLink(call.arguments as String);
+      }
+    });
     // No artificial splash delay: bootstrap runs behind the
     // splash and Home appears the moment it is ready.
     Future<void>(() async {
       if (!mounted) return;
-      // v2 flow: explicit screen, user taps Allow, THEN Android
-      // shows system dialogs. (v1 set its flag before a timer-fired
-      // request; a swallowed request meant no prompt, ever.)
       final needs = await widget.state.needsPermissionFlow;
       if (!mounted) return;
       setState(() {
@@ -119,26 +132,50 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
         _needsPermissions = needs;
       });
       _wasLocked = widget.state.appLock.locked;
-      if (!needs && !widget.state.appLock.locked) {
-        // Deep link (xgroup://join?g=… / https://x-group.is-a.dev/#g=…)
-        // wins over last-chat restore. Fragment links only reach
-        // the app when Android App Links verify; pasting the link
-        // in Join-with-link always works.
-        final route =
-            WidgetsBinding.instance.platformDispatcher.defaultRouteName;
-        final roomId = GroupMetaProtocol.parseInvite(route);
-        if (roomId != null && mounted) {
-          await Navigator.of(context).push(
-            MaterialPageRoute<void>(
-              builder: (_) =>
-                  JoinGroupScreen(state: widget.state, roomId: roomId),
-            ),
-          );
-        } else {
-          await _restoreLastChat();
-        }
+      // Cold link: Android intent first, route name fallback.
+      String? cold;
+      try {
+        cold = await _deepLinkChannel.invokeMethod<String>('getInitialLink');
+      } catch (_) {}
+      cold ??= WidgetsBinding.instance.platformDispatcher.defaultRouteName;
+      final link = DeepLinks.parse(cold);
+      if (link != null) {
+        _pendingLink = link;
       }
+      await _maybeHandlePending();
     });
+  }
+
+  void _queueLink(String raw) {
+    final link = DeepLinks.parse(raw);
+    if (link == null) return;
+    _pendingLink = link;
+    unawaited(_maybeHandlePending());
+  }
+
+  bool get _gatesClear =>
+      _splashDone &&
+      widget.state.ready &&
+      _needsPermissions == false &&
+      (_setupDone || !widget.state.needsIdentitySetup) &&
+      !widget.state.appLock.locked;
+
+  /// Deep link wins over last-chat restore, but only after
+  /// permissions, first-open ID setup and app unlock.
+  Future<void> _maybeHandlePending() async {
+    if (!_gatesClear || _handlingLink) return;
+    final link = _pendingLink;
+    if (link == null) {
+      await _restoreLastChat();
+      return;
+    }
+    _pendingLink = null;
+    _handlingLink = true;
+    try {
+      await openDeepLink(context, widget.state, link);
+    } finally {
+      _handlingLink = false;
+    }
   }
 
   bool _wasLocked = false;
@@ -146,7 +183,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
     final locked = widget.state.appLock.locked;
     if (_wasLocked && !locked && _splashDone) {
       // Just unlocked: now deep-link/last-chat restore may run.
-      _restoreLastChat();
+      unawaited(_maybeHandlePending());
     }
     _wasLocked = locked;
   }
@@ -181,6 +218,12 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
+              leading: const Icon(Icons.person_search),
+              title: const Text('New message'),
+              subtitle: const Text('Find a person by name, @username or code'),
+              onTap: () => Navigator.pop(context, 'message'),
+            ),
+            ListTile(
               leading: const Icon(Icons.group_add),
               title: Text(widget.state.strings.newGroup),
               onTap: () => Navigator.pop(context, 'new'),
@@ -195,7 +238,13 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
       ),
     );
     if (!mounted) return;
-    if (choice == 'new') {
+    if (choice == 'message') {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => SearchScreen(state: widget.state),
+        ),
+      );
+    } else if (choice == 'new') {
       await _newGroup();
     } else if (choice == 'join' && mounted) {
       await showJoinWithLinkDialog(context, widget.state);
@@ -204,31 +253,58 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
 
   Future<void> _newGroup() async {
     final controller = TextEditingController();
+    String? error;
     final name = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(widget.state.strings.newGroup),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 40,
-          decoration: InputDecoration(hintText: widget.state.strings.groupName),
+      builder: (context) => StatefulBuilder(
+        builder: (context, setState) => AlertDialog(
+          title: Text(widget.state.strings.newGroup),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLength: 40,
+            decoration: InputDecoration(
+              hintText: widget.state.strings.groupName,
+              errorText: error,
+            ),
+            onChanged: (_) => setState(() => error = null),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(widget.state.strings.cancel),
+            ),
+            FilledButton(
+              onPressed: () {
+                final clean = GroupMetaProtocol.cleanName(controller.text);
+                if (clean.isEmpty) {
+                  setState(
+                    () =>
+                        error = 'Give the group a name (up to 40 characters).',
+                  );
+                } else {
+                  Navigator.pop(context, clean);
+                }
+              },
+              child: Text(widget.state.strings.create),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(widget.state.strings.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text),
-            child: Text(widget.state.strings.create),
-          ),
-        ],
       ),
     );
-    if (name == null || name.trim().isEmpty || !mounted) return;
-    final chat = await widget.state.createGroup(name);
-    if (mounted) await openChat(context, widget.state, chat);
+    if (name == null || !mounted) return;
+    try {
+      final chat = await widget.state.createGroup(name);
+      if (mounted) await openChat(context, widget.state, chat);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('$e'.replaceFirst('Invalid argument(s): ', '')),
+          ),
+        );
+      }
+    }
   }
 
   @override
@@ -241,6 +317,33 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
   }
 
   Widget _buildRoot(BuildContext context) {
+    if (widget.state.bootstrapError != null) {
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Image.asset('assets/logo.png', width: 96, height: 96),
+                const SizedBox(height: 16),
+                Text(
+                  'X Group could not start',
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
+                const SizedBox(height: 12),
+                Text(widget.state.bootstrapError!, textAlign: TextAlign.center),
+                const SizedBox(height: 20),
+                FilledButton(
+                  onPressed: () => widget.state.bootstrap(),
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     if (!_splashDone || !widget.state.ready) {
       return Scaffold(
         body: Center(
@@ -264,7 +367,17 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
         onDone: () async {
           if (!mounted) return;
           setState(() => _needsPermissions = false);
-          await _restoreLastChat();
+          await _maybeHandlePending();
+        },
+      );
+    }
+    if (!_setupDone && widget.state.needsIdentitySetup) {
+      return SetupIdScreen(
+        state: widget.state,
+        onDone: () {
+          if (!mounted) return;
+          setState(() => _setupDone = true);
+          unawaited(_maybeHandlePending());
         },
       );
     }
@@ -348,7 +461,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
             ? null
             : FloatingActionButton(
                 onPressed: _newChatSheet,
-                tooltip: widget.state.strings.newGroupOrJoin,
+                tooltip: 'New message',
                 child: const Icon(Icons.chat, size: 26),
               ),
       ),

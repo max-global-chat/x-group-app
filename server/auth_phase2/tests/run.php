@@ -130,5 +130,18 @@ check('photo data url rejects junk',
     !xg_auth2_photo_data_url_ok('data:image/png;base64,AAAA'));
 check('photo data url rejects null', !xg_auth2_photo_data_url_ok(null));
 
+/* Fail-closed config + JWKS kid check. */
+check('placeholder secret rejected',
+    xg_auth2_is_placeholder('REPLACE-WITH-A-LONG-RANDOM-STRING'));
+check('placeholder smtp rejected',
+    xg_auth2_is_placeholder('no-reply@example.com'));
+check('real-looking value accepted',
+    !xg_auth2_is_placeholder('a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6'));
+check('jwks kid present', xg_auth2_jwks_has_kid($jwks, $jwt));
+check('jwks kid absent', !xg_auth2_jwks_has_kid(
+    array('keys' => array(array('kid' => 'other'))), $jwt));
+check('lockout decay maths still locks at 5',
+    xg_auth2_lockout_after_fail(4, 2000) === array(5, 2600));
+
 echo $fail === 0 ? "\nALL PASS\n" : "\n$fail FAILURES\n";
 exit($fail === 0 ? 0 : 1);
