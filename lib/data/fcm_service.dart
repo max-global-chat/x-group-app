@@ -75,11 +75,12 @@ Future<void> fcmBackgroundHandler(RemoteMessage message) async {
       await NotificationService().showMessage(
         chatId: wake.room != null && Rooms.isValid(wake.room!)
             ? wake.room!
-            : 'saved',
+            : NotificationService.homePayload,
         title: 'X Group',
         body: 'New message',
         showPreview: false,
         badgeCount: 0,
+        actions: false,
       );
     } catch (_) {}
   }
@@ -209,7 +210,23 @@ class FcmPushService implements PushService {
   bool? proofVerified;
   bool? pubStored;
   bool? serverFcmConfigured;
+
+  /// Server-confirmed room count (what the server stored, after
+  /// its own filtering/cap) — diagnostics show this, never the
+  /// requested list and never room ids.
   int? serverRooms;
+
+  /// Rooms the server refused because the group is at the
+  /// 5,000 cap (count only; ids stay off diagnostics).
+  int serverFullRooms = 0;
+
+  /// Last proof-specific failure, kept separate from the
+  /// room-interest registration result: a rejected proof must
+  /// not lose room wakes, and diagnostics must say plainly
+  /// that first-contact DMs cannot wake yet.
+  String? lastProofError;
+  DateTime? nextRetryAt;
+  int get retryAttempt => _retryAttempt;
 
   /// Last wake seen by THIS process (background wakes persist
   /// theirs in the DB; diagnostics merge both).
@@ -234,6 +251,57 @@ class FcmPushService implements PushService {
   }
 
   bool get configured => _configured;
+
+  /// Safe diagnostics block: counts and states only — never
+  /// room ids, the token, or the identity fingerprint (the
+  /// old Settings text listed every registered room id).
+  List<String> diagnosticsLines() {
+    String yn(bool? v, {String unknown = 'unknown'}) =>
+        v == null ? unknown : (v ? 'yes' : 'no');
+    final at = lastRegistrationAt;
+    final hhmm = at == null
+        ? 'never'
+        : '${at.hour.toString().padLeft(2, '0')}:'
+              '${at.minute.toString().padLeft(2, '0')}';
+    return [
+      'Firebase configured: ${yn(configured)}',
+      'FCM token on this phone: ${yn(tokenPresent)}',
+      if (lastTokenError != null) 'Token error: $lastTokenError',
+      'Push supported: ${supported ?? 'unknown'}, '
+          'permission: ${authorizationStatus ?? 'unknown'}, '
+          'token attempts: $tokenAttempts',
+      'Registered with server: '
+          '${lastRegistrationOk == null
+              ? 'not yet'
+              : lastRegistrationOk!
+              ? 'yes'
+              : 'partial/no — retrying automatically'}'
+          ' (last attempt $hhmm)',
+      if (lastRegistrationError != null) 'Registration: $lastRegistrationError',
+      if (lastProofError != null && lastRegistrationOk == true)
+        'Proof: $lastProofError',
+      'Server Firebase configured: '
+          '${serverFcmConfigured == null
+              ? 'unknown'
+              : serverFcmConfigured!
+              ? 'yes'
+              : 'NO — server cannot send wakes'}',
+      'Identity proof stored (first-contact DM wake): '
+          '${pubStored == null
+              ? 'unknown'
+              : pubStored!
+              ? 'yes'
+              : 'NO — new DMs cannot wake this phone'}',
+      'Rooms confirmed by server: ${serverRooms ?? 'unknown'}'
+          ' (${registeredMuted.length} muted excluded'
+          '${serverFullRooms > 0 ? ', $serverFullRooms full at 5,000 cap — those groups cannot wake this phone' : ''})',
+      if (nextRetryAt != null)
+        'Next registration retry: '
+            '${nextRetryAt!.hour.toString().padLeft(2, '0')}:'
+            '${nextRetryAt!.minute.toString().padLeft(2, '0')}'
+            ' (attempt ${_retryAttempt + 1})',
+    ];
+  }
 
   @override
   String get transportName => _configured
@@ -306,6 +374,25 @@ class FcmPushService implements PushService {
     final old = token;
     if (fresh != token) {
       _registeredKey = null;
+      // Rotation: every server-confirmed fact belonged to the
+      // OLD token. Clear it — a stale lastRegistrationOk=true
+      // both lied in diagnostics and blocked _scheduleRetry,
+      // so a failed re-registration never retried.
+      lastRegistrationOk = null;
+      lastRegistrationAt = null;
+      lastRegistrationError = null;
+      lastProofError = null;
+      proofVerified = null;
+      pubStored = null;
+      serverFcmConfigured = null;
+      serverRooms = null;
+      serverFullRooms = 0;
+      registeredRooms = const [];
+      registeredMuted = const [];
+      _retryAttempt = 0;
+      _retryTimer?.cancel();
+      nextRetryAt = null;
+      nextRetryAt = null;
       // Retire the rotated token server-side so it cannot wake
       // (or be counted) alongside the new one.
       if (old != null && old.isNotEmpty) {
@@ -317,7 +404,26 @@ class FcmPushService implements PushService {
     unawaited(refreshRegistration());
   }
 
+  /// Explicit permission ask — permission flow / Settings
+  /// only, on a user tap. fetchToken/tryInit/register must
+  /// NEVER prompt: they run on every open and on diagnostics
+  /// refresh, where a surprise system dialog (or a re-ask
+  /// after "Not now") breaks the first-open flow contract.
+  Future<void> requestPermission() async {
+    if (!_configured) return;
+    try {
+      await gateway.requestPermission().timeout(tokenTimeout);
+      authorizationStatus = await gateway.authorizationStatus().timeout(
+        tokenTimeout,
+      );
+    } catch (e) {
+      lastTokenError = 'requestPermission ${describeError(e)}';
+    }
+    await fetchToken();
+  }
+
   /// Fetch the token now (every open / diagnostics refresh).
+  /// Reads permission state; never requests it.
   Future<void> fetchToken() async {
     if (!_configured) return;
     tokenAttempts++;
@@ -327,12 +433,6 @@ class FcmPushService implements PushService {
       authorizationStatus = await gateway.authorizationStatus().timeout(
         tokenTimeout,
       );
-      if (authorizationStatus == 'notDetermined') {
-        await gateway.requestPermission().timeout(tokenTimeout);
-        authorizationStatus = await gateway.authorizationStatus().timeout(
-          tokenTimeout,
-        );
-      }
     } catch (e) {
       lastTokenError = 'settings ${describeError(e)}';
     }
@@ -371,11 +471,14 @@ class FcmPushService implements PushService {
   /// on every chat-list change; only real changes hit the API.
   void _scheduleRetry() {
     _retryTimer?.cancel();
+    nextRetryAt = null;
     if (lastRegistrationOk == true) return;
     final delay = Duration(
       seconds: [10, 30, 90, 300][_retryAttempt.clamp(0, 3)],
     );
+    nextRetryAt = DateTime.now().add(delay);
     _retryTimer = Timer(delay, () {
+      nextRetryAt = null;
       _retryAttempt++;
       unawaited(() async {
         if (!tokenPresent) await fetchToken();
@@ -423,18 +526,44 @@ class FcmPushService implements PushService {
         '${sortedRooms.join(',')}|${sortedMuted.join(',')}';
     if (key == _registeredKey) return;
     final proof = await _registrationProof(current, sortedRooms, sortedMuted);
-    final result = await api.registerPushToken(
+    var result = await api.registerPushToken(
       current,
       deviceId(),
       rooms: sortedRooms,
       muted: sortedMuted,
-      pubkey: pub.isEmpty ? null : pub,
+      // Pubkey only ever travels with its signed proof; a bare
+      // pub claim is ignored server-side and must not be sent.
+      pubkey: proof == null || pub.isEmpty ? null : pub,
       proof: proof,
     );
+    if (proof != null && !result.ok) {
+      // The server 403s the WHOLE registration on a bad/stale
+      // proof (clock skew >300s, interest mismatch) — losing
+      // room wakes too. Retry once without proof so known
+      // rooms still wake; keep the proof error for diagnostics
+      // and keep retrying the proof on the backoff schedule.
+      final proofError = result.error ?? 'proof rejected by server';
+      final fallback = await api.registerPushToken(
+        current,
+        deviceId(),
+        rooms: sortedRooms,
+        muted: sortedMuted,
+      );
+      if (fallback.ok) {
+        lastProofError = proofError;
+        result = fallback;
+      } else {
+        // Both failed: server/network, not (only) the proof.
+        lastProofError = proofError;
+      }
+    } else if (result.ok && result.pubStored) {
+      lastProofError = null;
+    }
     proofVerified = result.proofVerified;
     pubStored = result.pubStored;
     serverFcmConfigured = result.fcmConfigured;
     serverRooms = result.rooms;
+    serverFullRooms = result.fullRooms.length;
     // Registered-but-pubkey-less is a partial failure when we
     // have an identity: known rooms wake, first-contact DMs
     // do not. Keep retrying instead of caching it as done.
@@ -442,11 +571,11 @@ class FcmPushService implements PushService {
     final ok = result.ok && (!proofExpected || result.pubStored);
     lastRegistrationError = ok
         ? null
-        : result.error ??
-              (!result.ok
-                  ? 'server did not confirm'
-                  : 'server stored no pubkey proof — '
-                        'first-contact DMs cannot wake this phone yet');
+        : !result.ok
+        ? result.error ?? 'server did not confirm'
+        : 'rooms registered, but no pubkey proof stored'
+              '${lastProofError == null ? '' : ' ($lastProofError)'}'
+              ' — first-contact DMs cannot wake this phone yet';
     lastRegistrationOk = ok;
     lastRegistrationAt = DateTime.now();
     if (ok) {
@@ -455,6 +584,7 @@ class FcmPushService implements PushService {
       registeredMuted = sortedMuted;
       _retryAttempt = 0;
       _retryTimer?.cancel();
+      nextRetryAt = null;
     } else {
       registeredRooms = sortedRooms;
       registeredMuted = sortedMuted;
@@ -491,6 +621,12 @@ class FcmPushService implements PushService {
 
       final event = await NostrEvent.sign(
         secret: secretFn(),
+        // Server rejects proofs >300s from ITS clock; sign at
+        // server-adjusted time when a health sample seeded the
+        // offset (clamped ±5min in ClockSkew), else local time.
+        createdAtSeconds: api.clockSkew == null
+            ? null
+            : api.serverNowMs() ~/ 1000,
         kind: 1,
         tags: [
           ['c', 'fcmreg'],

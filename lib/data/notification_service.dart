@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 /// Local notifications: the surface both live sync and the FCM
@@ -24,7 +26,30 @@ class NotificationService {
 
   static const actionReply = 'reply';
   static const actionMarkRead = 'mark_read';
-  static const actionMute = 'mute';
+
+  /// Mute durations. Android shows at most 3 actions in the
+  /// shade, so Reply / Mark read / Mute 1h are the visible
+  /// three; 8h and always are handled end-to-end (wake_service)
+  /// for any surface that can offer them (chat mute menu).
+  static const actionMute = 'mute'; // always
+  static const actionMute1h = 'mute_1h';
+  static const actionMute8h = 'mute_8h';
+  static bool isMuteAction(String actionId) =>
+      actionId == actionMute ||
+      actionId == actionMute1h ||
+      actionId == actionMute8h;
+
+  /// Mute length for an action; null = always (no expiry).
+  static Duration? muteDurationFor(String actionId) => switch (actionId) {
+    actionMute1h => const Duration(hours: 1),
+    actionMute8h => const Duration(hours: 8),
+    _ => null,
+  };
+
+  /// Summary / invalid-room tap target: Home, never Saved
+  /// messages. Not a chat id — tap handlers must treat it (and
+  /// any unknown id) as "stay on Home".
+  static const homePayload = '__home__';
   static const groupKey = 'xgroup_messages';
   static int get summaryId => idForChat('__summary__');
 
@@ -39,6 +64,67 @@ class NotificationService {
   final Map<String, List<(String, String, int)>> _lines = {};
   bool sound = true;
   bool vibrate = true;
+
+  /// Grouped lines must survive isolate death: every closed-app
+  /// wake is a fresh isolate, so in-memory lines alone made
+  /// each wake replace the grouped notification with a single
+  /// line. The owner wires these to DB settings
+  /// (`notif_lines:<chatId>`, see wake_service.wireLineStore);
+  /// lines are the already-redacted title/body shown in the
+  /// shade (generic when preview is off or the chat is locked),
+  /// capped at 5, dropped after 24h, cleared on cancel.
+  Future<List<(String, String, int)>> Function(String chatId)? loadLines;
+  Future<void> Function(String chatId, List<(String, String, int)> lines)?
+  saveLines;
+
+  static String encodeLines(List<(String, String, int)> lines) => jsonEncode([
+    for (final l in lines)
+      {
+        't': l.$1.length > 80 ? l.$1.substring(0, 80) : l.$1,
+        'b': l.$2.length > 200 ? l.$2.substring(0, 200) : l.$2,
+        'at': l.$3,
+      },
+  ]);
+
+  static List<(String, String, int)> decodeLines(String? raw, {int? nowMs}) {
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final cutoff =
+          (nowMs ?? DateTime.now().millisecondsSinceEpoch) - 86400000;
+      final out = <(String, String, int)>[];
+      for (final e in decoded) {
+        if (e is Map &&
+            e['t'] is String &&
+            e['b'] is String &&
+            e['at'] is num) {
+          final at = (e['at'] as num).toInt();
+          if (at >= cutoff) out.add((e['t'] as String, e['b'] as String, at));
+        }
+      }
+      return out.length > 5 ? out.sublist(out.length - 5) : out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Apply the user's sound/vibrate toggles. Call on load (the
+  /// toggles were read into AppState but never pushed here, so
+  /// a restart silently re-enabled sound+vibrate until the
+  /// user re-toggled) and on every toggle change.
+  void applySoundVibrate({required bool sound, required bool vibrate}) {
+    this.sound = sound;
+    this.vibrate = vibrate;
+  }
+
+  /// Real channel the next alert will use (diagnostics must
+  /// not hard-code "sound + vibrate").
+  String get activeChannelId => channelIdFor(sound: sound, vibrate: vibrate);
+  String get channelDescription =>
+      'Channel: Messages ($activeChannelId, high importance, '
+      'sound ${sound ? 'on' : 'off'}, '
+      'vibrate ${vibrate ? 'on' : 'off'}, badge on)';
   bool _ready = false;
   String? _launchChatId;
 
@@ -179,10 +265,35 @@ class NotificationService {
             silent: true,
           ),
         ),
-        payload: 'saved',
+        payload: homePayload,
       );
     } catch (_) {}
   }
+
+  /// Shade actions (Android cap: 3 visible). Locked chats and
+  /// non-chat payloads get none — callers pass actions:false
+  /// for locked chats so Reply cannot bypass the lock.
+  static List<AndroidNotificationAction> shadeActions(String chatId) =>
+      (chatId == 'saved' || chatId == homePayload)
+      ? const []
+      : const [
+          AndroidNotificationAction(
+            actionReply,
+            'Reply',
+            inputs: [AndroidNotificationActionInput(label: 'Reply…')],
+            semanticAction: SemanticAction.reply,
+          ),
+          AndroidNotificationAction(
+            actionMarkRead,
+            'Mark read',
+            semanticAction: SemanticAction.markAsRead,
+          ),
+          AndroidNotificationAction(
+            actionMute1h,
+            'Mute 1h',
+            semanticAction: SemanticAction.mute,
+          ),
+        ];
 
   Future<void> showMessage({
     required String chatId,
@@ -203,9 +314,22 @@ class NotificationService {
     final alert = shouldAlert(_lastAlertAt[chatId], nowMs);
     if (alert) _lastAlertAt[chatId] = nowMs;
     final channel = _channelFor(sound && alert, vibrate && alert);
-    final lines = _lines.putIfAbsent(chatId, () => []);
+    var lines = _lines[chatId];
+    if (lines == null) {
+      // Fresh isolate (closed-app wake): restore grouped lines
+      // persisted by the previous isolate instead of replacing
+      // the group with this single line.
+      lines = [];
+      try {
+        lines.addAll(await loadLines?.call(chatId) ?? const []);
+      } catch (_) {}
+      _lines[chatId] = lines;
+    }
     lines.add((title, text, whenMs ?? nowMs));
     if (lines.length > 5) lines.removeRange(0, lines.length - 5);
+    try {
+      await saveLines?.call(chatId, List.of(lines));
+    } catch (_) {}
     await _plugin.show(
       idForChat(chatId),
       title,
@@ -240,26 +364,7 @@ class NotificationService {
                 ),
             ],
           ),
-          actions: actions && chatId != 'saved'
-              ? const [
-                  AndroidNotificationAction(
-                    actionReply,
-                    'Reply',
-                    inputs: [AndroidNotificationActionInput(label: 'Reply…')],
-                    semanticAction: SemanticAction.reply,
-                  ),
-                  AndroidNotificationAction(
-                    actionMarkRead,
-                    'Mark read',
-                    semanticAction: SemanticAction.markAsRead,
-                  ),
-                  AndroidNotificationAction(
-                    actionMute,
-                    'Mute',
-                    semanticAction: SemanticAction.mute,
-                  ),
-                ]
-              : const [],
+          actions: actions ? shadeActions(chatId) : const [],
         ),
         iOS: DarwinNotificationDetails(
           presentAlert: true,
@@ -281,6 +386,7 @@ class NotificationService {
     required String title,
     required List<String> lines,
     int badgeCount = 0,
+    bool actions = true,
   }) async {
     await init();
     final count = lines.length;
@@ -302,26 +408,7 @@ class NotificationService {
           visibility: NotificationVisibility.private,
           groupKey: groupKey,
           groupAlertBehavior: GroupAlertBehavior.children,
-          actions: chatId != 'saved'
-              ? const [
-                  AndroidNotificationAction(
-                    actionReply,
-                    'Reply',
-                    inputs: [AndroidNotificationActionInput(label: 'Reply…')],
-                    semanticAction: SemanticAction.reply,
-                  ),
-                  AndroidNotificationAction(
-                    actionMarkRead,
-                    'Mark read',
-                    semanticAction: SemanticAction.markAsRead,
-                  ),
-                  AndroidNotificationAction(
-                    actionMute,
-                    'Mute',
-                    semanticAction: SemanticAction.mute,
-                  ),
-                ]
-              : const [],
+          actions: actions ? shadeActions(chatId) : const [],
           styleInformation: InboxStyleInformation(
             lines.take(6).toList(),
             contentTitle: title,
@@ -343,6 +430,9 @@ class NotificationService {
   Future<void> cancelForChat(String chatId) async {
     _lines.remove(chatId);
     _lastAlertAt.remove(chatId);
+    try {
+      await saveLines?.call(chatId, const []);
+    } catch (_) {}
     try {
       await init();
       await _plugin.cancel(idForChat(chatId));
