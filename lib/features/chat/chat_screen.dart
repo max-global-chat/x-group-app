@@ -73,11 +73,18 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _focusDone = false;
   final _focusKey = GlobalKey();
 
-  /// Unsent composer text per chat, kept for this app session so
-  /// leaving and re-entering a chat does not lose a draft.
-  /// (Persisting drafts + a Home "Draft" label needs app_state;
-  /// noted for the core fixer.)
-  static final Map<String, String> _drafts = {};
+  /// Persistent draft (AppState draftFor/saveDraft/clearDraft,
+  /// DB settings): survives leaving the chat AND closing the
+  /// app. Saves are debounced; dispose flushes the last text.
+  Timer? _draftTimer;
+  String _lastSavedDraft = '';
+
+  void _saveDraftNow() {
+    final text = _composer.text;
+    if (text == _lastSavedDraft) return;
+    _lastSavedDraft = text;
+    unawaited(widget.state.saveDraft(widget.chat.id, text));
+  }
 
   /// Live chat row (name/logo/muted/left change under us).
   Chat get _chat =>
@@ -103,17 +110,27 @@ class _ChatScreenState extends State<ChatScreen> {
         unawaited(_loadOlder());
       }
     });
-    final draft = _drafts[widget.chat.id];
-    if (draft != null && draft.isNotEmpty) {
-      _composer.text = draft;
-      _composerEmpty = draft.trim().isEmpty;
-    }
+    unawaited(
+      widget.state.draftFor(widget.chat.id).then((draft) {
+        // Never overwrite text typed before the draft loaded.
+        if (!mounted || draft == null || draft.isEmpty) return;
+        if (_composer.text.isNotEmpty) return;
+        _lastSavedDraft = draft;
+        _composer.text = draft;
+        _composer.selection = TextSelection.collapsed(offset: draft.length);
+        if (mounted) {
+          setState(() => _composerEmpty = draft.trim().isEmpty);
+        }
+      }),
+    );
     _composer.addListener(() {
-      // Whitespace-only is not a draft worth keeping.
-      if (_composer.text.trim().isEmpty) {
-        _drafts.remove(widget.chat.id);
+      // Leading-edge save + 400ms coalesce window: the first
+      // keystroke persists at once, bursts write once more.
+      if (_draftTimer?.isActive ?? false) {
+        // trailing save reads the latest text when it fires
       } else {
-        _drafts[widget.chat.id] = _composer.text;
+        _saveDraftNow();
+        _draftTimer = Timer(const Duration(milliseconds: 400), _saveDraftNow);
       }
       final empty = _composer.text.trim().isEmpty;
       if (empty != _composerEmpty && mounted) {
@@ -126,6 +143,10 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    _draftTimer?.cancel();
+    // Flush only unsaved text (fire-and-forget: dispose
+    // cannot await, the DB write still lands).
+    _saveDraftNow();
     widget.state.removeListener(_load);
     widget.state.closedChat(widget.chat.id);
     _recordTimer?.cancel();
@@ -290,7 +311,9 @@ class _ChatScreenState extends State<ChatScreen> {
     if (text.isEmpty) return;
     try {
       await widget.state.sendText(widget.chat, text, replyTo: _replyTo);
-      _drafts.remove(widget.chat.id);
+      _draftTimer?.cancel();
+      _lastSavedDraft = '';
+      await widget.state.clearDraft(widget.chat.id);
       _composer.clear();
       setState(() => _replyTo = null);
     } on StateError catch (e) {
@@ -2603,6 +2626,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final canSend =
         !_chat.left &&
         !widget.state.isBlockedChat(_chat) &&
+        _chat.joinState != 'checking' &&
         _chat.joinState != 'waiting' &&
         _chat.joinState != 'declined' &&
         _chat.joinState != 'removed' &&
@@ -2739,6 +2763,19 @@ class _ChatScreenState extends State<ChatScreen> {
               MaterialBanner(
                 content: Text(strings.leftBanner),
                 actions: const [SizedBox.shrink()],
+              )
+            else if (_chat.joinState == 'checking')
+              MaterialBanner(
+                content: Text(strings.checkingBanner),
+                actions: [
+                  TextButton(
+                    onPressed: () async {
+                      await widget.state.retryJoinCheck(_chat.id);
+                      await _load();
+                    },
+                    child: const Text('Retry check'),
+                  ),
+                ],
               )
             else if (_chat.joinState == 'full')
               MaterialBanner(
@@ -3047,11 +3084,21 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 ),
               )
-            else if (canSend)
+            else
               ChatComposer(
                 controller: _composer,
                 empty: _composerEmpty,
                 strings: strings,
+                enabled: canSend,
+                disabledHint: switch (_chat.joinState) {
+                  'checking' => strings.checkingBanner,
+                  'waiting' => strings.waitingBanner,
+                  'full' => strings.fullBanner,
+                  'banned' => strings.bannedBanner,
+                  'declined' => strings.declinedBanner,
+                  'removed' => strings.removedBanner,
+                  _ => _chat.left ? strings.leftBanner : strings.blockedBanner,
+                },
                 enterIsSend: widget.state.enterSend,
                 onEmoji: _emojiSheet,
                 onAttach: _attachSheet,

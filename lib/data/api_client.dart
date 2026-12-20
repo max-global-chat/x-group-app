@@ -531,11 +531,7 @@ class ApiClient {
       final logo = GroupMetaProtocol.validLogo(body['logo']) ?? '';
       if (name.isEmpty) return null;
       final count = (body['memberCount'] as num?)?.toInt();
-      return (
-        name: name,
-        logo: logo,
-        memberCount: count?.clamp(0, 5000),
-      );
+      return (name: name, logo: logo, memberCount: count?.clamp(0, 5000));
     } on ApiException catch (e) {
       if (e.statusCode == 404) return null;
       rethrow;
@@ -1089,6 +1085,7 @@ class ApiClient {
     required Iterable<String> messageIds,
     required String deviceId,
     String? pubkey,
+    Map<String, dynamic>? proof,
   }) async {
     try {
       final body = await _post(
@@ -1098,6 +1095,7 @@ class ApiClient {
           messageIds: messageIds,
           deviceId: deviceId,
           pubkey: pubkey,
+          proof: proof,
         ),
       );
       return (body['purged'] as num?)?.toInt() ?? 0;

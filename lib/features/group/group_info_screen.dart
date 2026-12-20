@@ -947,6 +947,18 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
               ),
             ),
             ListTile(
+              leading: const Icon(Icons.person_add_alt),
+              title: const Text('Invite a person'),
+              subtitle: const Text(
+                'Sends them the invite link in a DM — they tap '
+                'Join Now',
+              ),
+              onTap: () {
+                Navigator.pop(context);
+                unawaited(_invitePersonSheet());
+              },
+            ),
+            ListTile(
               leading: const Icon(Icons.share),
               title: const Text('Share invite link'),
               onTap: () {
@@ -988,6 +1000,149 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           ],
         ),
       ),
+    );
+  }
+
+  /// Invite by person: search people, then DM them the
+  /// invite link (AppState.invitePersonToGroup). There is
+  /// no server roster to silently add someone — joining is
+  /// always their tap, approval groups included.
+  Future<void> _invitePersonSheet() async {
+    final group = _data?.chat ?? widget.chat;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        var query = '';
+        var results = const <Person>[];
+        var searching = false;
+        String? error;
+        Timer? debounce;
+        return StatefulBuilder(
+          builder: (context, setSheetState) => SafeArea(
+            child: Padding(
+              padding: EdgeInsets.only(
+                left: 16,
+                right: 16,
+                top: 16,
+                bottom: MediaQuery.viewInsetsOf(context).bottom + 16,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Invite a person',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'They get the invite link in a DM and tap '
+                    'Join Now. Nobody is added silently.',
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      hintText: 'Name, @username or code',
+                      prefixIcon: Icon(Icons.search),
+                      isDense: true,
+                    ),
+                    onChanged: (value) {
+                      query = value;
+                      debounce?.cancel();
+                      if (value.trim().length < 2) {
+                        setSheetState(() {
+                          results = const [];
+                          error = null;
+                          searching = false;
+                        });
+                        return;
+                      }
+                      debounce = Timer(
+                        const Duration(milliseconds: 350),
+                        () async {
+                          setSheetState(() => searching = true);
+                          try {
+                            final found = await state.api.searchPeople(value);
+                            if (query != value) return;
+                            setSheetState(() {
+                              results = found;
+                              error = null;
+                              searching = false;
+                            });
+                          } catch (_) {
+                            if (query != value) return;
+                            setSheetState(() {
+                              error =
+                                  'Search failed. Check your '
+                                  'connection and try again.';
+                              searching = false;
+                            });
+                          }
+                        },
+                      );
+                    },
+                  ),
+                  if (searching) ...[
+                    const SizedBox(height: 12),
+                    const LinearProgressIndicator(),
+                  ],
+                  if (error != null) ...[
+                    const SizedBox(height: 12),
+                    Text(error!),
+                  ],
+                  if (!searching &&
+                      query.trim().length >= 2 &&
+                      results.isEmpty &&
+                      error == null) ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      'No one found. They may not be findable '
+                      'in people search — share the invite '
+                      'link instead.',
+                    ),
+                  ],
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (final person in results)
+                          ListTile(
+                            leading: GroupAvatar(
+                              name: person.displayName,
+                              radius: 20,
+                            ),
+                            title: Text(person.displayName),
+                            subtitle: Text(
+                              [
+                                if (person.username != null)
+                                  '@${person.username}',
+                                if (person.code != null) person.code!,
+                              ].join(' · '),
+                            ),
+                            trailing: const Icon(Icons.send),
+                            onTap: () async {
+                              Navigator.pop(sheetContext);
+                              await _guard(
+                                () => state
+                                    .invitePersonToGroup(group, person)
+                                    .then((_) {}),
+                                'Invite sent to '
+                                '${person.displayName} — they '
+                                'tap Join Now to enter.',
+                              );
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 

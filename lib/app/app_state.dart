@@ -34,6 +34,7 @@ import '../data/privacy/privacy_database.dart';
 import '../data/privacy/privacy_models.dart';
 import '../data/privacy/two_step_service.dart';
 import '../data/fcm_service.dart';
+import '../data/wake_service.dart' show wireLineStore, muteUntilKey;
 import '../data/transport/mqtt_transport.dart';
 import '../data/transport/nostr_transport.dart';
 import '../data/transport/transports_config.dart';
@@ -364,6 +365,12 @@ class AppState extends ChangeNotifier {
     textScale = double.tryParse(await db.setting('text_scale') ?? '') ?? 1.0;
     notifSound = (await db.setting('notif_sound')) != '0';
     notifVibrate = (await db.setting('notif_vibrate')) != '0';
+    // Push toggles into the notification service on load (a
+    // restart used to silently re-enable sound+vibrate) and
+    // persist grouped shade lines across isolates, foreground
+    // included — same wiring the wake isolate does.
+    notifications.applySoundVibrate(sound: notifSound, vibrate: notifVibrate);
+    wireLineStore(db, notifications);
     directoryFindable = (await db.setting('directory_findable')) == '1';
     directoryPublishState =
         await db.setting('directory_publish_state') ??
@@ -556,7 +563,6 @@ class AppState extends ChangeNotifier {
             '${DateTime.now().toLocal().hour.toString().padLeft(2, '0')}:'
                 '${DateTime.now().toLocal().minute.toString().padLeft(2, '0')} '
                 '${filed > 0 ? 'notified' : 'already-read'}'
-                '${room == null ? '' : ' ($room)'}'
                 '${filed > 0 ? ', $filed new' : ''} (foreground)',
           );
           lastWakeResult = await db.setting('last_wake_result');
@@ -736,11 +742,9 @@ class AppState extends ChangeNotifier {
         'Rooms registered: ${p.registeredRooms.length} '
         '($groups groups, $dms DMs on this phone; '
         '${p.registeredMuted.length} muted excluded, '
-        '$mutedCount muted here)'
-        '${p.registeredRooms.isEmpty ? '' : '\n${p.registeredRooms.join(', ')}'}\n'
+        '$mutedCount muted here)\n'
         'Last wake: ${lastWakeResult ?? 'none yet — close the app and have someone message you'}\n'
-        'This phone identity: ${profile.displayName}, $who, '
-        'ID ${identity.fingerprint}\n'
+        'This phone identity: ${profile.displayName}, $who\n'
         '${sync?.cryptoDiagnostics ?? 'E2EE: sync not started'}\n'
         'Note: messages sent to a different @username/identity '
         'will not wake this phone. Sign in (Account & recovery) '
@@ -757,13 +761,27 @@ class AppState extends ChangeNotifier {
   ) async {
     final chat = await db.chat(chatId);
     if (chat == null) return;
+    // Locked chat (or app locked): no shade action may
+    // mark-read, mute or reply — same refusal as the
+    // background handler; the generic alert stays until the
+    // user unlocks in the app.
+    if (chat.lockedChat || appLock.locked) return;
     switch (actionId) {
       case NotificationService.actionMarkRead:
         await db.markRead(chatId);
         await notifications.cancelForChat(chatId);
         await reloadChats();
       case NotificationService.actionMute:
+      case NotificationService.actionMute1h:
+      case NotificationService.actionMute8h:
         await setChatMuted(chat, true);
+        final duration = NotificationService.muteDurationFor(actionId);
+        await db.setSetting(
+          muteUntilKey(chatId),
+          duration == null
+              ? null
+              : '${DateTime.now().millisecondsSinceEpoch + duration.inMilliseconds}',
+        );
         await notifications.cancelForChat(chatId);
       case NotificationService.actionReply:
         final text = input?.trim() ?? '';
@@ -1101,23 +1119,10 @@ class AppState extends ChangeNotifier {
       unawaited(sync?.syncNow() ?? Future.value());
       return 'checking';
     }
-    final safety = GroupSafety.fromMeta(meta['safety']);
-    final myId = identity.deviceId ?? '';
-    final count = groups.memberCountOf(meta);
-    final String resolved;
-    if (safety.isBanned(myId)) {
-      resolved = 'banned';
-    } else if (safety.stateFor(myId) == 'removed') {
-      resolved = 'removed';
-    } else if (!GroupCap.canJoin(count, alreadyMember: false)) {
-      resolved = 'full';
-    } else {
-      resolved = switch (safety.stateFor(myId)) {
-        'waiting' => 'waiting',
-        'declined' => 'declined',
-        _ => 'joined',
-      };
-    }
+    // One resolver (GroupService): privileged/approved/
+    // grandfathered/full/banned/removed/waiting semantics
+    // must not drift between the join screen and here.
+    final resolved = await groups.resolveJoinState(roomId, metaLoaded: true);
     if (resolved != chat.joinState) {
       await db.upsertChat(chat.copyWith(joinState: resolved));
       await reloadChats();
@@ -1179,6 +1184,10 @@ class AppState extends ChangeNotifier {
 
   Future<void> setChatMuted(Chat chat, bool muted) async {
     await db.upsertChat(chat.copyWith(muted: muted));
+    // A manual mute is "always" and unmute ends any timed
+    // mute; the shade timed-mute path re-sets mute_until
+    // after calling this.
+    await db.setSetting(muteUntilKey(chat.id), null);
     await reloadChats();
   }
 
@@ -1559,15 +1568,17 @@ class AppState extends ChangeNotifier {
     _processingGaps = true;
     try {
       final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-      for (final item in await db.dueScheduled(now)) {
+      // Atomic claim (select+delete in one transaction): two
+      // flush loops / a restart mid-run can never double-send.
+      for (final item in await db.claimDueScheduled(now)) {
         final chat = await db.chat(item.chatId);
         if (chat == null) {
           // Chat not on this device yet (restore in flight):
-          // keep the claim for a later run instead of dropping
-          // the message silently.
+          // put the claim back for a later run instead of
+          // dropping the message silently.
+          await db.insertScheduled(item);
           continue;
         }
-        await db.deleteScheduled(item.id);
         if (chat.left) continue;
         try {
           await sendText(chat, item.body);

@@ -224,6 +224,7 @@ Map<String, dynamic> ackPayload({
   required Iterable<String> messageIds,
   required String deviceId,
   String? pubkey,
+  Map<String, dynamic>? proof,
 }) {
   final ids = <String>{};
   for (final id in messageIds) {
@@ -236,6 +237,7 @@ Map<String, dynamic> ackPayload({
     'deviceId': deviceId,
     'storedOnDevice': true,
     if (pubkey != null && pubkey.isNotEmpty) 'pubkey': pubkey,
+    'proof': ?proof,
   };
 }
 

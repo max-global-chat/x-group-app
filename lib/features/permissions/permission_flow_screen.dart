@@ -36,6 +36,13 @@ class _PermissionFlowScreenState extends State<PermissionFlowScreen> {
     });
     try {
       final results = await widget.state.permissions.requestFirstOpen();
+      // Explicit FCM permission ask on this user tap only —
+      // fetchToken/tryInit/register never prompt, so without
+      // this the Firebase side never got its permission ask
+      // and closed-app push stayed unregistered.
+      try {
+        await widget.state.push?.requestPermission();
+      } catch (_) {}
       await widget.state.completePermissionFlow(results);
       if (!mounted) return;
       setState(() {

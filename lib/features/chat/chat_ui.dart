@@ -257,6 +257,8 @@ class ChatComposer extends StatelessWidget {
     this.onSendLongPress,
     this.onMicLongPress,
     this.enterIsSend = true,
+    this.enabled = true,
+    this.disabledHint,
   });
 
   final TextEditingController controller;
@@ -273,6 +275,13 @@ class ChatComposer extends StatelessWidget {
   final VoidCallback? onSendLongPress;
   final VoidCallback? onMicLongPress;
   final bool enterIsSend;
+
+  /// False while the user cannot send (join checking /
+  /// waiting / full / banned / left / blocked): the field
+  /// and every button disable and the hint says why,
+  /// instead of the composer silently vanishing.
+  final bool enabled;
+  final String? disabledHint;
 
   @override
   Widget build(BuildContext context) {
@@ -303,7 +312,7 @@ class ChatComposer extends StatelessWidget {
                   children: [
                     IconButton(
                       key: const ValueKey('composer-emoji'),
-                      onPressed: onEmoji,
+                      onPressed: enabled ? onEmoji : null,
                       icon: const Icon(Icons.emoji_emotions_outlined),
                       color: muted,
                       tooltip: strings.emoji,
@@ -312,6 +321,7 @@ class ChatComposer extends StatelessWidget {
                       child: TextField(
                         key: const ValueKey('composer-field'),
                         controller: controller,
+                        enabled: enabled,
                         minLines: 1,
                         maxLines: 5,
                         textInputAction: enterIsSend
@@ -319,7 +329,9 @@ class ChatComposer extends StatelessWidget {
                             : TextInputAction.newline,
                         onSubmitted: enterIsSend ? (_) => onSend() : null,
                         decoration: InputDecoration(
-                          hintText: strings.message,
+                          hintText: enabled
+                              ? strings.message
+                              : (disabledHint ?? strings.message),
                           hintMaxLines: 1,
                           filled: false,
                           isDense: true,
@@ -334,7 +346,7 @@ class ChatComposer extends StatelessWidget {
                     ),
                     IconButton(
                       key: const ValueKey('composer-attach'),
-                      onPressed: onAttach,
+                      onPressed: enabled ? onAttach : null,
                       icon: Transform.rotate(
                         angle: -0.6,
                         child: const Icon(Icons.attach_file),
@@ -345,7 +357,7 @@ class ChatComposer extends StatelessWidget {
                     if (empty)
                       IconButton(
                         key: const ValueKey('composer-camera'),
-                        onPressed: onCamera,
+                        onPressed: enabled ? onCamera : null,
                         icon: const Icon(Icons.photo_camera_outlined),
                         color: muted,
                         tooltip: strings.camera,
@@ -356,14 +368,16 @@ class ChatComposer extends StatelessWidget {
             ),
             const SizedBox(width: 6),
             Material(
-              color: XColors.sendGreen,
+              color: enabled ? XColors.sendGreen : muted,
               shape: const CircleBorder(),
               elevation: 2,
               child: InkWell(
                 key: ValueKey(empty ? 'composer-mic' : 'composer-send'),
                 customBorder: const CircleBorder(),
-                onTap: empty ? onMic : onSend,
-                onLongPress: empty ? onMicLongPress : onSendLongPress,
+                onTap: enabled ? (empty ? onMic : onSend) : null,
+                onLongPress: enabled
+                    ? (empty ? onMicLongPress : onSendLongPress)
+                    : null,
                 child: SizedBox(
                   width: 52,
                   height: 52,

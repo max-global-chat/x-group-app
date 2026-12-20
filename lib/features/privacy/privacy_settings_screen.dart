@@ -344,7 +344,18 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
               ),
               SwitchListTile(
                 title: const Text('Findable in people search'),
-                subtitle: const Text('Off by default'),
+                subtitle: Text(switch (state.directoryPublishState) {
+                  'published' =>
+                    'On — people can find you by name, @username '
+                        'or code',
+                  'pending' => 'On — publishing to people search…',
+                  'pending-server' =>
+                    'On — waiting for the server to accept the '
+                        'listing; people cannot find you yet',
+                  _ =>
+                    'Off by default — nobody can find you in '
+                        'people search',
+                }),
                 value: state.directoryFindable,
                 onChanged: (v) => state.setPrivacy(findable: v),
               ),

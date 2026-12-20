@@ -279,6 +279,11 @@ class AppStrings {
             'लिंक से फिर जुड़ें।'
       : 'You were removed from this group. Rejoin with the '
             'invite link to take part again.';
+  String get checkingBanner => hindi
+      ? 'इस ग्रुप की जाँच हो रही है… ग्रुप के पुष्टि करने पर '
+            'संदेश खुलेंगे।'
+      : 'Checking this group… messaging unlocks once the '
+            'group confirms you.';
   String get bannedBanner => hindi
       ? 'आपको इस ग्रुप से बैन किया गया।'
       : 'You were banned from this group.';

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cryptography/cryptography.dart' show Sha256;
+
 import '../api_client.dart';
 import '../device_first.dart';
 import '../database.dart';
@@ -148,6 +150,14 @@ class SyncEngine {
         badgeCount: await db.totalUnread(),
         whenMs: message.createdAt,
         chatUnread: chat.unread,
+        // Locked/generic alerts get no shade actions: Reply
+        // must not bypass a locked chat, and a generic alert
+        // must not mark-read what the user cannot see.
+        actions:
+            !chat.lockedChat &&
+            !message.locked &&
+            !viewOnce &&
+            message.expiresAt == null,
       );
       return;
     }
@@ -186,6 +196,7 @@ class SyncEngine {
         body: lines.single,
         showPreview: true,
         badgeCount: await db.totalUnread(),
+        actions: false,
       );
       return;
     }
@@ -194,6 +205,9 @@ class SyncEngine {
       title: _digestTitles[room] ?? 'X Group',
       lines: lines,
       badgeCount: await db.totalUnread(),
+      // Digest = summary of several messages: shade Reply /
+      // Mark-read would act on the whole burst unseen.
+      actions: false,
     );
   }
 
@@ -1145,6 +1159,9 @@ class SyncEngine {
   void resetWakeCounter() {
     wakeFiledCount = 0;
     wakeAlertCount = 0;
+    // A stale success must never suppress the wake generic
+    // alert: only a pull in THIS wake may set it true.
+    lastPullOk = false;
   }
 
   /// Pull coalescing: during a room pull, alerts defer to one
@@ -1177,17 +1194,21 @@ class SyncEngine {
     String? replyToSender,
   }) {
     final text = body.toLowerCase();
-    if (text.contains('@all') || text.contains('@everyone')) return true;
-    if (username != null &&
-        username.isNotEmpty &&
-        text.contains('@${username.toLowerCase()}')) {
-      return true;
+    // Word-boundary mentions: '@allow' is not @all and
+    // '@sahil2' does not mention @sahil. The @ must not be
+    // glued to a word character before it (emails), and the
+    // name must not continue into [a-z0-9_] after it.
+    bool mentions(String name) {
+      if (name.isEmpty) return false;
+      return RegExp(
+        '(?<![a-z0-9_])@${RegExp.escape(name.toLowerCase())}'
+        '(?![a-z0-9_])',
+      ).hasMatch(text);
     }
-    if (displayName != null &&
-        displayName.isNotEmpty &&
-        text.contains('@${displayName.toLowerCase()}')) {
-      return true;
-    }
+
+    if (mentions('all') || mentions('everyone')) return true;
+    if (username != null && mentions(username)) return true;
+    if (displayName != null && mentions(displayName)) return true;
     // A reply to my message is a mention in effect.
     if (replyToSender != null &&
         displayName != null &&
@@ -1504,7 +1525,7 @@ class SyncEngine {
       // the chat is still unread, unmuted and not open.
       final chat = await db.chat(message.chatId);
       if (chat != null &&
-          !chat.muted &&
+          !await _isMutedNow(chat) &&
           chat.unread > 0 &&
           openChatId?.call() != message.chatId) {
         final unlocked = await db.messageById(message.id);
@@ -1526,6 +1547,10 @@ class SyncEngine {
                 unlocked.expiresAt == null,
             badgeCount: await db.totalUnread(),
             whenMs: unlocked.createdAt,
+            actions:
+                !chat.lockedChat &&
+                !unlocked.viewOnce &&
+                unlocked.expiresAt == null,
           );
         }
       }
@@ -1535,6 +1560,20 @@ class SyncEngine {
       }
     }
     if (changed) onChanged?.call();
+  }
+
+  /// Timed mute (`mute_until:` + chatId, set by shade actions):
+  /// expired timed mutes heal here in the filing path too —
+  /// foreground sync previously kept an expired 1h mute
+  /// silencing alerts forever until a wake healed it.
+  Future<bool> _isMutedNow(Chat chat) async {
+    if (!chat.muted) return false;
+    final until = int.tryParse(await db.setting('mute_until:${chat.id}') ?? '');
+    if (until == null) return true;
+    if (DateTime.now().millisecondsSinceEpoch < until) return true;
+    await db.setSetting('mute_until:${chat.id}', null);
+    await db.upsertChat(chat.copyWith(muted: false));
+    return false;
   }
 
   Future<bool> _file(String room, Inbound inbound, {bool notify = true}) async {
@@ -1699,13 +1738,15 @@ class SyncEngine {
         inbound.pushWorthy &&
         !isOpen &&
         chat != null &&
-        !chat.muted &&
+        !await _isMutedNow(chat) &&
         !chat.left) {
       Future<void> show() async {
         // Re-check at show time: a coalesced pull may have been
         // read/muted/opened since filing.
         final fresh = await db.chat(room);
-        if (fresh == null || fresh.muted || fresh.left) return;
+        if (fresh == null || await _isMutedNow(fresh) || fresh.left) {
+          return;
+        }
         if (openChatId?.call() == room) return;
         if (!await _smartAlertFor(room, message)) {
           // Large group, not a mention/admin: unread + badge
@@ -1744,6 +1785,11 @@ class SyncEngine {
           badgeCount: await db.totalUnread(),
           whenMs: message.createdAt,
           chatUnread: fresh.unread,
+          actions:
+              !generic &&
+              !message.locked &&
+              !inbound.viewOnce &&
+              message.expiresAt == null,
         );
         wakeAlertCount++;
       }
@@ -3067,11 +3113,45 @@ extension SyncMedia on SyncEngine {
   }
 
   Future<void> _ackStored(Message message) async {
+    // Signed proof the staged server requires (qa-interop
+    // README section 7): kind-1 event, tags g=room +
+    // c=relayack, content binds room/pub/deviceId and
+    // idsHash = sha256hex(JSON of sorted unique ids).
+    // Unsigned ACKs get 403 there (copies live until TTL).
+    Map<String, dynamic>? proof;
+    try {
+      final ids = [message.id]..sort();
+      final hash = await Sha256().hash(utf8.encode(jsonEncode(ids)));
+      final idsHash = hash.bytes
+          .map((b) => b.toRadixString(16).padLeft(2, '0'))
+          .join();
+      final event = await NostrEvent.sign(
+        secret: identity.secret,
+        kind: 1,
+        tags: [
+          ['g', message.chatId],
+          ['c', 'relayack'],
+        ],
+        content: jsonEncode({
+          'type': 'relay-ack',
+          'room': message.chatId,
+          'pub': identity.publicKeyHex,
+          'deviceId': identity.deviceId ?? 'device',
+          'idsHash': idsHash,
+          'ids': ids,
+        }),
+        createdAtSeconds: api.serverNowMs() ~/ 1000,
+      );
+      proof = event.toJson();
+    } catch (_) {
+      proof = null; // best-effort: TTL still purges
+    }
     await api.ackStored(
       room: message.chatId,
       messageIds: [message.id],
       deviceId: identity.deviceId ?? 'device',
       pubkey: identity.publicKeyHex,
+      proof: proof,
     );
   }
 

@@ -278,6 +278,7 @@ Future<WakeResult> handlePushWake({
           body: 'New message',
           showPreview: false,
           badgeCount: await db.totalUnread(),
+          actions: false,
         );
         return finish('pull-failed-generic', 0);
       }

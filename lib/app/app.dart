@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
 import '../core/theme.dart';
+import '../data/notification_service.dart';
 import '../data/group_meta.dart';
 import '../features/auth/onboarding_screen.dart';
 import '../features/explore/explore_screen.dart';
@@ -102,6 +103,14 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     widget.state.addListener(_onStateForLock);
     widget.state.notifications.onTapChat = (chatId) async {
+      // Summary / generic payload: Home, never a phantom
+      // chat (and never Saved messages).
+      if (chatId == NotificationService.homePayload) {
+        if (!mounted) return;
+        Navigator.of(context).popUntil((r) => r.isFirst);
+        setState(() => _tab = 0);
+        return;
+      }
       final chat = await widget.state.db.chat(chatId);
       if (chat == null || !mounted) return;
       if (chat.lockedChat) {
@@ -199,15 +208,28 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
     if (_restored || widget.state.appLock.locked) return;
     _restored = true;
     // Notification tap (cold start) wins over last-chat restore.
-    final id =
-        widget.state.notifications.takeLaunchChatId() ??
-        widget.state.lastChatId;
+    final launchId = widget.state.notifications.takeLaunchChatId();
+    if (launchId == NotificationService.homePayload) {
+      return; // summary tap: stay on Home
+    }
+    final id = launchId ?? widget.state.lastChatId;
     if (id == null) return;
     final chat = await widget.state.db.chat(id);
-    // Never restore straight into a locked chat.
-    if (chat != null && !chat.lockedChat && mounted) {
-      await openChat(context, widget.state, chat);
+    if (chat == null || !mounted) return;
+    if (chat.lockedChat) {
+      // A cold notification tap on a locked chat routes to
+      // the unlock flow, then opens that chat. A plain
+      // last-chat restore never does (stay on Home).
+      if (launchId != null) {
+        await openLockedChats(
+          context,
+          widget.state,
+          (c) => openChat(context, widget.state, c),
+        );
+      }
+      return;
     }
+    await openChat(context, widget.state, chat);
   }
 
   Future<void> _newChatSheet() async {
