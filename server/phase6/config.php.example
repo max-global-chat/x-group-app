@@ -1,0 +1,19 @@
+<?php
+/* Phase 6 keys to ADD to the private server config.php.
+   Placeholders only — never commit real values, never ship
+   this file to a public directory.
+   Passkeys stay disabled (503) until both keys are real:
+   - passkey_rp_id: the registrable domain the app/web runs
+     under (Android Credential Manager also needs the app's
+     signing-cert fingerprint in /.well-known/assetlinks.json
+     on this domain — client deploy step, docs/PHASE6.md).
+   - passkey_origins: exact WebAuthn origins allowed, e.g.
+     'https://x-group.is-a.dev' and the Android origin
+     'android:apk-key-hash:<base64url-sha256-of-signing-cert>'. */
+return array(
+    'passkey_rp_id' => 'REPLACE-ME',
+    'passkey_origins' => array(
+        // 'https://x-group.is-a.dev',
+        // 'android:apk-key-hash:REPLACE-ME',
+    ),
+);
