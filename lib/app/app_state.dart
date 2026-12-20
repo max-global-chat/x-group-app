@@ -30,6 +30,8 @@ import '../data/sticker_service.dart';
 import '../data/models.dart';
 import '../data/permission_service.dart';
 import '../data/notification_service.dart';
+import '../data/p6_settings.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import '../data/privacy/app_lock_service.dart';
 import '../data/privacy/privacy_database.dart';
 import '../data/privacy/privacy_models.dart';
@@ -135,9 +137,21 @@ class AppState extends ChangeNotifier {
   /// Settings parity (slice 7), persisted on-device.
   String themeMode = 'system'; // system|light|dark
   String chatWallpaper = 'doodle'; // doodle|plain|marigold
-  String language = 'en'; // en|hi
+  String language = 'en'; // system|en|hi
   double textScale = 1.0; // accessibility, 0.85–1.4
-  AppStrings get strings => AppStrings(language);
+
+  /// Resolved UI language: 'system' follows the phone locale
+  /// (Hindi phones get Hindi, everything else English — the two
+  /// shipped translations; never a guessed third language).
+  String get effectiveLanguage => language == 'system'
+      ? (PlatformDispatcher.instance.locale.languageCode == 'hi' ? 'hi' : 'en')
+      : language;
+  AppStrings get strings => AppStrings(effectiveLanguage);
+
+  /// Phase-6 settings (privacy audiences, chats, appearance,
+  /// notifications, storage). Persisted as one JSON row; see
+  /// p6_settings.dart for defaults and honesty rules.
+  P6Settings p6 = P6Settings.defaults;
   bool notifSound = true;
   bool notifVibrate = true;
   bool directoryFindable = false;
@@ -156,10 +170,15 @@ class AppState extends ChangeNotifier {
   List<BlockedPerson> blocked = const [];
 
   PrivacyGate get privacyGate => PrivacyGate(
-    hidePresence: ghostMode || hideOnline,
+    hidePresence:
+        ghostMode || hideOnline || p6.lastSeen == PrivacyAudience.nobody,
     hideTyping: ghostMode || hideTyping,
     sendReadReceipts: readReceipts && !ghostMode,
   );
+
+  /// Reciprocity: hide my last-seen/online, stop seeing theirs.
+  bool get _hidePresenceBothWays =>
+      ghostMode || hideOnline || p6.lastSeen == PrivacyAudience.nobody;
 
   /// Locked chats never appear in the main list.
   List<Chat> get visibleChats =>
@@ -289,7 +308,7 @@ class AppState extends ChangeNotifier {
   }
 
   int onlineCount(String room) {
-    if (ghostMode || hideOnline) return 0;
+    if (_hidePresenceBothWays) return 0;
     final now = DateTime.now().millisecondsSinceEpoch;
     return (_online[room] ?? const {}).values
         .where((t) => now - t < 90000)
@@ -305,12 +324,12 @@ class AppState extends ChangeNotifier {
   /// the DM room; group = anyone online. Hidden when the user
   /// hides their own online status (reciprocity, WhatsApp rule).
   bool chatOnline(Chat chat) {
-    if (hideOnline || chat.kind == ChatKind.saved) return false;
+    if (_hidePresenceBothWays || chat.kind == ChatKind.saved) return false;
     return onlineCount(chat.id) > 0;
   }
 
   String? presenceLabel(Chat chat) {
-    if (hideOnline || chat.kind == ChatKind.saved) return null;
+    if (_hidePresenceBothWays || chat.kind == ChatKind.saved) return null;
     final typing = typingNames(chat.id);
     if (typing.isNotEmpty) return '${typing.join(', ')} typing…';
     if (chat.kind == ChatKind.group) {
@@ -388,6 +407,8 @@ class AppState extends ChangeNotifier {
     // persist grouped shade lines across isolates, foreground
     // included — same wiring the wake isolate does.
     notifications.applySoundVibrate(sound: notifSound, vibrate: notifVibrate);
+    p6 = P6Settings.decode(await db.setting(P6Settings.storageKey));
+    _applyP6ToServices();
     wireLineStore(db, notifications);
     directoryFindable = (await db.setting('directory_findable')) == '1';
     directoryPublishState =
@@ -491,6 +512,7 @@ class AppState extends ChangeNotifier {
         groupService: groups,
         crypto: crypto,
         privacyGate: () => privacyGate,
+        p6: p6,
       );
       sync!.digestNotifications = digestNotifications;
       sync!.onDownloadFailed = (message, reason) {
@@ -1786,7 +1808,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setLanguage(String value) async {
-    language = value == 'hi' ? 'hi' : 'en';
+    language = const {'system', 'hi'}.contains(value) ? value : 'en';
     await db.setSetting('language', language);
     notifyListeners();
   }
@@ -1809,6 +1831,260 @@ class AppState extends ChangeNotifier {
     notifications.vibrate = v;
     await db.setSetting('notif_vibrate', v ? '1' : '0');
     notifyListeners();
+  }
+
+  // ---- phase-6 settings ----
+  void _applyP6ToServices() {
+    notifications.applyPreferences(
+      vibratePattern: p6.vibratePattern,
+      ledColor: p6.ledColor,
+      badge: p6.badge,
+      highPriority: p6.highPriority,
+      messageTone: p6.messageTone,
+      statusTone: p6.statusTone,
+    );
+    sync?.p6 = p6;
+  }
+
+  /// Persist + apply a phase-6 settings change everywhere it is
+  /// enforced (notifications, sync audiences/rules, backup
+  /// cadence, badge). One write, one notify.
+  Future<void> updateP6(P6Settings next) async {
+    p6 = next;
+    await db.setSetting(P6Settings.storageKey, next.encode());
+    _applyP6ToServices();
+    // Badge toggle takes effect immediately, not next message.
+    await notifications.setBadge(await db.totalUnread());
+    notifyListeners();
+  }
+
+  static const _iconChannel = MethodChannel('dev.xgroup.app/app_icon');
+
+  /// Launcher icon variant (background colour only — the logo
+  /// is fixed). Returns false when the platform cannot switch
+  /// (iOS/test/web): the choice is still saved and the UI says
+  /// so honestly instead of pretending it applied.
+  Future<bool> setAppIcon(String icon) async {
+    await updateP6(p6.copyWith(appIcon: icon));
+    try {
+      final ok = await _iconChannel.invokeMethod<bool>('setIcon', {
+        'icon': icon,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<NetworkUsage> networkUsage() async =>
+      NetworkUsage.decode(await db.setting(NetworkUsage.storageKey));
+
+  Future<void> resetNetworkUsage() async {
+    await db.setSetting(
+      NetworkUsage.storageKey,
+      NetworkUsage(sinceMs: DateTime.now().millisecondsSinceEpoch).encode(),
+    );
+    notifyListeners();
+  }
+
+  /// Export chat history as a portable JSON file body (Chats >
+  /// Export / Transfer). Text + media *references* only: media
+  /// bytes stay on this phone (an export with every photo would
+  /// be gigabytes and a privacy hazard). View-once and locked
+  /// (undecrypted) messages are never exported; disappearing
+  /// messages export with their expiry so import keeps it.
+  /// The file is NOT encrypted — the UI warns before sharing.
+  Future<String> exportChatHistory({String? chatId}) async {
+    final all = await db.chats();
+    final selected = all
+        .where((c) => chatId == null || c.id == chatId)
+        .where((c) => c.kind != ChatKind.saved || chatId != null)
+        .take(300)
+        .toList();
+    final chatsJson = <Map<String, dynamic>>[];
+    var messageCount = 0;
+    for (final c in selected) {
+      final messages = await db.messages(c.id, limit: 5000);
+      final rows = <Map<String, dynamic>>[];
+      for (final m in messages) {
+        if (m.viewOnce || m.locked) continue;
+        if (messageCount >= 20000) break;
+        messageCount++;
+        rows.add({
+          'id': m.id,
+          'sender': m.sender,
+          'senderId': ?m.senderId,
+          'senderPubkey': ?m.senderPubkey,
+          'body': m.deleted ? '' : m.body,
+          'createdAt': m.createdAt,
+          'mine': m.mine,
+          'deleted': m.deleted,
+          'mediaName': ?m.mediaName,
+          'mediaType': ?m.mediaType,
+          'mediaSize': m.mediaSize,
+          'durationMs': m.durationMs,
+          'starred': m.starred,
+          'pinned': m.pinned,
+          'expiresAt': ?m.expiresAt,
+          'isSticker': m.isSticker,
+          'replyToId': ?m.replyToId,
+        });
+      }
+      chatsJson.add({
+        'id': c.id,
+        'kind': c.kind.name,
+        'title': c.title,
+        'username': ?c.username,
+        'peerPubkey': ?c.peerPubkey,
+        'disappearMs': c.disappearMs,
+        'archived': c.archived,
+        'favorite': c.favorite,
+        'messages': rows,
+      });
+    }
+    return const JsonEncoder.withIndent('  ').convert({
+      'kind': 'x-group-chat-export',
+      'v': 1,
+      'exportedAt': DateTime.now().millisecondsSinceEpoch,
+      'note':
+          'Plaintext export from X Group. Media files are not '
+          'included. Keep this file private.',
+      'chats': chatsJson,
+    });
+  }
+
+  /// Import a chat-history export (this app's format). Merge by
+  /// message id: existing messages/chats are never overwritten
+  /// or deleted, unread counts are untouched, and malformed or
+  /// oversized entries are skipped with a count. Returns
+  /// (chatsTouched, messagesAdded, skipped).
+  Future<({int chats, int messages, int skipped})> importChatHistory(
+    String raw,
+  ) async {
+    if (raw.length > 32 * 1024 * 1024) {
+      throw const FormatException('That export file is too large.');
+    }
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map ||
+        decoded['kind'] != 'x-group-chat-export' ||
+        decoded['v'] != 1 ||
+        decoded['chats'] is! List) {
+      throw const FormatException('That is not an X Group chat export file.');
+    }
+    var chatsTouched = 0;
+    var added = 0;
+    var skipped = 0;
+    for (final entry in (decoded['chats'] as List).take(300)) {
+      if (entry is! Map) {
+        skipped++;
+        continue;
+      }
+      final id = entry['id'];
+      final kind = entry['kind'];
+      if (id is! String ||
+          id.isEmpty ||
+          id.length > 128 ||
+          kind is! String ||
+          !const {'group', 'dm', 'saved'}.contains(kind)) {
+        skipped++;
+        continue;
+      }
+      if (await db.chat(id) == null) {
+        await db.insertChatIfAbsent(
+          Chat(
+            id: id,
+            kind: ChatKind.values.byName(kind),
+            title: ((entry['title'] as String?) ?? 'Chat').trim().isEmpty
+                ? 'Chat'
+                : (entry['title'] as String).substring(
+                    0,
+                    (entry['title'] as String).length.clamp(0, 80),
+                  ),
+            username: entry['username'] as String?,
+            peerPubkey: entry['peerPubkey'] as String?,
+            disappearMs: entry['disappearMs'] is num
+                ? (entry['disappearMs'] as num).toInt()
+                : 0,
+            archived: entry['archived'] == true,
+            favorite: entry['favorite'] == true,
+          ),
+        );
+      }
+      chatsTouched++;
+      final messages = entry['messages'];
+      if (messages is! List) continue;
+      for (final row in messages.take(5000)) {
+        if (added + skipped >= 20000) break;
+        if (row is! Map) {
+          skipped++;
+          continue;
+        }
+        final mid = row['id'];
+        final createdAt = row['createdAt'];
+        if (mid is! String ||
+            mid.isEmpty ||
+            mid.length > 128 ||
+            createdAt is! num) {
+          skipped++;
+          continue;
+        }
+        final body = row['body'] is String ? row['body'] as String : '';
+        final inserted = await db.insertIncoming(
+          Message(
+            id: mid,
+            chatId: id,
+            sender: ((row['sender'] as String?) ?? 'Someone').substring(
+              0,
+              ((row['sender'] as String?) ?? 'Someone').length.clamp(0, 80),
+            ),
+            senderId: row['senderId'] as String?,
+            senderPubkey: row['senderPubkey'] as String?,
+            body: body.length > 10000 ? body.substring(0, 10000) : body,
+            createdAt: createdAt.toInt(),
+            mine: row['mine'] == true,
+            status: MessageStatus.sent,
+            deleted: row['deleted'] == true,
+            mediaName: row['mediaName'] as String?,
+            mediaType: row['mediaType'] as String?,
+            mediaSize: row['mediaSize'] is num
+                ? (row['mediaSize'] as num).toInt()
+                : 0,
+            durationMs: row['durationMs'] is num
+                ? (row['durationMs'] as num).toInt()
+                : 0,
+            starred: row['starred'] == true,
+            pinned: row['pinned'] == true,
+            expiresAt: row['expiresAt'] is num
+                ? (row['expiresAt'] as num).toInt()
+                : null,
+            isSticker: row['isSticker'] == true,
+            replyToId: row['replyToId'] as String?,
+          ),
+          countUnread: false,
+        );
+        if (inserted) {
+          added++;
+        } else {
+          skipped++; // already here — merge, never duplicate
+        }
+      }
+    }
+    await reloadChats();
+    return (chats: chatsTouched, messages: added, skipped: skipped);
+  }
+
+  /// Clear every chat's history on this phone (Chats > Chat
+  /// history). Chats/groups/identity stay; messages and their
+  /// media files go. Saved messages are kept unless asked.
+  Future<int> clearAllChatHistory({bool includeSaved = false}) async {
+    var cleared = 0;
+    for (final c in await db.chats()) {
+      if (c.kind == ChatKind.saved && !includeSaved) continue;
+      await db.clearChatMessages(c.id);
+      cleared++;
+    }
+    await reloadChats();
+    return cleared;
   }
 
   Future<void> setPrivacy({
@@ -2052,6 +2328,9 @@ class AppState extends ChangeNotifier {
 
   // ---- status ----
   List<String> resolveStatusRooms(StatusAudience audience) {
+    // Status audience "Nobody" (Privacy): no rooms, posting
+    // refused with an honest message in postStatus.
+    if (!p6.statusSharing) return const [];
     final joined = chats.where(
       (c) => !c.left && c.joinState == 'joined' && !c.blocked,
     );
@@ -2088,7 +2367,10 @@ class AppState extends ChangeNotifier {
     final rooms = resolveStatusRooms(aud);
     if (rooms.isEmpty) {
       throw StateError(
-        aud.kind == StatusAudienceKind.groups
+        !p6.statusSharing
+            ? 'Status sharing is paused (Privacy > Status: Nobody). '
+                  'Turn it back on to post.'
+            : aud.kind == StatusAudienceKind.groups
             ? 'Join a group first, or pick another audience.'
             : 'No chats to share with yet. Message someone first, '
                   'or pick another audience.',
@@ -2919,6 +3201,7 @@ class AppState extends ChangeNotifier {
         'notif_sound': notifSound ? '1' : '0',
         'notif_vibrate': notifVibrate ? '1' : '0',
         'avatar_color': '$avatarColorIndex',
+        'p6_settings': p6.encode(),
       },
     };
   }
@@ -3221,6 +3504,14 @@ class AppState extends ChangeNotifier {
   /// Debounced auto-backup while signed in (was: bundle only
   /// written at sign-in, so other devices restored stale state).
   void scheduleBackupSync() {
+    // Backup frequency (Chats settings): auto-sync only when
+    // due. Sign-in restore and manual backup are unaffected.
+    if (!p6.backupDue(
+      int.tryParse(lastBackupAt ?? ''),
+      DateTime.now().millisecondsSinceEpoch,
+    )) {
+      return;
+    }
     if (_accountPassword == null ||
         _recoveryBlocked ||
         _bundleAccount == null ||
@@ -3509,7 +3800,7 @@ class AppState extends ChangeNotifier {
       await db.setSetting('theme_mode', themeMode);
     }
     final lang = raw['language'];
-    if (lang == 'en' || lang == 'hi') {
+    if (lang == 'en' || lang == 'hi' || lang == 'system') {
       language = lang as String;
       await db.setSetting('language', language);
     }
@@ -3549,6 +3840,12 @@ class AppState extends ChangeNotifier {
     await applyFlag('read_receipts', 'read_receipts', (v) => readReceipts = v);
     await applyFlag('notif_sound', 'notif_sound', (v) => notifSound = v);
     await applyFlag('notif_vibrate', 'notif_vibrate', (v) => notifVibrate = v);
+    final p6Raw = raw['p6_settings'];
+    if (p6Raw is String && p6Raw.isNotEmpty) {
+      p6 = P6Settings.decode(p6Raw);
+      await db.setSetting(P6Settings.storageKey, p6.encode());
+      _applyP6ToServices();
+    }
     final color = int.tryParse('${raw['avatar_color'] ?? ''}');
     if (color != null) {
       avatarColorIndex = color.clamp(0, 5);
@@ -4190,7 +4487,12 @@ class AppState extends ChangeNotifier {
       await setProfilePhoto(processed.dataUrl, checkRate: false);
       limiter.record();
       await db.setSetting('photo_change_history', limiter.encode());
-      if (accountUsername != null) {
+      // DP audience: the server copy is directory-visible, so
+      // only an Everyone audience uploads it. Contacts/Nobody
+      // DPs travel only inside encrypted rooms (publishProfile
+      // enforces the same audience per room).
+      if (accountUsername != null &&
+          p6.profilePhoto == PrivacyAudience.everyone) {
         try {
           await api.uploadProfilePhoto(processed.dataUrl);
         } on ApiException catch (e) {

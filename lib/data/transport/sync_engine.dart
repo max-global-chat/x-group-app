@@ -11,6 +11,7 @@ import '../identity_service.dart';
 import '../models.dart';
 import '../media_store.dart';
 import '../notification_service.dart';
+import '../p6_settings.dart';
 import '../crypto/signal_crypto.dart';
 import '../group_meta.dart';
 import '../group_roles.dart';
@@ -67,6 +68,7 @@ class SyncEngine {
     CryptoService? crypto,
     GroupService? groupService,
     this.privacyGate,
+    this.p6 = P6Settings.defaults,
   }) : mediaStore = mediaStore ?? MediaStore(),
        blossom = blossom ?? BlossomClient(),
        crypto = crypto ?? SignalCrypto(db: db, identity: identity) {
@@ -264,11 +266,76 @@ class SyncEngine {
   final PrivacyGate Function()? privacyGate;
   PrivacyGate get gate => privacyGate?.call() ?? PrivacyGate.open;
 
+  bool _audienceAllowsRoom(
+    PrivacyAudience audience,
+    String settingId,
+    Chat? chat,
+    String room,
+  ) => audience.allowsRoom(
+    isDm: chat?.kind == ChatKind.dm || Rooms.isDm(room),
+    peerPubkey: chat?.peerPubkey,
+    excepted: p6.exceptedFor(settingId),
+  );
+
+  /// Auto-download decision: per-chat override wins, then the
+  /// global toggle + per-network/type rule + per-network size
+  /// cap (phase-6). View-once always downloads (private store).
+  bool _autoDownloadAllowed(Chat? chat, Message message) {
+    if (message.viewOnce) return true;
+    return switch (chat?.autoDownload) {
+      'always' => true,
+      'never' => false,
+      _ =>
+        autoDownloadMedia &&
+            deviceFirst.shouldAutoDownload(
+              mediaKindOf(
+                mimeType: message.mediaType,
+                fileName: message.mediaName,
+              ),
+              networkKind,
+            ) &&
+            p6.autoDownloadSizeAllowed(message.mediaSize, networkKind.name),
+    };
+  }
+
+  Future<void> _recordUsage({
+    int sent = 0,
+    int received = 0,
+    int sentMedia = 0,
+    int receivedMedia = 0,
+  }) async {
+    try {
+      final usage = NetworkUsage.decode(
+        await db.setting(NetworkUsage.storageKey),
+      );
+      await db.setSetting(
+        NetworkUsage.storageKey,
+        usage
+            .add(
+              sent: sent,
+              received: received,
+              sentMedia: sentMedia,
+              receivedMedia: receivedMedia,
+            )
+            .encode(),
+      );
+    } catch (_) {
+      // Counters are informational; never break sync for them.
+    }
+  }
+
   /// Device-first: per-network/type auto-download, gallery
   /// save, and ACK-purge of the server relay copy once the
   /// message/media is stored on this phone.
   DeviceFirstSettings deviceFirst;
   NetworkKind networkKind;
+
+  /// Phase-6 settings, kept current by AppState (UI isolate)
+  /// and loaded from the settings row in the wake isolate.
+  /// Enforced here: audiences, keep-archived, group-add,
+  /// media-visibility default, auto-download size caps,
+  /// reaction/status alerts, network-usage counters.
+  P6Settings p6;
   AdaptiveQuality get adaptiveQuality =>
       AdaptiveQuality.forNetwork(networkKind);
 
@@ -430,13 +497,26 @@ class SyncEngine {
       await flushSideEvents();
       // Bounded fanout (was fully serial: 100 rooms = 100 round
       // trips before any pull; unbounded would storm sockets).
-      final joinByRoom = {for (final c in await db.chats()) c.id: c.joinState};
+      final chatsByRoom = {for (final c in await db.chats()) c.id: c};
+      final joinByRoom = {
+        for (final e in chatsByRoom.entries) e.key: e.value.joinState,
+      };
       await runBatched(rooms, lowRam.roomConcurrency, (room) async {
         // Waiting/banned/removed: no presence/profile/bundle.
         if (Rooms.isGroup(room) && joinByRoom[room] != 'joined') return;
-        // Ghost mode / hide-online: no presence publish at all.
-        if (!gate.hidePresence) await groups.publishPresence(room);
-        await publishProfile(room);
+        // Ghost/hide-online/last-seen audience: presence only
+        // where the audience allows (contacts = DM rooms only;
+        // a group broadcast cannot exclude non-contacts).
+        if (!gate.hidePresence &&
+            _audienceAllowsRoom(
+              p6.lastSeen,
+              'lastSeen',
+              chatsByRoom[room],
+              room,
+            )) {
+          await groups.publishPresence(room);
+        }
+        await publishProfile(room, chat: chatsByRoom[room]);
       });
       await _republishOwnStatus();
       final chatById = {for (final c in await db.chats()) c.id: c};
@@ -506,6 +586,10 @@ class SyncEngine {
       await db.setMessageStatus(messageId, MessageStatus.sending);
       final ok = await _publish(message);
       if (ok) {
+        await _recordUsage(
+          sent: message.body.length + message.mediaSize,
+          sentMedia: message.mediaSize,
+        );
         await db.completeOutbox(messageId);
         if (message.viewOnce) {
           // Sender copy burns once delivered (WhatsApp parity):
@@ -1501,19 +1585,7 @@ class SyncEngine {
       final unlockedMsg = await db.messageById(message.id);
       if (unlockedMsg != null && unlockedMsg.hasMedia) {
         final c = await db.chat(message.chatId);
-        final auto = switch (c?.autoDownload) {
-          'always' => true,
-          'never' => false,
-          _ =>
-            autoDownloadMedia &&
-                deviceFirst.shouldAutoDownload(
-                  mediaKindOf(
-                    mimeType: unlockedMsg.mediaType,
-                    fileName: unlockedMsg.mediaName,
-                  ),
-                  networkKind,
-                ),
-        };
+        final auto = _autoDownloadAllowed(c, unlockedMsg);
         if (auto || unlockedMsg.viewOnce) {
           unawaited(_saveInboundMedia(unlockedMsg));
         }
@@ -1607,6 +1679,28 @@ class SyncEngine {
         )) {
       return false;
     }
+    // Who can add me to groups (Privacy): a group I have no
+    // chat row for is one I was added to without joining here
+    // (invite-link joins create the row first). If the adder
+    // is outside the audience, the message is dropped and no
+    // chat is created — I am not silently added. Contacts =
+    // people I already have a 1-to-1 chat with.
+    if (knownChat == null &&
+        Rooms.isGroup(room) &&
+        p6.groups != PrivacyAudience.everyone &&
+        !message.mine) {
+      final adder = message.senderPubkey;
+      final isContact =
+          adder != null &&
+          (await db.chats()).any(
+            (c) => c.kind == ChatKind.dm && c.peerPubkey == adder,
+          );
+      final allowed = p6.groups.allows(
+        isContact: isContact,
+        isExcepted: adder != null && p6.exceptedFor('groups').contains(adder),
+      );
+      if (!allowed) return false;
+    }
     // Receiver membership/moderation (locked placeholders too:
     // banned/unapproved/spoofed senders are not even filed).
     if (Rooms.isGroup(room)) {
@@ -1678,6 +1772,23 @@ class SyncEngine {
       countUnread: !isOpen && inbound.pushWorthy,
     );
     if (!inserted) return false;
+    await _recordUsage(
+      received: message.body.length + message.mediaSize,
+      receivedMedia: message.mediaSize,
+    );
+    // Keep archived chats archived (Chats setting): off means
+    // a genuinely new message brings the chat back to the main
+    // list. Pre-join history never unarchives (checked below
+    // via createdAt vs chat creation, same rule as alerts).
+    if (!p6.keepArchived && inbound.pushWorthy) {
+      final filed = await db.chat(room);
+      if (filed != null &&
+          filed.archived &&
+          !(filed.createdAt > 0 &&
+              message.createdAt < filed.createdAt - 60000)) {
+        await db.updateChatOrganization(room, archived: false);
+      }
+    }
     if (!message.mine && !message.locked) {
       // Delivered tick for the sender; read too when open.
       unawaited(sendReceipt(room, message.id, 'delivered'));
@@ -1701,19 +1812,7 @@ class SyncEngine {
     final chat = await db.chat(room);
     // Per-chat override beats global; device-first per-network/
     // per-type rules apply when neither says always/never.
-    final autoDownload = switch (chat?.autoDownload) {
-      'always' => true,
-      'never' => false,
-      _ =>
-        autoDownloadMedia &&
-            deviceFirst.shouldAutoDownload(
-              mediaKindOf(
-                mimeType: message.mediaType,
-                fileName: message.mediaName,
-              ),
-              networkKind,
-            ),
-    };
+    final autoDownload = _autoDownloadAllowed(chat, message);
     if (message.hasMedia && (autoDownload || message.viewOnce)) {
       // View-once always downloads to app-private storage so it
       // can be opened once; scrubbed right after viewing.
@@ -1822,20 +1921,34 @@ class SyncEngine {
   }
 
   /// Profile sync (PWA profile channel: public metadata only).
-  Future<void> publishProfile(String room) async {
+  /// DP and About are audience-gated per room (phase-6): a
+  /// contacts-only DP never rides a group broadcast, and
+  /// Nobody means the field is simply absent. Name/@username/
+  /// code are identity, not profile decoration, and stay.
+  Future<void> publishProfile(String room, {Chat? chat}) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastProfileAt < 60000) return;
     _lastProfileAt = now;
     final p = profile();
     final photo = p.photo;
+    final showPhoto = _audienceAllowsRoom(
+      p6.profilePhoto,
+      'profilePhoto',
+      chat,
+      room,
+    );
+    final showAbout = _audienceAllowsRoom(p6.about, 'about', chat, room);
     await publishChannelBoth(room, 'profile', {
       'id': _deviceId,
       'name': p.displayName,
       'code': p.code ?? '',
       if (p.username != null) 'username': p.username,
       if (_pubkey.isNotEmpty) 'pub': _pubkey,
+      if (showAbout && p.bio != null && p.bio!.isNotEmpty)
+        'bio': p.bio!.length > 160 ? p.bio!.substring(0, 160) : p.bio,
       // Profile photo capped at the web 30k-char shape.
-      if (photo != null &&
+      if (showPhoto &&
+          photo != null &&
           photo.length <= 30000 &&
           RegExp(
             r'^data:image/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/=]+$',
@@ -2102,6 +2215,29 @@ class SyncEngine {
           }
         }
         final emoji = e['emoji'];
+        // Reaction notifications (Notifications setting): only
+        // for reactions to MY messages, chat not open/muted,
+        // preview toggle honoured, locked chats generic.
+        if (!mine &&
+            p6.reactionNotifications &&
+            emoji is String &&
+            emoji.isNotEmpty &&
+            (target?.mine ?? false) &&
+            openChatId?.call() != room) {
+          final chat = await db.chat(room);
+          if (chat != null && !await _isMutedNow(chat) && !chat.left) {
+            final who = ((e['byName'] as String?) ?? 'Someone');
+            await notifications.showReactionAlert(
+              chatId: room,
+              title: chat.lockedChat ? 'X Group' : chat.title,
+              body: chat.lockedChat
+                  ? 'New reaction'
+                  : '$who reacted $emoji to your message',
+              showPreview: showPreview && !chat.lockedChat,
+              badgeCount: await db.totalUnread(),
+            );
+          }
+        }
         await db.applyReaction(
           emoji is String && emoji.isNotEmpty
               ? Reaction(
@@ -2374,6 +2510,8 @@ class SyncEngine {
   /// a contact who was offline at post time still receives it
   /// within its 24h life. Receivers dedupe by status id.
   Future<void> _republishOwnStatus() async {
+    // Status audience Nobody: do not keep re-publishing.
+    if (!p6.statusSharing) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastStatusRepublishAt < 10 * 60 * 1000) return;
     final own = (await db.activeStatus(
@@ -2544,6 +2682,21 @@ class SyncEngine {
           roomId: room,
         );
         await db.saveStatus(status);
+        // Status notifications (off by default): one alert per
+        // new status (dedupe above), status tone, preview
+        // toggle honoured, muted/blocked already filtered.
+        if (p6.statusNotifications) {
+          final chat = await db.chat(room);
+          if (chat == null || (!await _isMutedNow(chat) && !chat.left)) {
+            await notifications.showStatusAlert(
+              chatId: room,
+              title: status.authorName,
+              body: kind == 'text' ? text : 'New $kind status',
+              showPreview: showPreview,
+              badgeCount: await db.totalUnread(),
+            );
+          }
+        }
         try {
           File? saved;
           if (mediaData != null) {
@@ -2957,7 +3110,10 @@ extension SyncMedia on SyncEngine {
     return switch (chat?.mediaVisibility) {
       'hide' => false,
       'show' => true,
-      _ => deviceFirst.saveToGallery,
+      // Chats > Media visibility default, then the older
+      // Save-to-Gallery toggle as the tie-breaker only when
+      // the default is 'show' (hide always wins).
+      _ => p6.mediaVisibilityDefault != 'hide' && deviceFirst.saveToGallery,
     };
   }
 

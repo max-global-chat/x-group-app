@@ -4,6 +4,8 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../app/app_state.dart';
 import '../../data/group_meta.dart';
+import '../../data/models.dart';
+import '../../data/p6_settings.dart';
 import '../../data/privacy/app_lock_service.dart';
 import '../../data/privacy/privacy_models.dart';
 import '../../data/privacy/two_step_service.dart';
@@ -207,6 +209,104 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _statusAudience(BuildContext context) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                'Who can see my Status?',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            for (final (value, label) in const [
+              ('contacts', 'My contacts'),
+              ('groups', 'My groups'),
+              ('custom', 'Only share with… (pick in Status)'),
+              ('nobody', 'Nobody (pause Status)'),
+            ])
+              ListTile(
+                title: Text(label),
+                trailing:
+                    (!state.p6.statusSharing && value == 'nobody') ||
+                        (state.p6.statusSharing &&
+                            state.statusAudience.kind.name == value)
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () => Navigator.pop(context, value),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null) return;
+    if (choice == 'nobody') {
+      await state.updateP6(state.p6.copyWith(statusSharing: false));
+      _snack('Status paused. Nobody can see new Status updates.');
+      return;
+    }
+    await state.updateP6(state.p6.copyWith(statusSharing: true));
+    await state.setStatusAudience(
+      StatusAudience(
+        kind: StatusAudienceKind.values.byName(choice),
+        roomIds: state.statusAudience.roomIds,
+      ),
+    );
+  }
+
+  Future<void> _blockSomeone(BuildContext context) async {
+    final candidates = state.chats
+        .where(
+          (c) =>
+              c.kind == ChatKind.dm &&
+              !c.blocked &&
+              c.peerPubkey != null &&
+              !state.blocked.any((b) => b.pubkey == c.peerPubkey),
+        )
+        .toList();
+    if (candidates.isEmpty) {
+      _snack('No direct chats to block from yet.');
+      return;
+    }
+    final chat = await showModalBottomSheet<Chat>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(
+              title: Text(
+                'Block who?',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: Text(
+                'They cannot message you or see your Status. '
+                'They are not told.',
+              ),
+            ),
+            for (final c in candidates)
+              ListTile(
+                leading: const Icon(Icons.block),
+                title: Text(c.title),
+                subtitle: Text(
+                  c.username != null ? '@${c.username}' : 'Direct chat',
+                ),
+                onTap: () => Navigator.pop(context, c),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (chat == null) return;
+    await state.blockChat(chat);
+    _snack('${chat.title} blocked.');
+    if (mounted) setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -217,6 +317,7 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
           final lock = state.appLock;
           return ListView(
             children: [
+              _PrivacyCheckup(state: state),
               const _Header('App lock'),
               SwitchListTile(
                 secondary: const Icon(Icons.lock),
@@ -359,6 +460,86 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
                 value: state.directoryFindable,
                 onChanged: (v) => state.setPrivacy(findable: v),
               ),
+              _AudienceTile(
+                state: state,
+                settingId: 'lastSeen',
+                title: 'Last seen & online',
+                icon: Icons.schedule,
+                value: state.p6.lastSeen,
+                onChanged: (v) =>
+                    state.updateP6(state.p6.copyWith(lastSeen: v)),
+              ),
+              _AudienceTile(
+                state: state,
+                settingId: 'profilePhoto',
+                title: 'Profile photo',
+                icon: Icons.account_circle_outlined,
+                value: state.p6.profilePhoto,
+                onChanged: (v) =>
+                    state.updateP6(state.p6.copyWith(profilePhoto: v)),
+              ),
+              _AudienceTile(
+                state: state,
+                settingId: 'about',
+                title: 'About',
+                icon: Icons.info_outline,
+                value: state.p6.about,
+                onChanged: (v) => state.updateP6(state.p6.copyWith(about: v)),
+              ),
+              ListTile(
+                leading: const Icon(Icons.donut_large),
+                title: const Text('Status'),
+                subtitle: Text(
+                  state.p6.statusSharing
+                      ? 'Who sees my Status: '
+                            '${state.statusAudience.label}'
+                      : 'Who sees my Status: Nobody (paused)',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _statusAudience(context),
+              ),
+              _AudienceTile(
+                state: state,
+                settingId: 'groups',
+                title: 'Groups',
+                subtitle: 'Who can add you to a group',
+                icon: Icons.group_outlined,
+                value: state.p6.groups,
+                onChanged: (v) => state.updateP6(state.p6.copyWith(groups: v)),
+              ),
+              _AudienceTile(
+                state: state,
+                settingId: 'liveLocation',
+                title: 'Live location',
+                subtitle: 'Who can see location you share',
+                icon: Icons.location_on_outlined,
+                value: state.p6.liveLocation,
+                onChanged: (v) =>
+                    state.updateP6(state.p6.copyWith(liveLocation: v)),
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.camera_alt_outlined),
+                title: const Text('Camera effects'),
+                subtitle: const Text(
+                  'Off: plain camera. No effects ship yet, so the '
+                  'camera stays plain either way.',
+                ),
+                value: state.p6.cameraEffects,
+                onChanged: (v) =>
+                    state.updateP6(state.p6.copyWith(cameraEffects: v)),
+              ),
+              SwitchListTile(
+                secondary: const Icon(Icons.link_off),
+                title: const Text('Disable link previews'),
+                subtitle: const Text(
+                  'Links are never fetched for a preview, so '
+                  'opening a chat cannot reveal your IP address '
+                  'to a link\'s website.',
+                ),
+                value: state.p6.disableLinkPreviews,
+                onChanged: (v) =>
+                    state.updateP6(state.p6.copyWith(disableLinkPreviews: v)),
+              ),
               const _Header('Chats'),
               ListTile(
                 leading: const Icon(Icons.timer_outlined),
@@ -411,6 +592,14 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
                 onTap: state.twoStep.enabled ? null : _setupTwoStep,
               ),
               const _Header('Blocked'),
+              ListTile(
+                leading: const Icon(Icons.person_add_disabled_outlined),
+                title: const Text('Block someone'),
+                subtitle: const Text(
+                  'Pick from your direct chats. They are not told.',
+                ),
+                onTap: () => _blockSomeone(context),
+              ),
               if (state.blocked.isEmpty)
                 const ListTile(
                   leading: Icon(Icons.block),
@@ -490,4 +679,176 @@ class _Header extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// Privacy checkup: one honest pass over the settings that
+/// decide who can see/reach you, with the safer state marked.
+/// Tapping a line does nothing fake — the controls are right
+/// below on this same screen.
+class _PrivacyCheckup extends StatelessWidget {
+  const _PrivacyCheckup({required this.state});
+  final AppState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final items = privacyCheckup(
+      p6: state.p6,
+      appLockOn: state.appLock.enabled,
+      twoStepOn: state.twoStep.enabled,
+      readReceiptsOn: state.readReceipts,
+      ghostMode: state.ghostMode,
+      findableInSearch: state.directoryFindable,
+      defaultDisappearMs: state.defaultDisappearMs,
+      lockedChats: state.lockedChats.length,
+    );
+    final ok = items.where((i) => i.ok).length;
+    return ExpansionTile(
+      leading: const Icon(Icons.health_and_safety_outlined),
+      title: const Text('Privacy checkup'),
+      subtitle: Text(
+        '$ok of ${items.length} in the safer state. '
+        'Review the rest below.',
+      ),
+      children: [
+        for (final item in items)
+          ListTile(
+            leading: Icon(
+              item.ok ? Icons.check_circle : Icons.info_outline,
+              color: item.ok
+                  ? Theme.of(context).colorScheme.primary
+                  : Theme.of(context).colorScheme.error,
+            ),
+            title: Text(item.title),
+            subtitle: Text(item.detail),
+          ),
+      ],
+    );
+  }
+}
+
+/// Granular audience picker (Everyone / My contacts / My
+/// contacts except… / Nobody). "Except" opens a contact
+/// multi-select in the same sheet; exceptions persist per
+/// setting and are enforced at publish time.
+class _AudienceTile extends StatelessWidget {
+  const _AudienceTile({
+    required this.state,
+    required this.settingId,
+    required this.title,
+    required this.icon,
+    required this.value,
+    required this.onChanged,
+    this.subtitle,
+  });
+  final AppState state;
+  final String settingId;
+  final String title;
+  final IconData icon;
+  final PrivacyAudience value;
+  final ValueChanged<PrivacyAudience> onChanged;
+  final String? subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final excepted = state.p6.exceptedFor(settingId);
+    return ListTile(
+      leading: Icon(icon),
+      title: Text(title),
+      subtitle: Text(
+        [
+          value == PrivacyAudience.contactsExcept && excepted.isNotEmpty
+              ? 'My contacts except ${excepted.length}'
+              : value.label,
+          ?subtitle,
+        ].join(' · '),
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () async {
+        final contacts = state.chats
+            .where((c) => c.kind == ChatKind.dm && c.peerPubkey != null)
+            .toList();
+        var selected = value;
+        var excluded = {...excepted};
+        final save = await showModalBottomSheet<bool>(
+          context: context,
+          isScrollControlled: true,
+          builder: (context) => StatefulBuilder(
+            builder: (context, setLocal) => SafeArea(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  ListTile(
+                    title: Text(
+                      title,
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: const Text(
+                      'Contacts = people you have a direct chat '
+                      'with. Group broadcasts cannot hide you from '
+                      'one member, so contacts-only choices apply '
+                      'in direct chats only.',
+                    ),
+                  ),
+                  for (final audience in PrivacyAudience.values)
+                    ListTile(
+                      title: Text(audience.label),
+                      trailing: selected == audience
+                          ? const Icon(Icons.check)
+                          : null,
+                      onTap: () => setLocal(() => selected = audience),
+                    ),
+                  if (selected == PrivacyAudience.contactsExcept) ...[
+                    const Divider(),
+                    const ListTile(
+                      title: Text(
+                        'Exclude these contacts',
+                        style: TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    if (contacts.isEmpty)
+                      const ListTile(
+                        subtitle: Text(
+                          'No direct chats yet — nobody to exclude.',
+                        ),
+                      ),
+                    for (final c in contacts)
+                      CheckboxListTile(
+                        title: Text(c.title),
+                        subtitle: Text(
+                          c.username != null ? '@${c.username}' : 'Direct chat',
+                        ),
+                        value: excluded.contains(c.peerPubkey),
+                        onChanged: (v) => setLocal(() {
+                          if (v == true) {
+                            excluded.add(c.peerPubkey!);
+                          } else {
+                            excluded.remove(c.peerPubkey);
+                          }
+                        }),
+                      ),
+                  ],
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('Save'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        if (save != true) return;
+        if (selected == PrivacyAudience.contactsExcept) {
+          final next = {
+            for (final e in state.p6.exceptions.entries) e.key: [...e.value],
+            settingId: excluded.toList(),
+          };
+          await state.updateP6(state.p6.copyWith(exceptions: next));
+        }
+        onChanged(selected);
+      },
+    );
+  }
 }

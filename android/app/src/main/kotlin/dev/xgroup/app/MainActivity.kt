@@ -2,8 +2,10 @@ package dev.xgroup.app
 
 import android.app.KeyguardManager
 import android.content.ContentValues
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -145,6 +147,43 @@ class MainActivity : FlutterFragmentActivity() {
                 )
             )
         }
+        // App-icon variant switch (Appearance): enable exactly
+        // one launcher alias. DONT_KILL_APP so the running app
+        // is not restarted; the launcher icon updates in place.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.xgroup.app/app_icon")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "setIcon") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                try {
+                    val aliases = mapOf(
+                        "default" to ".IconDefault",
+                        "marigold" to ".IconMarigold",
+                        "plum" to ".IconPlum",
+                        "dark" to ".IconDark"
+                    )
+                    val wanted = aliases[call.argument<String>("icon")]
+                    if (wanted == null) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    for ((_, alias) in aliases) {
+                        packageManager.setComponentEnabledSetting(
+                            ComponentName(packageName, packageName + alias),
+                            if (alias == wanted) {
+                                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                            } else {
+                                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                            },
+                            PackageManager.DONT_KILL_APP
+                        )
+                    }
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.success(false)
+                }
+            }
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "xgroup/secure_window"
