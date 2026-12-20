@@ -55,8 +55,8 @@ jobs:
         run: |
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
-      # Release AAB+APK always built (debug-signed when no secrets,
-      # for size/R8 verification only — never distributed).
+      # Release AAB+APK always built (debug-signed test build when
+      # no secrets; not for store distribution).
       - name: Build release AAB + APK (R8) and size report
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -77,10 +77,10 @@ jobs:
           path: |
             build/app/outputs/bundle/release/app-release.aab
             size-report.txt
-      # Signed release APK already built above (split-per-abi
-      # picks up the keystore env) — no second identical build.
+      # Release arm64 APK always uploaded: debug-signed when no
+      # keystore secret (small ~30M R8 test build, installs over
+      # the debug build), properly signed when secrets exist.
       - uses: actions/upload-artifact@v4
-        if: env.ANDROID_KEYSTORE_PATH != ''
         with:
           name: x-group-apk-release-arm64-v8a
           path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
