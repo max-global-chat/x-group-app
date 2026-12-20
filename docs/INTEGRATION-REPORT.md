@@ -165,3 +165,18 @@ Hardening (phase 4):
 - Server config examples contain placeholders only.
 - Closed-app notifications remain **not phone-proven** until the
   matrix above passes on the user's phone.
+
+## P0-1: push server deploy checklist (qa-fix-notif, 20 Dec 2026)
+Closed-app push cannot work until the web-repo server files
+are deployed in this order (full table + rationale in
+`docs/FCM.md`): back up → `php -l` all → upload `lib.php`,
+`schnorr.php`, `unfurl.php`, `webpush.php`, `fcm.php`, then
+`api.php` **last** → private FCM service-account key in
+`config.php` → verify `GET /api/health` shows `"fcm":true`
+(stop if false) → app diagnostics show token/registered/
+proof/server-confirmed rooms → closed-app DM+group phone
+proof. SHA-256 (20 Dec 2026, recompute at deploy):
+`api.php` `bd7d994f…67599`, `lib.php` `4d37cf6e…4853e`,
+`webpush.php` `1a83f314…fdf14b1`, `fcm.php` `6fda0c4b…d3ba8`,
+`schnorr.php` `ebe92ef1…6c5eb1`, `unfurl.php` `653aafd4…7fdb1`
+(full hashes in docs/FCM.md).

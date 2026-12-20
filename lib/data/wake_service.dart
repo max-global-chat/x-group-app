@@ -39,10 +39,39 @@ class WakeResult {
     final when = DateTime.fromMillisecondsSinceEpoch(atMs).toLocal();
     final hh = when.hour.toString().padLeft(2, '0');
     final mm = when.minute.toString().padLeft(2, '0');
+    // No room id: this string is persisted and shown in
+    // Settings diagnostics, which must not leak chat ids.
     return '$hh:$mm $outcome'
-        '${room == null ? '' : ' ($room)'}'
         '${filed > 0 ? ', $filed new' : ''}';
   }
+}
+
+/// Persist grouped notification lines in DB settings so they
+/// survive isolate death (each closed-app wake is a fresh
+/// isolate). Foreground wiring is AppState's job (same call).
+void wireLineStore(AppDatabase db, NotificationService notifications) {
+  notifications.loadLines = (chatId) async =>
+      NotificationService.decodeLines(await db.setting('notif_lines:$chatId'));
+  notifications.saveLines = (chatId, lines) => db.setSetting(
+    'notif_lines:$chatId',
+    lines.isEmpty ? null : NotificationService.encodeLines(lines),
+  );
+}
+
+String muteUntilKey(String chatId) => 'mute_until:$chatId';
+
+/// Timed mute (1h/8h from the shade): chat.muted + a
+/// mute_until setting. Expired timed mutes heal here — the
+/// wake/action path is the first code to run after expiry
+/// with the app closed. No setting = muted always.
+Future<bool> isMutedNow(AppDatabase db, Chat chat) async {
+  if (!chat.muted) return false;
+  final until = int.tryParse(await db.setting(muteUntilKey(chat.id)) ?? '');
+  if (until == null) return true;
+  if (DateTime.now().millisecondsSinceEpoch < until) return true;
+  await db.setSetting(muteUntilKey(chat.id), null);
+  await db.upsertChat(chat.copyWith(muted: false));
+  return false;
 }
 
 /// The closed-app wake, shared by the FCM background isolate
@@ -92,25 +121,38 @@ Future<WakeResult> handlePushWake({
   try {
     await identity.ensureIdentity();
     // Honour the user's own toggles in this isolate too.
-    notifications.sound = (await db.setting('notif_sound')) != '0';
-    notifications.vibrate = (await db.setting('notif_vibrate')) != '0';
+    notifications.applySoundVibrate(
+      sound: (await db.setting('notif_sound')) != '0',
+      vibrate: (await db.setting('notif_vibrate')) != '0',
+    );
+    wireLineStore(db, notifications);
     final showPreview = (await db.setting('show_preview')) != '0';
+    // Smart alerts are ONE toggle in Settings; two legacy keys
+    // exist (smart_large_groups + mentions_only_large_groups).
+    // Effective = both on, read here — the wake isolate
+    // previously used SyncEngine defaults, so turning
+    // mentions-only off still suppressed closed-app alerts.
+    final smartAlerts =
+        (await db.setting('smart_large_groups')) != '0' &&
+        (await db.setting('mentions_only_large_groups')) != '0';
+    final digest = (await db.setting('digest_notifications')) == '1';
     final displayName = await db.setting('display_name') ?? 'You';
     final username = await db.setting('username');
 
     if (room == null || !Rooms.isValid(room)) {
       await notifications.showMessage(
-        chatId: 'saved',
+        chatId: NotificationService.homePayload,
         title: 'X Group',
         body: 'New message',
         showPreview: false,
         badgeCount: await db.totalUnread(),
+        actions: false,
       );
       return finish('invalid-room', 0);
     }
 
     final known = await db.chat(room);
-    if (known != null && (known.muted || known.left)) {
+    if (known != null && (await isMutedNow(db, known) || known.left)) {
       return finish('muted', 0);
     }
     if (known != null &&
@@ -129,25 +171,76 @@ Future<WakeResult> handlePushWake({
           mqtt: MqttClientTransport(clientId: identity.deviceId ?? 'device'),
           nostr: NostrRelayTransport(secret: () => identity.secret),
           showPreview: showPreview,
+          mentionsOnlyLargeGroups: smartAlerts,
         );
+    // Digest setting applies closed-app too (was foreground
+    // only); flushed below — a 60s digest timer would die
+    // with this isolate and the alert would never post.
+    sync.digestNotifications = digest;
+    sync.mentionsOnlyLargeGroups = smartAlerts;
     final unreadBefore = (await db.chat(room))?.unread ?? 0;
     var filed = 0;
     var pullOk = true;
+    var timedOut = false;
+    // Reset before the pull: lastPullOk starts true and is
+    // only set by pullRoom, so a wake that threw early used
+    // to report a stale success and skip the generic alert.
+    sync.lastPullOk = false;
+    final pull = sync.wakeRoom(room);
     try {
-      filed = await sync.wakeRoom(room).timeout(budget);
+      filed = await pull.timeout(budget);
       pullOk = sync.lastPullOk;
+      if (digest) {
+        try {
+          await sync.flushDigest(room);
+        } catch (_) {}
+      }
+    } on TimeoutException {
+      timedOut = true;
+      pullOk = false;
     } catch (_) {
       pullOk = false;
     } finally {
       if (syncOverride == null) {
-        try {
-          await sync.dispose();
-        } catch (_) {}
+        if (timedOut) {
+          // Never dispose mid-pull: the pull may still file +
+          // alert (same stable notification id, so it replaces
+          // the generic below rather than stacking). Dispose
+          // when it actually finishes.
+          unawaited(
+            pull.then(
+              (_) async {
+                if (digest) {
+                  try {
+                    await sync.flushDigest(room);
+                  } catch (_) {}
+                }
+                try {
+                  await sync.dispose();
+                } catch (_) {}
+              },
+              onError: (_) async {
+                try {
+                  await sync.dispose();
+                } catch (_) {}
+              },
+            ),
+          );
+        } else {
+          try {
+            await sync.dispose();
+          } catch (_) {}
+        }
       }
     }
 
     final chat = await db.chat(room);
     final unreadAfter = chat?.unread ?? 0;
+    if (timedOut && sync.wakeAlertCount > 0) {
+      // Filing already alerted before the budget ran out;
+      // a generic on top would double-alert.
+      return finish('notified', filed);
+    }
     if (filed > 0 || unreadAfter > unreadBefore) {
       // SyncEngine filing already posted the preview alert
       // (or the locked generic) — unless smart large-group
@@ -158,15 +251,23 @@ Future<WakeResult> handlePushWake({
       );
     }
     if (!pullOk) {
-      if (chat != null && !chat.muted && !chat.left) {
+      if (chat != null && !chat.left && !await isMutedNow(db, chat)) {
+        // Locked chat: fully generic, no sender, no actions —
+        // Reply/Mark-read from the shade must not bypass the
+        // lock (the filing path in SyncEngine must match).
         await notifications.showMessage(
           chatId: room,
-          title: chat.kind == ChatKind.dm ? chat.title : 'X Group',
+          title: chat.lockedChat
+              ? 'X Group'
+              : chat.kind == ChatKind.dm
+              ? chat.title
+              : 'X Group',
           body: 'New message',
           showPreview: false,
           badgeCount: await db.totalUnread(),
+          actions: !chat.lockedChat,
         );
-        return finish('pull-failed-generic', 0);
+        return finish(timedOut ? 'budget-generic' : 'pull-failed-generic', 0);
       }
       if (chat == null) {
         // First contact and we could not pull: still alert,
@@ -188,13 +289,16 @@ Future<WakeResult> handlePushWake({
     // for a room we know is muted.
     try {
       final chat = room == null ? null : await db.chat(room);
-      if (chat == null || (!chat.muted && !chat.left)) {
+      if (chat == null || (!chat.left && !await isMutedNow(db, chat))) {
         await notifications.showMessage(
-          chatId: room != null && Rooms.isValid(room) ? room : 'saved',
+          chatId: room != null && Rooms.isValid(room)
+              ? room
+              : NotificationService.homePayload,
           title: 'X Group',
           body: 'New message',
           showPreview: false,
           badgeCount: 0,
+          actions: !(chat?.lockedChat ?? false),
         );
       }
     } catch (_) {}
@@ -217,8 +321,53 @@ Future<String> handleNotificationAction({
   String? input,
   SyncEngine? syncOverride,
 }) async {
-  final chat = await db.chat(chatId);
-  if (chat == null) return 'unknown-chat';
+  wireLineStore(db, notifications);
+  var chat = await db.chat(chatId);
+  // Locked chat: no shade action may mark-read, mute or reply
+  // — that would bypass the PIN/biometric the lock exists
+  // for. The generic alert stays until the user unlocks.
+  if (chat != null && chat.lockedChat) return 'locked-chat';
+  if (chat == null) {
+    // Unknown chat (first contact not filed yet, or the chat
+    // was deleted after the alert posted). Never silently
+    // drop a typed reply: queue it against a placeholder chat
+    // so the durable outbox + foreground sync deliver it.
+    if (!Rooms.isValid(chatId)) return 'unknown-chat';
+    switch (actionId) {
+      case NotificationService.actionMarkRead:
+        await notifications.cancelForChat(chatId);
+        await notifications.setBadge(await db.totalUnread());
+        return 'unknown-chat-read-cleared';
+      case NotificationService.actionMute:
+      case NotificationService.actionMute1h:
+      case NotificationService.actionMute8h:
+        await db.insertChatIfAbsent(
+          Chat(
+            id: chatId,
+            kind: Rooms.isDm(chatId) ? ChatKind.dm : ChatKind.group,
+            title: Rooms.isDm(chatId) ? 'Chat' : 'Group',
+            muted: true,
+          ),
+        );
+        await _applyMuteUntil(db, chatId, actionId);
+        await notifications.cancelForChat(chatId);
+        await notifications.setBadge(await db.totalUnread());
+        return 'muted';
+      case NotificationService.actionReply:
+        if ((input?.trim() ?? '').isEmpty) return 'empty-reply';
+        await db.insertChatIfAbsent(
+          Chat(
+            id: chatId,
+            kind: Rooms.isDm(chatId) ? ChatKind.dm : ChatKind.group,
+            title: Rooms.isDm(chatId) ? 'Chat' : 'Group',
+          ),
+        );
+        chat = await db.chat(chatId);
+        if (chat == null) return 'unknown-chat';
+      default:
+        return 'unknown-action';
+    }
+  }
   await identity.ensureIdentity();
   switch (actionId) {
     case NotificationService.actionMarkRead:
@@ -227,9 +376,13 @@ Future<String> handleNotificationAction({
       await notifications.setBadge(await db.totalUnread());
       return 'marked-read';
     case NotificationService.actionMute:
+    case NotificationService.actionMute1h:
+    case NotificationService.actionMute8h:
       // Local mute is effective immediately (background wake
-      // checks it); server room interest refreshes next open.
+      // checks it, incl. timed expiry); server room interest
+      // refreshes next open.
       await db.upsertChat(chat.copyWith(muted: true));
+      await _applyMuteUntil(db, chatId, actionId);
       await notifications.cancelForChat(chatId);
       await notifications.setBadge(await db.totalUnread());
       return 'muted';
@@ -262,15 +415,26 @@ Future<String> handleNotificationAction({
             mqtt: MqttClientTransport(clientId: identity.deviceId ?? 'device'),
             nostr: NostrRelayTransport(secret: () => identity.secret),
           );
+      var timedOut = false;
+      final flush = sync.flushOutbox();
       try {
-        await sync.flushOutbox().timeout(const Duration(seconds: 20));
+        await flush.timeout(const Duration(seconds: 20));
+      } on TimeoutException {
+        timedOut = true;
       } catch (_) {
         // Outbox row is durable; foreground flush retries.
       } finally {
         if (syncOverride == null) {
-          try {
-            await sync.dispose();
-          } catch (_) {}
+          if (timedOut) {
+            // Do not dispose mid-flush; the send may still land.
+            unawaited(
+              flush.then((_) => sync.dispose(), onError: (_) => sync.dispose()),
+            );
+          } else {
+            try {
+              await sync.dispose();
+            } catch (_) {}
+          }
         }
       }
       final sent = await db.messageById(message.id);
@@ -278,6 +442,20 @@ Future<String> handleNotificationAction({
     default:
       return 'unknown-action';
   }
+}
+
+Future<void> _applyMuteUntil(
+  AppDatabase db,
+  String chatId,
+  String actionId,
+) async {
+  final duration = NotificationService.muteDurationFor(actionId);
+  await db.setSetting(
+    muteUntilKey(chatId),
+    duration == null
+        ? null
+        : '${DateTime.now().millisecondsSinceEpoch + duration.inMilliseconds}',
+  );
 }
 
 /// Top-level background action entry (plugin callback).

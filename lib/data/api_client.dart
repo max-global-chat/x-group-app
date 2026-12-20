@@ -936,6 +936,12 @@ class ApiClient {
         proofVerified: body['proofVerified'] == true,
         pubStored: body['pubStored'] == true,
         fcmConfigured: body['fcmConfigured'] == true,
+        // Rooms refused at the 5,000 cap: server already
+        // returns them; dropping them hid why a full group
+        // never wakes this phone.
+        fullRooms: body['fullRooms'] is List
+            ? (body['fullRooms'] as List).whereType<String>().toList()
+            : const [],
       );
     } catch (e) {
       return PushRegistrationResult(ok: false, error: '$e');
@@ -1236,6 +1242,7 @@ class PushRegistrationResult {
     this.pubStored = false,
     this.fcmConfigured = false,
     this.error,
+    this.fullRooms = const [],
   });
   final bool ok;
   final int? rooms;
@@ -1243,4 +1250,5 @@ class PushRegistrationResult {
   final bool pubStored;
   final bool fcmConfigured;
   final String? error;
+  final List<String> fullRooms;
 }

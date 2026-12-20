@@ -773,15 +773,29 @@ class _DiagnosticsSectionState extends State<_DiagnosticsSection> {
     final battery = await state.permissions.status(AppPermission.battery);
     final unread = await state.db.totalUnread();
     if (!mounted) return;
+    // Safe diagnostics: counts/states only. The old text
+    // hard-coded the channel line and listed every registered
+    // room id + the identity fingerprint (pushDiagnostics).
+    final push = state.push;
+    final who = state.effectiveUsername != null
+        ? '@${state.effectiveUsername} (${state.usernameStatus})'
+        : 'no @username yet';
     setState(
       () => _info =
           'Notification permission: ${notif.label}\n'
           'Notifications enabled: $enabled\n'
-          'Channel: Messages (high, sound + vibrate, badge)\n'
+          '${state.notifications.channelDescription}\n'
           'Unread badge count: $unread\n'
           'Battery unrestricted: ${battery.label}\n'
           'Preview: ${state.showPreview ? 'on' : 'off'}\n'
-          '${state.pushDiagnostics}\n'
+          'Chain: token → server registration → wake → '
+          'pull/decrypt → alert\n'
+          '${push == null ? 'Push: not started' : push.diagnosticsLines().join('\n')}\n'
+          'Last wake: ${state.lastWakeResult ?? 'none yet — close the app and have someone message you'}\n'
+          'This phone identity: ${state.profile.displayName}, $who\n'
+          'Note: messages sent to a different @username/identity '
+          'will not wake this phone. Sign in (Account & recovery) '
+          'to restore that identity here.\n'
           'Keep battery Unrestricted for X Group so alerts are '
           'not delayed. If alerts still arrive only when you '
           'open the app: phone Settings → Apps → X Group → '
@@ -971,22 +985,20 @@ class _NotificationsSection extends StatelessWidget {
           'Groups with 500+ members alert only for mentions, '
           '@all and admins; the rest count as unread silently',
         ),
-        value: state.smartLargeGroups,
-        onChanged: state.setSmartLargeGroups,
+        // ONE toggle: two legacy keys back it
+        // (smart_large_groups + mentions_only_large_groups);
+        // show the effective value and write both, so a stuck
+        // legacy key cannot silently override this switch.
+        value: state.smartLargeGroups && state.mentionsOnlyLargeGroups,
+        onChanged: (v) async {
+          await state.setSmartLargeGroups(v);
+          await state.setMentionsOnlyLargeGroups(v);
+        },
       ),
       SwitchListTile(
         title: Text(state.strings.sound),
         value: state.notifSound,
         onChanged: state.setNotifSound,
-      ),
-      SwitchListTile(
-        title: const Text('Large groups: mentions only'),
-        subtitle: const Text(
-          'In groups with over 500 members, only @mentions of '
-          'you notify. Messages still arrive and count as unread.',
-        ),
-        value: state.mentionsOnlyLargeGroups,
-        onChanged: state.setMentionsOnlyLargeGroups,
       ),
       SwitchListTile(
         title: Text(state.strings.vibrate),
