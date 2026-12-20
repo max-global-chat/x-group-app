@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/ids.dart';
 import '../core/strings.dart';
+import '../data/account/account_prefs.dart';
 import '../data/account_service.dart';
 import '../data/auth/auth_models.dart';
 import '../data/auth/google_auth.dart';
@@ -192,6 +193,23 @@ class AppState extends ChangeNotifier {
   String? deleteAfter;
   bool? hasPassword;
   bool photoUpdating = false;
+
+  /// Phase 6 account prefs (security notifications, scam
+  /// alerts, business/creator kind). Local-first; server sync
+  /// pending is flagged honestly, never fake-synced.
+  AccountPrefs accountPrefs = const AccountPrefs();
+  AccountPrefsStore get _accountPrefsStore =>
+      AccountPrefsStore(get: db.setting, set: db.setSetting);
+
+  Future<void> setAccountPrefs(AccountPrefs prefs) async {
+    accountPrefs = await _accountPrefsStore.saveAndSync(
+      prefs,
+      api: api,
+      signedIn: accountUsername != null,
+    );
+    notifyListeners();
+  }
+
   bool _recoveryBlocked = false;
   bool ready = false;
 
@@ -379,6 +397,7 @@ class AppState extends ChangeNotifier {
     avatarColorIndex =
         (int.tryParse(await db.setting('avatar_color') ?? '') ?? 0).clamp(0, 5);
     accountEmail = await db.setting('account_email');
+    accountPrefs = await _accountPrefsStore.load();
     try {
       notificationsDenied =
           (await db.setting(PermissionFlow.doneKey)) == '1' &&
