@@ -52,44 +52,49 @@ class GroupAvatar extends StatelessWidget {
     final bytes = (dataUrl != null && dataUrl.startsWith('data:image/'))
         ? _bytesFor(dataUrl)
         : null;
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        CircleAvatar(
-          radius: radius,
-          backgroundColor: Theme.of(context).colorScheme.primaryContainer,
-          child: Text(_initials, style: TextStyle(fontSize: radius * 0.72)),
-        ),
-        if (bytes != null)
-          ClipOval(
-            child: Image.memory(
-              bytes,
-              width: radius * 2,
-              height: radius * 2,
-              fit: BoxFit.cover,
-              cacheWidth: (radius * 4).round(),
-              frameBuilder: (context, child, frame, wasSync) => AnimatedOpacity(
-                opacity: frame == null ? 0 : 1,
-                duration: const Duration(milliseconds: 180),
-                child: child,
-              ),
-              errorBuilder: (_, _, _) => const SizedBox.shrink(),
-            ),
+    // Decorative: the surrounding row/tile names the person or
+    // group; initials/photo must not be read out separately.
+    return ExcludeSemantics(
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          CircleAvatar(
+            radius: radius,
+            backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+            child: Text(_initials, style: TextStyle(fontSize: radius * 0.72)),
           ),
-        if (pending)
-          Positioned(
-            right: -2,
-            bottom: -2,
-            child: SizedBox(
-              width: 14,
-              height: 14,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+          if (bytes != null)
+            ClipOval(
+              child: Image.memory(
+                bytes,
+                width: radius * 2,
+                height: radius * 2,
+                fit: BoxFit.cover,
+                cacheWidth: (radius * 4).round(),
+                frameBuilder: (context, child, frame, wasSync) =>
+                    AnimatedOpacity(
+                      opacity: frame == null ? 0 : 1,
+                      duration: const Duration(milliseconds: 180),
+                      child: child,
+                    ),
+                errorBuilder: (_, _, _) => const SizedBox.shrink(),
               ),
             ),
-          ),
-      ],
+          if (pending)
+            Positioned(
+              right: -2,
+              bottom: -2,
+              child: SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

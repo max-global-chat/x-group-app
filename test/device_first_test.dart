@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -177,27 +176,6 @@ void main() {
       );
       expect(group.inviteUrl, 'https://x-group.is-a.dev/join/cricket-fans');
       expect(group.qrPayload, group.inviteUrl);
-    });
-  });
-
-  group('i18n JSON', () {
-    test('EN/HI key sets match and fallback works', () {
-      final en =
-          jsonDecode(File('assets/i18n/en.json').readAsStringSync())
-              as Map<String, dynamic>;
-      final hi =
-          jsonDecode(File('assets/i18n/hi.json').readAsStringSync())
-              as Map<String, dynamic>;
-      expect(hi.keys.toSet(), en.keys.toSet());
-      final catalog = I18nCatalog.fromJson('hi', hi, en);
-      expect(catalog.t('explore'), isNot('explore'));
-      expect(
-        catalog.t('explore.members', vars: {'count': '42'}),
-        contains('42'),
-      );
-      expect(catalog.t('missing.key'), 'missing.key');
-      expect(I18n.assetFor('hi'), 'assets/i18n/hi.json');
-      expect(I18n.assetFor('fr'), 'assets/i18n/en.json');
     });
   });
 

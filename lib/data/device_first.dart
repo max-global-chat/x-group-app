@@ -224,7 +224,7 @@ Map<String, dynamic> ackPayload({
 /// Strict group cap — unchanged, enforced client + server.
 const int maxGroupMembers = 5000;
 
-/// Explore categories. Adding one is a list entry + i18n key.
+/// Explore categories. Adding one is a list entry here.
 const exploreCategories = <String>[
   'all',
   'community',
@@ -314,38 +314,6 @@ class ExploreGroup {
 /// Invite slug: lowercase words/digits/hyphens, 3–40 chars.
 bool isValidInviteSlug(String slug) =>
     RegExp(r'^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])?$').hasMatch(slug);
-
-/// Extensible i18n: one JSON file per locale in assets/i18n/
-/// (en.json, hi.json, …). Adding a language = add the file +
-/// list it here; missing keys fall back to English, then the key.
-abstract final class I18n {
-  static const supportedLocales = ['en', 'hi'];
-  static String assetFor(String locale) =>
-      'assets/i18n/${supportedLocales.contains(locale) ? locale : 'en'}.json';
-}
-
-class I18nCatalog {
-  const I18nCatalog(this.locale, this.strings, [this.fallback = const {}]);
-  final String locale;
-  final Map<String, String> strings;
-  final Map<String, String> fallback;
-
-  String t(String key, {Map<String, String> vars = const {}}) {
-    var text = strings[key] ?? fallback[key] ?? key;
-    vars.forEach((k, v) => text = text.replaceAll('{$k}', v));
-    return text;
-  }
-
-  factory I18nCatalog.fromJson(
-    String locale,
-    Map<String, dynamic> json, [
-    Map<String, dynamic> fallbackJson = const {},
-  ]) => I18nCatalog(
-    locale,
-    json.map((k, v) => MapEntry(k, '$v')),
-    fallbackJson.map((k, v) => MapEntry(k, '$v')),
-  );
-}
 
 /// Super Admin stats (metadata only — never E2EE content).
 class OwnerAdminStats {

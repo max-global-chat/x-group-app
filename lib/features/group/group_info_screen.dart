@@ -40,6 +40,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     with SingleTickerProviderStateMixin {
   late final TabController _tabs;
   GroupInfoData? _data;
+  bool _loadFailed = false;
   String _memberQuery = '';
   int _memberPages = 1;
   final _memberSearchFocus = FocusNode();
@@ -66,12 +67,16 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   Future<void> _load() async {
     try {
       final data = await state.groups.load(roomId);
-      if (mounted) setState(() => _data = data);
-    } catch (_) {
-      // Group deleted locally while open: leave the screen.
-      if (mounted && Navigator.of(context).canPop()) {
-        Navigator.of(context).pop();
+      if (mounted) {
+        setState(() {
+          _data = data;
+          _loadFailed = false;
+        });
       }
+    } catch (_) {
+      // Do not silently pop: the user may just need a retry, and
+      // a vanished screen with no explanation reads as a crash.
+      if (mounted && _data == null) setState(() => _loadFailed = true);
     }
   }
 
@@ -115,14 +120,43 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   Widget build(BuildContext context) {
     final data = _data;
     if (data == null) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      final strings = state.strings;
+      return Scaffold(
+        appBar: AppBar(title: Text(widget.chat.title)),
+        body: Center(
+          child: _loadFailed
+              ? Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        strings.groupInfoLoadError,
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: _load,
+                        child: Text(strings.retry),
+                      ),
+                    ],
+                  ),
+                )
+              : Semantics(liveRegion: true, child: Text(strings.loading)),
+        ),
+      );
     }
     final chat = data.chat;
     return Scaffold(
       body: NestedScrollView(
         headerSliverBuilder: (context, innerBoxIsScrolled) => [
           SliverAppBar(
-            expandedHeight: 340,
+            // Grow with text scale so name/description/buttons
+            // are not clipped at 2x.
+            expandedHeight:
+                340 +
+                (MediaQuery.textScalerOf(context).scale(1) - 1).clamp(0, 1) *
+                    160,
             pinned: true,
             forceElevated: innerBoxIsScrolled,
             title: innerBoxIsScrolled ? Text(chat.title) : null,
@@ -139,19 +173,23 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       pending: state.pendingAvatars.contains(chat.id),
                     ),
                     const SizedBox(height: 12),
-                    Text(
-                      chat.title,
-                      style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.w600,
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Text(
+                        chat.title,
+                        style: const TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
                       ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Group · ${data.memberCount} '
-                      '${data.memberCount == 1 ? 'member' : 'members'}',
+                      '${state.strings.group} · '
+                      '${state.strings.memberCountLabel(data.memberCount)}',
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
@@ -175,8 +213,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       ),
                     ),
                     const SizedBox(height: 14),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 12,
+                      runSpacing: 8,
                       children: [
                         FilledButton.tonalIcon(
                           style: FilledButton.styleFrom(
@@ -190,9 +230,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                           ),
                           onPressed: _shareInvite,
                           icon: const Icon(Icons.share),
-                          label: const Text('Share'),
+                          label: Text(state.strings.share),
                         ),
-                        const SizedBox(width: 12),
                         FilledButton.tonalIcon(
                           style: FilledButton.styleFrom(
                             shape: RoundedRectangleBorder(
@@ -208,7 +247,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                             _memberSearchFocus.requestFocus();
                           },
                           icon: const Icon(Icons.search),
-                          label: const Text('Search'),
+                          label: Text(state.strings.search),
                         ),
                       ],
                     ),
@@ -227,7 +266,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Text('Members'),
+                        Text(state.strings.members),
                         if (data.pending.isNotEmpty) ...[
                           const SizedBox(width: 6),
                           Badge(label: Text('${data.pending.length}')),
@@ -235,8 +274,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       ],
                     ),
                   ),
-                  const Tab(text: 'Media'),
-                  const Tab(text: 'Settings'),
+                  Tab(text: state.strings.media),
+                  Tab(text: state.strings.settings),
                 ],
               ),
             ),
@@ -1430,17 +1469,21 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                         ? 'Off'
                         : 'Max ${config.maxPerMinute} messages per minute',
                   ),
-                  trailing: DropdownButton<int>(
-                    value: config.maxPerMinute,
-                    items: [
-                      for (final v in [0, 3, 5, 10, 20])
-                        DropdownMenuItem(
-                          value: v,
-                          child: Text(v == 0 ? 'Off' : '$v/min'),
-                        ),
-                    ],
-                    onChanged: (v) => setSheetState(
-                      () => config = config.copyWith(maxPerMinute: v ?? 0),
+                  trailing: SizedBox(
+                    width: 132,
+                    child: DropdownButton<int>(
+                      isExpanded: true,
+                      value: config.maxPerMinute,
+                      items: [
+                        for (final v in [0, 3, 5, 10, 20])
+                          DropdownMenuItem(
+                            value: v,
+                            child: Text(v == 0 ? 'Off' : '$v/min'),
+                          ),
+                      ],
+                      onChanged: (v) => setSheetState(
+                        () => config = config.copyWith(maxPerMinute: v ?? 0),
+                      ),
                     ),
                   ),
                 ),
@@ -1451,21 +1494,25 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     0 => 'No links allowed',
                     _ => 'Max ${config.maxLinks}',
                   }),
-                  trailing: DropdownButton<int>(
-                    value: config.maxLinks,
-                    items: [
-                      for (final v in [-1, 0, 1, 3, 5])
-                        DropdownMenuItem(
-                          value: v,
-                          child: Text(switch (v) {
-                            -1 => 'Unlimited',
-                            0 => 'None',
-                            _ => '$v',
-                          }),
-                        ),
-                    ],
-                    onChanged: (v) => setSheetState(
-                      () => config = config.copyWith(maxLinks: v ?? -1),
+                  trailing: SizedBox(
+                    width: 132,
+                    child: DropdownButton<int>(
+                      isExpanded: true,
+                      value: config.maxLinks,
+                      items: [
+                        for (final v in [-1, 0, 1, 3, 5])
+                          DropdownMenuItem(
+                            value: v,
+                            child: Text(switch (v) {
+                              -1 => 'Unlimited',
+                              0 => 'None',
+                              _ => '$v',
+                            }),
+                          ),
+                      ],
+                      onChanged: (v) => setSheetState(
+                        () => config = config.copyWith(maxLinks: v ?? -1),
+                      ),
                     ),
                   ),
                 ),
@@ -1476,21 +1523,26 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                         ? 'Off'
                         : 'First ${config.newMemberMinutes} minutes held',
                   ),
-                  trailing: DropdownButton<int>(
-                    value: config.newMemberMinutes,
-                    items: [
-                      for (final v in [0, 10, 60, 1440])
-                        DropdownMenuItem(
-                          value: v,
-                          child: Text(switch (v) {
-                            0 => 'Off',
-                            1440 => '24 hours',
-                            _ => '$v min',
-                          }),
-                        ),
-                    ],
-                    onChanged: (v) => setSheetState(
-                      () => config = config.copyWith(newMemberMinutes: v ?? 0),
+                  trailing: SizedBox(
+                    width: 132,
+                    child: DropdownButton<int>(
+                      isExpanded: true,
+                      value: config.newMemberMinutes,
+                      items: [
+                        for (final v in [0, 10, 60, 1440])
+                          DropdownMenuItem(
+                            value: v,
+                            child: Text(switch (v) {
+                              0 => 'Off',
+                              1440 => '24 hours',
+                              _ => '$v min',
+                            }),
+                          ),
+                      ],
+                      onChanged: (v) => setSheetState(
+                        () =>
+                            config = config.copyWith(newMemberMinutes: v ?? 0),
+                      ),
                     ),
                   ),
                 ),
@@ -1988,26 +2040,40 @@ class _MediaTabState extends State<_MediaTab> {
             itemCount: images.length,
             itemBuilder: (context, i) {
               final message = images[i];
-              return InkWell(
+              return Semantics(
+                button: true,
+                label: 'Photo from ${message.sender}',
+                excludeSemantics: true,
                 onTap: () async {
                   if (message.mediaOnDevice) {
                     await OpenFilex.open(message.mediaPath!);
-                  } else {
-                    final ok = await widget.state.downloadMedia(message);
-                    widget.snack(
-                      ok ? 'Saved to this phone.' : 'Download failed.',
-                    );
-                    await _loadMedia();
                   }
                 },
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(6),
-                  child: message.mediaOnDevice
-                      ? Image.file(File(message.mediaPath!), fit: BoxFit.cover)
-                      : const ColoredBox(
-                          color: Colors.black12,
-                          child: Icon(Icons.download),
-                        ),
+                child: InkWell(
+                  onTap: () async {
+                    if (message.mediaOnDevice) {
+                      await OpenFilex.open(message.mediaPath!);
+                    } else {
+                      final ok = await widget.state.downloadMedia(message);
+                      widget.snack(
+                        ok ? 'Saved to this phone.' : 'Download failed.',
+                      );
+                      await _loadMedia();
+                    }
+                  },
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: message.mediaOnDevice
+                        ? Image.file(
+                            File(message.mediaPath!),
+                            fit: BoxFit.cover,
+                            cacheWidth: 360,
+                          )
+                        : const ColoredBox(
+                            color: Colors.black12,
+                            child: Icon(Icons.download),
+                          ),
+                  ),
                 ),
               );
             },

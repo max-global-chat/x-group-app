@@ -9,6 +9,11 @@ abstract final class XColors {
   static const marigold = Color(0xFFF5A623);
   static const burntOrange = Color(0xFFE85D04);
   static const chatGreen = Color(0xFF00A884);
+
+  /// Darker green for filled buttons / small text on light
+  /// surfaces: white on chatGreen is ~3.0:1, white on this is
+  /// ~4.8:1 (WCAG AA for normal text).
+  static const buttonGreen = Color(0xFF008069);
   static const sendGreen = Color(0xFF25D366);
   static const bubbleMine = Color(0xFFD9FDD3);
   static const bubbleMineDark = Color(0xFF005C4B);
@@ -19,10 +24,17 @@ abstract final class XColors {
   static const headerDark = Color(0xFF111B21);
   static const composerDark = Color(0xFF1F2C34);
   static const tickBlue = Color(0xFF53BDEB);
+
+  /// Read ticks on the light own-bubble (#D9FDD3): tickBlue is
+  /// ~1.9:1 there; this is ~4:1. Dark keeps tickBlue (~3.6:1
+  /// on #005C4B, fine for a non-text glyph).
+  static const tickBlueLight = Color(0xFF0277BD);
   static const darkBg = Color(0xFF0B141A);
   static const darkSurface = Color(0xFF111B21);
-  static const mutedDark = Color(0xFF8696A0);
-  static const mutedLight = Color(0xFF667781);
+  static const mutedDark = Color(0xFFA7B8C0); // ~6:1 on dark surfaces
+  static const mutedLight = Color(
+    0xFF54656F,
+  ); // ~6:1 on white, ~5:1 on bubble tints
 }
 
 /// User-selectable chat wallpaper. [doodle] is an original pattern
@@ -48,7 +60,7 @@ ThemeData xGroupTheme(Brightness brightness) {
         brightness: brightness,
         surface: dark ? XColors.darkSurface : Colors.white,
       ).copyWith(
-        primary: XColors.chatGreen,
+        primary: XColors.buttonGreen,
         onPrimary: Colors.white,
         secondary: XColors.marigold,
         onSurface: dark ? const Color(0xFFE9EDEF) : const Color(0xFF111B21),
@@ -83,7 +95,7 @@ ThemeData xGroupTheme(Brightness brightness) {
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        backgroundColor: XColors.chatGreen,
+        backgroundColor: XColors.buttonGreen,
         foregroundColor: Colors.white,
         minimumSize: const Size(48, 48),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
@@ -126,9 +138,9 @@ ThemeData xGroupTheme(Brightness brightness) {
       space: 1,
     ),
     tabBarTheme: TabBarThemeData(
-      labelColor: dark ? XColors.sendGreen : XColors.chatGreen,
+      labelColor: dark ? XColors.sendGreen : XColors.buttonGreen,
       unselectedLabelColor: dark ? XColors.mutedDark : XColors.mutedLight,
-      indicatorColor: dark ? XColors.sendGreen : XColors.chatGreen,
+      indicatorColor: dark ? XColors.sendGreen : XColors.buttonGreen,
       indicatorSize: TabBarIndicatorSize.tab,
       dividerColor: dark ? const Color(0xFF222D34) : const Color(0xFFE9EDEF),
       labelStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),

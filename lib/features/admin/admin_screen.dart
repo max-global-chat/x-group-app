@@ -107,11 +107,12 @@ class _AdminScreenState extends State<AdminScreen> {
                 labelText: 'Owner password',
                 helperText: 'Checked on the server. Never stored in the app.',
               ),
+              onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _login(),
             ),
             const SizedBox(height: 12),
             FilledButton(
-              onPressed: _busy ? null : _login,
+              onPressed: _busy || _password.text.isEmpty ? null : _login,
               child: const Text('Sign in'),
             ),
           ] else if (stats != null) ...[
@@ -134,18 +135,19 @@ class _AdminScreenState extends State<AdminScreen> {
               ],
             ),
             const SizedBox(height: 16),
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 FilledButton(
                   onPressed: _busy ? null : _refresh,
                   child: const Text('Refresh'),
                 ),
-                const SizedBox(width: 8),
                 OutlinedButton(
                   onPressed: _busy ? null : () => _action('cleanup', const {}),
                   child: const Text('Run cleanup now'),
                 ),
-                const SizedBox(width: 8),
                 TextButton(
                   onPressed: () => setState(() {
                     _token = null;
@@ -165,6 +167,7 @@ class _AdminScreenState extends State<AdminScreen> {
               decoration: const InputDecoration(
                 labelText: 'Group room (gc-…) or user pubkey',
               ),
+              onChanged: (_) => setState(() {}),
             ),
             const SizedBox(height: 8),
             Wrap(
@@ -196,6 +199,7 @@ class _AdminScreenState extends State<AdminScreen> {
               decoration: const InputDecoration(
                 labelText: 'Announcement (plain text, clearly from X Group)',
               ),
+              onChanged: (_) => setState(() {}),
             ),
             FilledButton(
               onPressed: _busy || _broadcast.text.trim().isEmpty
@@ -215,15 +219,19 @@ class _AdminScreenState extends State<AdminScreen> {
     );
   }
 
-  Widget _stat(String label, String value) => Card(
-    child: Padding(
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(value, style: Theme.of(context).textTheme.titleLarge),
-          Text(label),
-        ],
+  Widget _stat(String label, String value) => Semantics(
+    label: '$label: $value',
+    excludeSemantics: true,
+    child: Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(value, style: Theme.of(context).textTheme.titleLarge),
+            Text(label),
+          ],
+        ),
       ),
     ),
   );

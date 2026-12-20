@@ -247,7 +247,9 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Image.asset('assets/logo.png', width: 140, height: 140),
+              ExcludeSemantics(
+                child: Image.asset('assets/logo.png', width: 140, height: 140),
+              ),
               const SizedBox(height: 16),
               Text(
                 'X Group',
@@ -274,7 +276,9 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
         appBar: AppBar(
           title: Row(
             children: [
-              Image.asset('assets/logo.png', width: 36, height: 36),
+              ExcludeSemantics(
+                child: Image.asset('assets/logo.png', width: 36, height: 36),
+              ),
               const SizedBox(width: 10),
               Text(_tab == 1 ? 'Status' : 'X Group'),
             ],
@@ -330,7 +334,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
                 child: const Icon(Icons.chat_bubble_outline),
               ),
               selectedIcon: const Icon(Icons.chat_bubble),
-              label: 'Chats',
+              label: widget.state.strings.chats,
             ),
             NavigationDestination(
               icon: Badge(
@@ -340,7 +344,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
                 child: const Icon(Icons.donut_large_outlined),
               ),
               selectedIcon: const Icon(Icons.donut_large),
-              label: 'Status',
+              label: widget.state.strings.status,
             ),
           ],
         ),
