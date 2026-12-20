@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../app/app_state.dart';
 import '../../data/api_client.dart';
@@ -36,7 +37,12 @@ class _SearchScreenState extends State<SearchScreen>
       const [];
   String? _error;
   bool _loading = false;
-  bool _searchedPeople = false;
+
+  /// Monotonic search generation: a slow earlier query must
+  /// never overwrite a newer one's results (stale guard).
+  int _generation = 0;
+  String _peopleQuery = '';
+  bool _peopleSearched = false;
   MessageSearchKind _kind = MessageSearchKind.all;
 
   @override
@@ -65,29 +71,33 @@ class _SearchScreenState extends State<SearchScreen>
   }
 
   Future<void> _search(String value) async {
+    final generation = ++_generation;
+    bool stale() => !mounted || generation != _generation;
     final tab = _tabs.index;
     if (tab == 0) {
       if (value.trim().length < 2) {
         setState(() {
           _people = const [];
           _error = null;
-          _searchedPeople = false;
+          _peopleSearched = false;
+          _loading = false;
         });
         return;
       }
       setState(() => _loading = true);
       try {
         final results = await widget.state.api.searchPeople(value);
-        if (!mounted) return;
+        if (stale()) return;
         setState(() {
           _people = results;
           _error = null;
-          _searchedPeople = true;
+          _peopleQuery = value.trim();
+          _peopleSearched = true;
         });
       } on ApiException catch (e) {
-        if (mounted) setState(() => _error = e.message);
+        if (!stale()) setState(() => _error = e.message);
       } finally {
-        if (mounted) setState(() => _loading = false);
+        if (!stale()) setState(() => _loading = false);
       }
       return;
     }
@@ -106,14 +116,14 @@ class _SearchScreenState extends State<SearchScreen>
                   !(chats[m.chatId]?.lockedChat ?? false))
                 (message: m, chatTitle: chats[m.chatId]?.title ?? ''),
           ];
-          if (mounted) setState(() => _messages = r);
+          if (!stale()) setState(() => _messages = r);
         } else {
           final r = await db.searchMessages(
             value,
             chatId: widget.chatId,
             kind: _kind,
           );
-          if (mounted) setState(() => _messages = r);
+          if (!stale()) setState(() => _messages = r);
         }
       case 2:
         final r = await db.searchFiles(
@@ -121,45 +131,61 @@ class _SearchScreenState extends State<SearchScreen>
           query: value,
           chatId: widget.chatId,
         );
-        if (mounted) setState(() => _media = r);
+        if (!stale()) setState(() => _media = r);
       case 3:
         final r = await db.searchLinks(query: value, chatId: widget.chatId);
-        if (mounted) setState(() => _links = r);
+        if (!stale()) setState(() => _links = r);
       case 4:
         final r = await db.searchFiles(
           'docs',
           query: value,
           chatId: widget.chatId,
         );
-        if (mounted) setState(() => _docs = r);
+        if (!stale()) setState(() => _docs = r);
     }
   }
 
   Future<void> _openMessage(Message message) async {
     final chat = await widget.state.db.chat(message.chatId);
     if (chat == null || !mounted) return;
-    await openChat(context, widget.state, chat);
+    await openChat(context, widget.state, chat, focusMessageId: message.id);
   }
 
-  String _when(int ms) {
-    final t = DateTime.fromMillisecondsSinceEpoch(ms);
-    return '${t.day}/${t.month}/${t.year}';
+  Future<void> _openLink(String link) async {
+    final uri = Uri.tryParse(link);
+    var ok = false;
+    if (uri != null && (uri.scheme == 'https' || uri.scheme == 'http')) {
+      try {
+        ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      } catch (_) {
+        ok = false;
+      }
+    }
+    if (!ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(widget.state.strings.couldNotOpenLink)),
+      );
+    }
   }
+
+  String _when(int ms) =>
+      widget.state.strings.shortDate(DateTime.fromMillisecondsSinceEpoch(ms));
 
   @override
   Widget build(BuildContext context) {
+    final strings = widget.state.strings;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Search'),
+        title: Text(strings.search),
         bottom: TabBar(
           controller: _tabs,
           isScrollable: true,
-          tabs: const [
-            Tab(text: 'People'),
-            Tab(text: 'Messages'),
-            Tab(text: 'Media'),
-            Tab(text: 'Links'),
-            Tab(text: 'Docs'),
+          tabs: [
+            Tab(text: strings.people),
+            Tab(text: strings.messages),
+            Tab(text: strings.media),
+            Tab(text: strings.links),
+            Tab(text: strings.docs),
           ],
         ),
       ),
@@ -171,24 +197,24 @@ class _SearchScreenState extends State<SearchScreen>
               controller: _query,
               autofocus: true,
               onChanged: _onChanged,
-              decoration: const InputDecoration(
-                hintText: 'People, or messages: from:sahil has:media is:pinned',
-                prefixIcon: Icon(Icons.search),
+              decoration: InputDecoration(
+                hintText: strings.searchHint,
+                prefixIcon: const Icon(Icons.search),
               ),
             ),
           ),
           if (_tabs.index == 1)
             SizedBox(
-              height: 44,
+              height: 52,
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 children: [
-                  for (final (kind, label) in const [
-                    (MessageSearchKind.all, 'All'),
-                    (MessageSearchKind.media, 'Media & files'),
-                    (MessageSearchKind.links, 'Links'),
-                    (MessageSearchKind.starred, 'Starred'),
+                  for (final (kind, label) in [
+                    (MessageSearchKind.all, strings.all),
+                    (MessageSearchKind.media, strings.mediaAndFiles),
+                    (MessageSearchKind.links, strings.links),
+                    (MessageSearchKind.starred, strings.starred),
                   ])
                     Padding(
                       padding: const EdgeInsets.only(right: 8),
@@ -235,16 +261,14 @@ class _SearchScreenState extends State<SearchScreen>
   );
 
   Widget _peopleTab() {
+    final strings = widget.state.strings;
     if (_people.isEmpty) {
-      if (_loading) return _empty('Searching…');
-      if (_searchedPeople) {
-        return _empty(
-          'No people found for "${_query.text.trim()}". '
-          'Check the @username or code — they may not be '
-          'findable yet.',
-        );
-      }
-      return _empty('Search by name, @username or 4-char code.');
+      if (_loading) return const Center(child: CircularProgressIndicator());
+      return _empty(
+        _peopleSearched
+            ? strings.noPeopleFound(_peopleQuery)
+            : strings.searchPeopleHint,
+      );
     }
     return ListView.builder(
       itemCount: _people.length,
@@ -300,8 +324,11 @@ class _SearchScreenState extends State<SearchScreen>
   }
 
   Widget _messagesTab() {
-    if (_query.text.trim().isEmpty) return _empty('Type to search messages.');
-    if (_messages.isEmpty) return _empty('No messages found.');
+    final strings = widget.state.strings;
+    if (_query.text.trim().isEmpty) {
+      return _empty(strings.typeToSearchMessages);
+    }
+    if (_messages.isEmpty) return _empty(strings.noMessagesFound);
     return ListView.builder(
       itemCount: _messages.length,
       itemBuilder: (context, i) {
@@ -327,7 +354,8 @@ class _SearchScreenState extends State<SearchScreen>
     required bool media,
   }) {
     if (items.isEmpty) {
-      return _empty(media ? 'No media yet.' : 'No documents yet.');
+      final strings = widget.state.strings;
+      return _empty(media ? strings.noMediaYet : strings.noDocumentsYet);
     }
     if (media) {
       return GridView.builder(
@@ -340,40 +368,52 @@ class _SearchScreenState extends State<SearchScreen>
         itemCount: items.length,
         itemBuilder: (context, i) {
           final m = items[i].message;
-          return InkWell(
+          return Semantics(
+            button: true,
+            label:
+                '${m.isVoice
+                    ? 'voice note'
+                    : m.isImage
+                    ? 'photo'
+                    : 'file'}'
+                ', ${items[i].chatTitle}',
+            excludeSemantics: true,
             onTap: () => _openMessage(m),
-            child: m.isImage && m.mediaOnDevice
-                ? Image.file(
-                    File(m.mediaPath!),
-                    fit: BoxFit.cover,
-                    cacheWidth: 360,
-                  )
-                : ColoredBox(
-                    color: Theme.of(
-                      context,
-                    ).colorScheme.surfaceContainerHighest,
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                          m.isVoice
-                              ? Icons.mic
-                              : (m.mediaType?.startsWith('video/') ?? false)
-                              ? Icons.videocam
-                              : Icons.photo,
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.all(4),
-                          child: Text(
-                            items[i].chatTitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 11),
+            child: InkWell(
+              onTap: () => _openMessage(m),
+              child: m.isImage && m.mediaOnDevice
+                  ? Image.file(
+                      File(m.mediaPath!),
+                      fit: BoxFit.cover,
+                      cacheWidth: 360,
+                    )
+                  : ColoredBox(
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.surfaceContainerHighest,
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            m.isVoice
+                                ? Icons.mic
+                                : (m.mediaType?.startsWith('video/') ?? false)
+                                ? Icons.videocam
+                                : Icons.photo,
                           ),
-                        ),
-                      ],
+                          Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Text(
+                              items[i].chatTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
+            ),
           );
         },
       );
@@ -399,7 +439,8 @@ class _SearchScreenState extends State<SearchScreen>
   }
 
   Widget _linksTab() {
-    if (_links.isEmpty) return _empty('No links yet.');
+    final strings = widget.state.strings;
+    if (_links.isEmpty) return _empty(strings.noLinksYet);
     return ListView.builder(
       itemCount: _links.length,
       itemBuilder: (context, i) {
@@ -413,18 +454,28 @@ class _SearchScreenState extends State<SearchScreen>
                 subtitle: Text(
                   '${e.chatTitle} · ${e.message.sender} · ${_when(e.message.createdAt)}',
                 ),
-                trailing: IconButton(
-                  icon: const Icon(Icons.copy),
-                  tooltip: 'Copy link',
-                  onPressed: () async {
-                    final messenger = ScaffoldMessenger.of(context);
-                    await Clipboard.setData(ClipboardData(text: link));
-                    messenger.showSnackBar(
-                      const SnackBar(content: Text('Link copied.')),
-                    );
-                  },
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.chat_bubble_outline),
+                      tooltip: strings.jumpToMessage,
+                      onPressed: () => _openMessage(e.message),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.copy),
+                      tooltip: strings.copyLink,
+                      onPressed: () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        await Clipboard.setData(ClipboardData(text: link));
+                        messenger.showSnackBar(
+                          SnackBar(content: Text(strings.linkCopied)),
+                        );
+                      },
+                    ),
+                  ],
                 ),
-                onTap: () => _openMessage(e.message),
+                onTap: () => _openLink(link),
               ),
           ],
         );

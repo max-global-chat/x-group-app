@@ -259,14 +259,19 @@ class _StickerPickerState extends State<_StickerPicker> {
                 ),
               ],
             ),
-            SegmentedButton<int>(
-              segments: const [
-                ButtonSegment(value: 0, label: Text('Recent')),
-                ButtonSegment(value: 1, label: Text('Favourites')),
-                ButtonSegment(value: 2, label: Text('My stickers')),
-              ],
-              selected: {_tab},
-              onSelectionChanged: (s) => setState(() => _tab = s.first),
+            // Scrollable so large text cannot overflow the sheet.
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: SegmentedButton<int>(
+                segments: const [
+                  ButtonSegment(value: 0, label: Text('Recent')),
+                  ButtonSegment(value: 1, label: Text('Favourites')),
+                  ButtonSegment(value: 2, label: Text('My stickers')),
+                ],
+                selected: {_tab},
+                onSelectionChanged: (s) => setState(() => _tab = s.first),
+              ),
             ),
             if (_busy) const LinearProgressIndicator(),
             Expanded(
@@ -297,25 +302,34 @@ class _StickerPickerState extends State<_StickerPicker> {
                       itemCount: shown.length,
                       itemBuilder: (context, i) {
                         final sticker = shown[i];
-                        return InkWell(
+                        return Semantics(
+                          button: true,
+                          label:
+                              'Sticker${sticker.favorite ? ', favourite' : ''}',
+                          hint: 'Long press for options',
+                          excludeSemantics: true,
                           onTap: () => _send(sticker),
                           onLongPress: () => _stickerMenu(sticker),
-                          child: Stack(
-                            children: [
-                              Positioned.fill(
-                                child: Image.file(
-                                  File(sticker.path),
-                                  fit: BoxFit.contain,
-                                  cacheWidth: 256,
+                          child: InkWell(
+                            onTap: () => _send(sticker),
+                            onLongPress: () => _stickerMenu(sticker),
+                            child: Stack(
+                              children: [
+                                Positioned.fill(
+                                  child: Image.file(
+                                    File(sticker.path),
+                                    fit: BoxFit.contain,
+                                    cacheWidth: 256,
+                                  ),
                                 ),
-                              ),
-                              if (sticker.favorite)
-                                const Positioned(
-                                  right: 0,
-                                  top: 0,
-                                  child: Icon(Icons.star, size: 16),
-                                ),
-                            ],
+                                if (sticker.favorite)
+                                  const Positioned(
+                                    right: 0,
+                                    top: 0,
+                                    child: Icon(Icons.star, size: 16),
+                                  ),
+                              ],
+                            ),
                           ),
                         );
                       },
@@ -526,48 +540,53 @@ class ContactBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final card = message.contact!;
-    return InkWell(
-      onTap: () async {
-        try {
-          final chat = await state.openContact(card);
-          if (context.mounted) await openChat(context, state, chat);
-        } catch (e) {
-          if (context.mounted) _snack(context, _cleanError(e));
-        }
-      },
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          CircleAvatar(
-            backgroundColor: XColors.burntOrange,
-            child: Text(
-              card.name.characters.first.toUpperCase(),
-              style: const TextStyle(color: Colors.white),
+    return Semantics(
+      button: true,
+      label: 'Contact ${card.name}, tap to message',
+      excludeSemantics: true,
+      child: InkWell(
+        onTap: () async {
+          try {
+            final chat = await state.openContact(card);
+            if (context.mounted) await openChat(context, state, chat);
+          } catch (e) {
+            if (context.mounted) _snack(context, _cleanError(e));
+          }
+        },
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            CircleAvatar(
+              backgroundColor: XColors.burntOrange,
+              child: Text(
+                card.name.characters.first.toUpperCase(),
+                style: const TextStyle(color: Colors.white),
+              ),
             ),
-          ),
-          const SizedBox(width: 10),
-          Flexible(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  card.name,
-                  style: const TextStyle(fontWeight: FontWeight.w700),
-                ),
-                Text(
-                  [
-                    if (card.username != null) '@${card.username}',
-                    if (card.code != null) card.code!,
-                    if (card.country.isNotEmpty) card.country,
-                  ].join(' · '),
-                  style: const TextStyle(fontSize: 12),
-                ),
-                const Text('Tap to message', style: TextStyle(fontSize: 12)),
-              ],
+            const SizedBox(width: 10),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    card.name,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  Text(
+                    [
+                      if (card.username != null) '@${card.username}',
+                      if (card.code != null) card.code!,
+                      if (card.country.isNotEmpty) card.country,
+                    ].join(' · '),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  const Text('Tap to message', style: TextStyle(fontSize: 12)),
+                ],
+              ),
             ),
-          ),
-          const Icon(Icons.chat_bubble_outline),
-        ],
+            const Icon(Icons.chat_bubble_outline),
+          ],
+        ),
       ),
     );
   }
@@ -820,8 +839,7 @@ class EventBubble extends StatelessWidget {
               ),
           ],
         ),
-        Row(
-          mainAxisSize: MainAxisSize.min,
+        Wrap(
           children: [
             TextButton(
               onPressed: () => _whosComing(context, labels),

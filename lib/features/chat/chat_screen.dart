@@ -28,9 +28,18 @@ import '../privacy/report_dialog.dart';
 import '../../data/privacy/app_lock_service.dart';
 
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, required this.state, required this.chat});
+  const ChatScreen({
+    super.key,
+    required this.state,
+    required this.chat,
+    this.focusMessageId,
+  });
   final AppState state;
   final Chat chat;
+
+  /// Search jump-to-message: page back until this message is
+  /// loaded, scroll to it and highlight it briefly.
+  final String? focusMessageId;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -59,6 +68,16 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _loadingOlder = false;
   bool _initialLoaded = false;
   bool _viewOnceNext = false;
+  bool _loadFailed = false;
+  String? _highlightId;
+  bool _focusDone = false;
+  final _focusKey = GlobalKey();
+
+  /// Unsent composer text per chat, kept for this app session so
+  /// leaving and re-entering a chat does not lose a draft.
+  /// (Persisting drafts + a Home "Draft" label needs app_state;
+  /// noted for the core fixer.)
+  static final Map<String, String> _drafts = {};
 
   /// Live chat row (name/logo/muted/left change under us).
   Chat get _chat =>
@@ -84,7 +103,18 @@ class _ChatScreenState extends State<ChatScreen> {
         unawaited(_loadOlder());
       }
     });
+    final draft = _drafts[widget.chat.id];
+    if (draft != null && draft.isNotEmpty) {
+      _composer.text = draft;
+      _composerEmpty = draft.trim().isEmpty;
+    }
     _composer.addListener(() {
+      // Whitespace-only is not a draft worth keeping.
+      if (_composer.text.trim().isEmpty) {
+        _drafts.remove(widget.chat.id);
+      } else {
+        _drafts[widget.chat.id] = _composer.text;
+      }
       final empty = _composer.text.trim().isEmpty;
       if (empty != _composerEmpty && mounted) {
         setState(() => _composerEmpty = empty);
@@ -106,11 +136,26 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
+  int get _pageSize => widget.state.lowRamMode ? 25 : 40;
+
   Future<void> _load() async {
     final nearBottom =
         !_scroll.hasClients ||
         _scroll.position.maxScrollExtent - _scroll.position.pixels < 320;
-    final page = await widget.state.messagesPage(widget.chat.id, limit: 40);
+    try {
+      await _loadInner(nearBottom);
+      if (mounted && _loadFailed) setState(() => _loadFailed = false);
+    } catch (_) {
+      // Never leave a silent empty-looking chat on a load error.
+      if (mounted) setState(() => _loadFailed = true);
+    }
+  }
+
+  Future<void> _loadInner(bool nearBottom) async {
+    final page = await widget.state.messagesPage(
+      widget.chat.id,
+      limit: _pageSize,
+    );
     // Merge: keep older pages already loaded, refresh newest.
     final freshIds = page.messages.map((m) => m.id).toSet();
     final older = _messages.where((m) => !freshIds.contains(m.id)).toList();
@@ -151,6 +196,12 @@ class _ChatScreenState extends State<ChatScreen> {
       _memberCount = memberCount;
       _iAmAdmin = iAmAdmin;
     });
+    final focusId = widget.focusMessageId;
+    if (focusId != null && !_focusDone) {
+      _initialLoaded = true;
+      await _jumpToFocus(focusId);
+      return;
+    }
     if (!_initialLoaded || nearBottom) {
       _initialLoaded = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -159,6 +210,48 @@ class _ChatScreenState extends State<ChatScreen> {
         }
       });
     }
+  }
+
+  /// Page backwards (bounded) until the searched message is in
+  /// the list, then scroll it into view and highlight it.
+  Future<void> _jumpToFocus(String focusId) async {
+    var guard = 0;
+    while (mounted &&
+        !_messages.any((m) => m.id == focusId) &&
+        _hasMore &&
+        _messages.isNotEmpty &&
+        guard++ < 25) {
+      final page = await widget.state.messagesPage(
+        widget.chat.id,
+        limit: _pageSize,
+        before: _messages.first,
+      );
+      if (!mounted) return;
+      final known = _messages.map((m) => m.id).toSet();
+      final older = page.messages.where((m) => !known.contains(m.id)).toList();
+      if (older.isEmpty) break;
+      setState(() {
+        _messages = [...older, ..._messages];
+        _hasMore = page.hasMore;
+      });
+    }
+    _focusDone = true;
+    if (!mounted || !_messages.any((m) => m.id == focusId)) return;
+    setState(() => _highlightId = focusId);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final ctx = _focusKey.currentContext;
+      if (ctx != null) {
+        await Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 350),
+        );
+      }
+      await Future<void>.delayed(const Duration(seconds: 3));
+      if (mounted && _highlightId == focusId) {
+        setState(() => _highlightId = null);
+      }
+    });
   }
 
   Future<void> _loadOlder() async {
@@ -171,7 +264,7 @@ class _ChatScreenState extends State<ChatScreen> {
       final beforePixels = _scroll.hasClients ? _scroll.position.pixels : 0.0;
       final page = await widget.state.messagesPage(
         widget.chat.id,
-        limit: 40,
+        limit: _pageSize,
         before: _messages.first,
       );
       if (!mounted) return;
@@ -197,6 +290,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (text.isEmpty) return;
     try {
       await widget.state.sendText(widget.chat, text, replyTo: _replyTo);
+      _drafts.remove(widget.chat.id);
       _composer.clear();
       setState(() => _replyTo = null);
     } on StateError catch (e) {
@@ -356,46 +450,61 @@ class _ChatScreenState extends State<ChatScreen> {
                 strings.wallpaper,
                 style: Theme.of(sheetContext).textTheme.titleMedium,
               ),
+              Text(
+                strings.wallpaperAllChats,
+                style: Theme.of(sheetContext).textTheme.bodySmall,
+              ),
               const SizedBox(height: 14),
               Row(
                 children: [
                   for (final option in ChatWallpaper.values) ...[
                     Expanded(
-                      child: InkWell(
-                        key: ValueKey('wallpaper-${option.name}'),
-                        borderRadius: BorderRadius.circular(12),
+                      child: Semantics(
+                        button: true,
+                        selected: option == current,
+                        label: switch (option) {
+                          ChatWallpaper.doodle => strings.wallpaperDoodle,
+                          ChatWallpaper.plain => strings.wallpaperPlain,
+                          ChatWallpaper.marigold => strings.wallpaperMarigold,
+                        },
+                        excludeSemantics: true,
                         onTap: () => Navigator.pop(sheetContext, option),
-                        child: Column(
-                          children: [
-                            Container(
-                              height: 84,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: option == current
-                                      ? XColors.chatGreen
-                                      : Theme.of(
-                                          sheetContext,
-                                        ).colorScheme.outlineVariant,
-                                  width: option == current ? 2.4 : 1,
+                        child: InkWell(
+                          key: ValueKey('wallpaper-${option.name}'),
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () => Navigator.pop(sheetContext, option),
+                          child: Column(
+                            children: [
+                              Container(
+                                height: 84,
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: option == current
+                                        ? XColors.chatGreen
+                                        : Theme.of(
+                                            sheetContext,
+                                          ).colorScheme.outlineVariant,
+                                    width: option == current ? 2.4 : 1,
+                                  ),
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(11),
+                                  child: ChatWallpaperBackground(
+                                    wallpaper: option,
+                                    child: const SizedBox.expand(),
+                                  ),
                                 ),
                               ),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(11),
-                                child: ChatWallpaperBackground(
-                                  wallpaper: option,
-                                  child: const SizedBox.expand(),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(switch (option) {
-                              ChatWallpaper.doodle => strings.wallpaperDoodle,
-                              ChatWallpaper.plain => strings.wallpaperPlain,
-                              ChatWallpaper.marigold =>
-                                strings.wallpaperMarigold,
-                            }),
-                          ],
+                              const SizedBox(height: 6),
+                              Text(switch (option) {
+                                ChatWallpaper.doodle => strings.wallpaperDoodle,
+                                ChatWallpaper.plain => strings.wallpaperPlain,
+                                ChatWallpaper.marigold =>
+                                  strings.wallpaperMarigold,
+                              }),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -462,39 +571,52 @@ class _ChatScreenState extends State<ChatScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            '☑ Tasks $done/${items.length}',
+            widget.state.strings.tasksLabel(done, items.length),
             style: const TextStyle(fontWeight: FontWeight.w700),
           ),
           for (var i = 0; i < items.length; i++)
-            InkWell(
+            Semantics(
+              button: true,
+              checked: items[i].done,
+              label: items[i].text,
+              excludeSemantics: true,
               onTap: () async {
                 await widget.state.toggleChecklist(_chat, m, i);
                 await _load();
               },
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    items[i].done
-                        ? Icons.check_box
-                        : Icons.check_box_outline_blank,
-                    size: 18,
+              child: InkWell(
+                onTap: () async {
+                  await widget.state.toggleChecklist(_chat, m, i);
+                  await _load();
+                },
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        items[i].done
+                            ? Icons.check_box
+                            : Icons.check_box_outline_blank,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          items[i].text +
+                              (items[i].assignee == null
+                                  ? ''
+                                  : '  @${items[i].assignee}'),
+                          style: items[i].done
+                              ? const TextStyle(
+                                  decoration: TextDecoration.lineThrough,
+                                )
+                              : null,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      items[i].text +
-                          (items[i].assignee == null
-                              ? ''
-                              : '  @${items[i].assignee}'),
-                      style: items[i].done
-                          ? const TextStyle(
-                              decoration: TextDecoration.lineThrough,
-                            )
-                          : null,
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
         ],
@@ -513,19 +635,31 @@ class _ChatScreenState extends State<ChatScreen> {
           if (!segments[i].spoiler)
             Text(segments[i].text)
           else
-            InkWell(
+            Semantics(
+              button: true,
+              toggled: _revealedSpoilers.contains('${m.id}:$i'),
+              label: _revealedSpoilers.contains('${m.id}:$i')
+                  ? segments[i].text
+                  : widget.state.strings.spoilerHidden,
+              excludeSemantics: true,
               onTap: () => setState(() => _revealedSpoilers.add('${m.id}:$i')),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.75),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  _revealedSpoilers.contains('${m.id}:$i')
-                      ? segments[i].text
-                      : '▓▓▓ spoiler — tap to reveal',
-                  style: const TextStyle(color: Colors.white),
+              child: InkWell(
+                onTap: () =>
+                    setState(() => _revealedSpoilers.add('${m.id}:$i')),
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  alignment: Alignment.center,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.75),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    _revealedSpoilers.contains('${m.id}:$i')
+                        ? segments[i].text
+                        : widget.state.strings.spoilerHidden,
+                    style: const TextStyle(color: Colors.white),
+                  ),
                 ),
               ),
             ),
@@ -723,6 +857,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       if (options.length > 2)
                         IconButton(
                           icon: const Icon(Icons.close),
+                          tooltip: 'Remove option ${i + 1}',
                           onPressed: () => setLocal(() => options.removeAt(i)),
                         ),
                     ],
@@ -752,6 +887,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
                 if (quiz)
                   DropdownButtonFormField<int>(
+                    isExpanded: true,
                     initialValue: quizCorrect,
                     decoration: const InputDecoration(
                       labelText: 'Correct answer',
@@ -774,6 +910,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                   ),
                 DropdownButtonFormField<String>(
+                  isExpanded: true,
                   initialValue: voterVis,
                   decoration: const InputDecoration(
                     labelText: 'Who can see who voted',
@@ -792,6 +929,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   onChanged: (v) => setLocal(() => voterVis = v ?? 'everyone'),
                 ),
                 DropdownButtonFormField<int>(
+                  isExpanded: true,
                   initialValue: endChoice,
                   decoration: const InputDecoration(labelText: 'Ends'),
                   items: const [
@@ -1081,7 +1219,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.report_outlined),
-              title: const Text('Report'),
+              title: Text(widget.state.strings.report),
               onTap: () async {
                 Navigator.pop(context);
                 await showReportDialog(context, widget.state, chat: _chat);
@@ -1273,12 +1411,14 @@ class _ChatScreenState extends State<ChatScreen> {
   Widget _mediaBubble(Message m) {
     if (m.viewOnce) return _viewOnceBubble(m);
     if (!m.hasMedia) return const SizedBox.shrink();
+    final screenWidth = MediaQuery.sizeOf(context).width;
     if (m.isSticker) {
       if (m.mediaOnDevice) {
+        final stickerSize = (screenWidth * 0.45).clamp(96.0, 160.0);
         return Image.file(
           File(m.mediaPath!),
-          width: 160,
-          height: 160,
+          width: stickerSize,
+          height: stickerSize,
           fit: BoxFit.contain,
           cacheWidth: 512,
           semanticLabel: 'Sticker',
@@ -1308,6 +1448,7 @@ class _ChatScreenState extends State<ChatScreen> {
           (_) => unawaited(widget.state.ensureThumbnail(m)),
         );
       }
+      final mediaWidth = (screenWidth * 0.62).clamp(160.0, 240.0);
       children.add(
         ClipRRect(
           borderRadius: BorderRadius.circular(12),
@@ -1315,21 +1456,21 @@ class _ChatScreenState extends State<ChatScreen> {
             // Lazy thumbnail (320px) while scrolling; full file
             // only on tap/open.
             File(m.thumbPath ?? m.mediaPath!),
-            width: 240,
-            height: 180,
+            width: mediaWidth,
+            height: mediaWidth * 0.75,
             fit: BoxFit.cover,
             cacheWidth: 480,
             frameBuilder: (context, child, frame, wasSync) => frame == null
-                ? const SizedBox(
-                    width: 240,
-                    height: 180,
-                    child: Center(child: CircularProgressIndicator()),
+                ? SizedBox(
+                    width: mediaWidth,
+                    height: mediaWidth * 0.75,
+                    child: const Center(child: CircularProgressIndicator()),
                   )
                 : child,
-            errorBuilder: (_, _, _) => const SizedBox(
-              width: 240,
-              height: 180,
-              child: Center(child: Icon(Icons.broken_image)),
+            errorBuilder: (_, _, _) => SizedBox(
+              width: mediaWidth,
+              height: mediaWidth * 0.75,
+              child: const Center(child: Icon(Icons.broken_image)),
             ),
           ),
         ),
@@ -1394,7 +1535,6 @@ class _ChatScreenState extends State<ChatScreen> {
             style: const TextStyle(fontSize: 12),
           ),
           IconButton(
-            visualDensity: VisualDensity.compact,
             icon: Icon(
               t.state == 'paused' ? Icons.play_arrow : Icons.pause,
               size: 18,
@@ -1483,6 +1623,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   right: 8,
                   child: IconButton(
                     icon: const Icon(Icons.close, color: Colors.white),
+                    tooltip: widget.state.strings.close,
                     onPressed: () => Navigator.pop(context),
                   ),
                 ),
@@ -1623,18 +1764,37 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                     const SizedBox(width: 8),
                     // Speed chip 0.5x-2x.
-                    InkWell(
+                    Semantics(
+                      button: true,
+                      label:
+                          'Playback speed '
+                          '${VoiceQuality.speedLabel(_player.speed)}',
+                      excludeSemantics: true,
                       onTap: () async {
                         await _player.cycleSpeed();
                         if (mounted) setState(() {});
                       },
-                      child: Chip(
-                        label: Text(
-                          VoiceQuality.speedLabel(_player.speed),
-                          style: const TextStyle(fontSize: 11),
+                      child: InkWell(
+                        onTap: () async {
+                          await _player.cycleSpeed();
+                          if (mounted) setState(() {});
+                        },
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 48,
+                            minHeight: 48,
+                          ),
+                          child: Center(
+                            child: Chip(
+                              label: Text(
+                                VoiceQuality.speedLabel(_player.speed),
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
+                            ),
+                          ),
                         ),
-                        visualDensity: VisualDensity.compact,
-                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
                     ),
                   ],
@@ -1648,17 +1808,26 @@ class _ChatScreenState extends State<ChatScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             for (final emoji in ['❤️', '😂', '👍', '😮'])
-              InkWell(
+              Semantics(
+                button: true,
+                label: widget.state.strings.reactWith(emoji),
+                excludeSemantics: true,
                 onTap: () async {
                   await widget.state.toggleReaction(_chat, m, emoji);
                   await _load();
                 },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
-                    vertical: 2,
+                child: InkWell(
+                  onTap: () async {
+                    await widget.state.toggleReaction(_chat, m, emoji);
+                    await _load();
+                  },
+                  child: SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: Center(
+                      child: Text(emoji, style: const TextStyle(fontSize: 16)),
+                    ),
                   ),
-                  child: Text(emoji, style: const TextStyle(fontSize: 16)),
                 ),
               ),
             if (m.mine && m.status == MessageStatus.read)
@@ -1691,20 +1860,37 @@ class _ChatScreenState extends State<ChatScreen> {
     for (final r in mine) {
       counts[r.emoji] = (counts[r.emoji] ?? 0) + 1;
     }
+    final myId = widget.state.identity.deviceId;
     return Padding(
       padding: const EdgeInsets.only(top: 4),
       child: Wrap(
         spacing: 4,
         children: [
           for (final e in counts.entries)
-            InkWell(
+            Semantics(
+              button: true,
+              selected: mine.any((r) => r.emoji == e.key && r.byId == myId),
+              label: '${e.key} ${e.value}',
+              excludeSemantics: true,
               onTap: () async {
                 await widget.state.toggleReaction(_chat, m, e.key);
                 await _load();
               },
-              child: Chip(
-                label: Text('${e.key} ${e.value}'),
-                visualDensity: VisualDensity.compact,
+              child: InkWell(
+                onTap: () async {
+                  await widget.state.toggleReaction(_chat, m, e.key);
+                  await _load();
+                },
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Center(
+                    widthFactor: 1,
+                    child: Chip(
+                      label: Text('${e.key} ${e.value}'),
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                ),
               ),
             ),
         ],
@@ -1921,6 +2107,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _messageActions(Message message) async {
+    final strings = widget.state.strings;
     final canDeleteEveryone = GroupMetaProtocol.canDeleteForEveryone(
       mine: message.mine,
       iAmAdmin: _iAmAdmin,
@@ -1951,11 +2138,23 @@ class _ChatScreenState extends State<ChatScreen> {
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
                       for (final emoji in ['❤️', '😂', '😮', '😢', '🙏', '👍'])
-                        InkWell(
+                        Semantics(
+                          button: true,
+                          label: strings.reactWith(emoji),
+                          excludeSemantics: true,
                           onTap: () => Navigator.pop(context, 'react:$emoji'),
-                          child: Text(
-                            emoji,
-                            style: const TextStyle(fontSize: 28),
+                          child: InkWell(
+                            onTap: () => Navigator.pop(context, 'react:$emoji'),
+                            child: SizedBox(
+                              width: 48,
+                              height: 48,
+                              child: Center(
+                                child: Text(
+                                  emoji,
+                                  style: const TextStyle(fontSize: 28),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                     ],
@@ -1964,13 +2163,13 @@ class _ChatScreenState extends State<ChatScreen> {
               if (!message.deleted)
                 ListTile(
                   leading: const Icon(Icons.reply),
-                  title: const Text('Reply'),
+                  title: Text(strings.reply),
                   onTap: () => Navigator.pop(context, 'reply'),
                 ),
               if (canEdit)
                 ListTile(
                   leading: const Icon(Icons.edit),
-                  title: const Text('Edit'),
+                  title: Text(strings.edit),
                   onTap: () => Navigator.pop(context, 'edit'),
                 ),
               if (!message.deleted)
@@ -1978,60 +2177,60 @@ class _ChatScreenState extends State<ChatScreen> {
                   leading: Icon(
                     message.starred ? Icons.star : Icons.star_border,
                   ),
-                  title: Text(message.starred ? 'Unstar' : 'Star'),
+                  title: Text(message.starred ? strings.unstar : strings.star),
                   onTap: () => Navigator.pop(context, 'star'),
                 ),
               if (!message.deleted)
                 ListTile(
-                  leading: const Icon(Icons.forward),
-                  title: const Text('Forward'),
-                  onTap: () => Navigator.pop(context, 'forward'),
-                ),
-              if (!message.deleted)
-                ListTile(
                   leading: const Icon(Icons.push_pin),
-                  title: Text(message.pinned ? 'Unpin' : 'Pin'),
+                  title: Text(message.pinned ? strings.unpin : strings.pin),
                   onTap: () => Navigator.pop(context, 'pin'),
                 ),
               if (!message.deleted && isForwardable(message))
                 ListTile(
                   leading: const Icon(Icons.forward),
-                  title: const Text('Forward'),
+                  title: Text(strings.forward),
                   onTap: () => Navigator.pop(context, 'forward'),
+                ),
+              if (!message.deleted && message.isSticker)
+                ListTile(
+                  leading: const Icon(Icons.star_border),
+                  title: Text(strings.addStickerToFavorites),
+                  onTap: () => Navigator.pop(context, 'favsticker'),
                 ),
               if (!message.deleted && message.body.trim().isNotEmpty)
                 ListTile(
                   leading: const Icon(Icons.translate),
-                  title: const Text('Translate (on-device)'),
+                  title: Text(strings.translateOnDevice),
                   onTap: () => Navigator.pop(context, 'translate'),
                 ),
               if (!message.deleted)
                 ListTile(
                   leading: const Icon(Icons.notifications_active_outlined),
-                  title: const Text('Remind me'),
+                  title: Text(strings.remindMe),
                   onTap: () => Navigator.pop(context, 'remind'),
                 ),
               if (!message.deleted)
                 ListTile(
                   leading: const Icon(Icons.check_circle_outline),
-                  title: const Text('Select'),
+                  title: Text(strings.select),
                   onTap: () => Navigator.pop(context, 'select'),
                 ),
               if (canDeleteEveryone)
                 ListTile(
                   leading: const Icon(Icons.delete_forever),
-                  title: const Text('Delete for everyone'),
+                  title: Text(strings.deleteForEveryone),
                   onTap: () => Navigator.pop(context, 'everyone'),
                 ),
               ListTile(
                 leading: const Icon(Icons.delete_outline),
-                title: const Text('Delete for me'),
+                title: Text(strings.deleteForMe),
                 onTap: () => Navigator.pop(context, 'me'),
               ),
               if (!message.mine && !message.deleted)
                 ListTile(
                   leading: const Icon(Icons.report_outlined),
-                  title: const Text('Report'),
+                  title: Text(widget.state.strings.report),
                   onTap: () => Navigator.pop(context, 'report'),
                 ),
             ],
@@ -2056,9 +2255,6 @@ class _ChatScreenState extends State<ChatScreen> {
         return;
       } else if (choice == 'pin') {
         await widget.state.togglePin(_chat, message);
-      } else if (choice == 'forward') {
-        await _forwardPicker([message]);
-        return;
       } else if (choice == 'translate') {
         final result = widget.state.translateMessage(message.body);
         await showDialog<void>(
@@ -2148,51 +2344,66 @@ class _ChatScreenState extends State<ChatScreen> {
     await _load();
   }
 
-  String _timeLabel(int ms) {
-    final t = DateTime.fromMillisecondsSinceEpoch(ms);
-    final hh = t.hour % 12 == 0 ? 12 : t.hour % 12;
-    final mm = t.minute.toString().padLeft(2, '0');
-    return '$hh:$mm ${t.hour < 12 ? 'am' : 'pm'}';
-  }
+  String _timeLabel(int ms) =>
+      widget.state.strings.timeLabel(DateTime.fromMillisecondsSinceEpoch(ms));
 
-  String _dateLabel(int ms) {
-    final t = DateTime.fromMillisecondsSinceEpoch(ms);
-    final now = DateTime.now();
-    final day = DateTime(t.year, t.month, t.day);
-    final today = DateTime(now.year, now.month, now.day);
-    final strings = widget.state.strings;
-    if (day == today) return strings.today;
-    if (day == today.subtract(const Duration(days: 1))) {
-      return strings.yesterday;
-    }
-    return '${t.day}/${t.month}/${t.year}';
-  }
+  String _dateLabel(int ms) =>
+      widget.state.strings.dayLabel(DateTime.fromMillisecondsSinceEpoch(ms));
 
-  Color _senderColor(String name) {
+  Color _senderColor(String name, bool dark) {
+    // Per-brightness palettes: light hues are darkened to
+    // ~4.5:1 on white, dark hues lightened for #1F2C34.
     const palette = [
-      Color(0xFFE85D04),
-      Color(0xFF00A884),
-      Color(0xFF007BFC),
-      Color(0xFFFF2E74),
-      Color(0xFF7F66FF),
-      Color(0xFFB7791F),
+      Color(0xFFC2410C),
+      Color(0xFF00755F),
+      Color(0xFF005FCC),
+      Color(0xFFC2185B),
+      Color(0xFF5E35B1),
+      Color(0xFF8D5A00),
+    ];
+    const paletteDark = [
+      Color(0xFFFFA94D),
+      Color(0xFF3DDC97),
+      Color(0xFF64B5F6),
+      Color(0xFFFF7EB6),
+      Color(0xFFB39DDB),
+      Color(0xFFFFCA28),
     ];
     var hash = 0;
     for (final unit in name.codeUnits) {
       hash = (hash * 31 + unit) & 0x7fffffff;
     }
-    return palette[hash % palette.length];
+    return (dark ? paletteDark : palette)[hash % palette.length];
   }
 
   Widget _bubble(Message m, bool dark) {
     final textColor = dark ? const Color(0xFFE9EDEF) : const Color(0xFF111B21);
-    final metaColor = dark ? const Color(0xFFB7C5CD) : const Color(0xFF667781);
+    final metaColor = dark ? const Color(0xFFB7C5CD) : XColors.mutedLight;
     return Align(
       alignment: m.mine ? Alignment.centerRight : Alignment.centerLeft,
       child: Semantics(
-        label:
-            '${m.mine ? 'You' : m.sender}: '
-            '${m.deleted ? 'message deleted' : m.body}',
+        label: [
+          m.mine ? 'You' : m.sender,
+          if (m.isSticker)
+            'sticker'
+          else if (m.isVoice)
+            'voice note'
+          else if (m.isPoll)
+            'poll'
+          else if (m.isContact)
+            'contact card'
+          else if (m.isEvent)
+            'event'
+          else if (m.isImage)
+            'photo'
+          else if (m.hasMedia)
+            'file',
+          m.deleted
+              ? 'message deleted'
+              : spoilerSafeText(AppState.snippetOf(m)),
+          _timeLabel(m.createdAt),
+          if (m.mine && !m.deleted) m.status.name,
+        ].where((e) => e.isNotEmpty).join(', '),
         hint: 'Long press for message options',
         child: GestureDetector(
           onTap: _selected.isEmpty
@@ -2202,6 +2413,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 }),
           onLongPress: () => _messageActions(m),
           child: Container(
+            key: m.id == _highlightId ? _focusKey : null,
             margin: const EdgeInsets.symmetric(vertical: 2),
             padding: const EdgeInsets.fromLTRB(9, 6, 7, 5),
             constraints: BoxConstraints(
@@ -2217,8 +2429,8 @@ class _ChatScreenState extends State<ChatScreen> {
                 bottomLeft: Radius.circular(m.mine ? 8 : 2),
                 bottomRight: Radius.circular(m.mine ? 2 : 8),
               ),
-              border: _selected.contains(m.id)
-                  ? Border.all(color: XColors.burntOrange, width: 2)
+              border: _selected.contains(m.id) || m.id == _highlightId
+                  ? Border.all(color: XColors.burntOrange, width: 2.5)
                   : null,
               boxShadow: [
                 BoxShadow(
@@ -2240,7 +2452,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
-                        color: _senderColor(m.sender),
+                        color: _senderColor(m.sender, dark),
                       ),
                     ),
                   ),
@@ -2270,8 +2482,8 @@ class _ChatScreenState extends State<ChatScreen> {
                 if (m.deleted)
                   Text(
                     m.deletedBy != null && m.deletedBy!.isNotEmpty && !m.mine
-                        ? '🚫 This message was deleted by ${m.deletedBy}'
-                        : '🚫 This message was deleted',
+                        ? widget.state.strings.messageDeletedBy(m.deletedBy!)
+                        : widget.state.strings.messageDeleted,
                     style: TextStyle(
                       fontStyle: FontStyle.italic,
                       color: textColor,
@@ -2306,7 +2518,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     children: [
                       if (m.edited && !m.deleted)
                         Text(
-                          'Edited ',
+                          widget.state.strings.edited,
                           style: TextStyle(fontSize: 11, color: metaColor),
                         ),
                       if (m.starred)
@@ -2319,12 +2531,25 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                       if (m.mine && !m.deleted) ...[
                         const SizedBox(width: 3),
-                        InkWell(
-                          onTap: m.status.isQueued
-                              ? () => widget.state.retryMessage(m)
-                              : null,
-                          child: MessageTicks(status: m.status),
-                        ),
+                        if (m.status.isQueued)
+                          Semantics(
+                            button: true,
+                            label: widget.state.strings.retryNow,
+                            excludeSemantics: true,
+                            onTap: () => widget.state.retryMessage(m),
+                            child: InkWell(
+                              onTap: () => widget.state.retryMessage(m),
+                              child: SizedBox(
+                                width: 48,
+                                height: 48,
+                                child: Center(
+                                  child: MessageTicks(status: m.status),
+                                ),
+                              ),
+                            ),
+                          )
+                        else
+                          MessageTicks(status: m.status),
                       ],
                     ],
                   ),
@@ -2341,7 +2566,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final strings = widget.state.strings;
-    final subtitleColor = dark ? XColors.mutedDark : const Color(0xFF667781);
+    final subtitleColor = dark ? XColors.mutedDark : XColors.mutedLight;
     void openInfo() {
       if (_chat.kind == ChatKind.group) {
         Navigator.of(context).push(
@@ -2356,24 +2581,24 @@ class _ChatScreenState extends State<ChatScreen> {
 
     final typing = widget.state.typingNames(_chat.id);
     final subtitle = typing.isNotEmpty
-        ? '${typing.join(', ')} typing…'
+        ? strings.typingLabel(typing.join(', '))
         : widget.state.presenceLabel(_chat) ??
               switch (_chat.kind) {
                 ChatKind.group =>
                   _chat.left
                       ? strings.youLeftGroup
                       : _chat.joinState == 'full'
-                      ? 'Group full (5,000)'
+                      ? strings.groupFull
                       : _chat.joinState == 'waiting'
                       ? strings.waitingApproval
                       : _memberCount > 0
-                      ? '$_memberCount ${strings.members.toLowerCase()}'
+                      ? strings.memberCountLabel(_memberCount)
                       : strings.group,
                 ChatKind.dm =>
                   _chat.username != null
                       ? '@${_chat.username}'
                       : strings.directMessage,
-                ChatKind.saved => 'Only you can see these',
+                ChatKind.saved => strings.onlyYouSeeThese,
               };
     final canSend =
         !_chat.left &&
@@ -2406,24 +2631,28 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               const SizedBox(width: 10),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      _chat.title,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 16.5,
-                        fontWeight: FontWeight.w600,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        _chat.title,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
-                    ),
-                    Text(
-                      subtitle,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: subtitleColor),
-                    ),
-                  ],
+                      Text(
+                        subtitle,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: subtitleColor),
+                      ),
+                    ],
+                  ),
                 ),
               ),
               if (_chat.disappearMs > 0)
@@ -2434,12 +2663,12 @@ class _ChatScreenState extends State<ChatScreen> {
         actions: [
           IconButton(
             icon: const Icon(Icons.summarize_outlined),
-            tooltip: 'Catch up',
+            tooltip: strings.catchUp,
             onPressed: _showDigest,
           ),
           IconButton(
             icon: const Icon(Icons.photo_library),
-            tooltip: 'Media in this chat',
+            tooltip: strings.mediaInChat,
             onPressed: () => Navigator.of(context).push(
               MaterialPageRoute<void>(
                 builder: (_) =>
@@ -2448,6 +2677,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ),
           PopupMenuButton<String>(
+            tooltip: strings.moreOptions,
             icon: const Icon(Icons.more_vert),
             onSelected: (value) {
               if (value == 'wallpaper') {
@@ -2461,7 +2691,9 @@ class _ChatScreenState extends State<ChatScreen> {
                 PopupMenuItem(
                   value: 'info',
                   child: Text(
-                    _chat.kind == ChatKind.group ? 'Group info' : 'Chat info',
+                    _chat.kind == ChatKind.group
+                        ? strings.groupInfo
+                        : strings.chatInfo,
                   ),
                 ),
               PopupMenuItem(value: 'wallpaper', child: Text(strings.wallpaper)),
@@ -2470,60 +2702,48 @@ class _ChatScreenState extends State<ChatScreen> {
         ],
       ),
       body: ChatWallpaperBackground(
-        wallpaper: ChatWallpaper.parse(widget.state.chatWallpaper),
+        // Low-RAM: skip the doodle painter, flat background only.
+        wallpaper: widget.state.lowRamMode
+            ? ChatWallpaper.plain
+            : ChatWallpaper.parse(widget.state.chatWallpaper),
         child: Column(
           children: [
             if (_pendingCount > 0)
               MaterialBanner(
                 leading: const Icon(Icons.schedule_send),
-                content: Text(
-                  '$_pendingCount message${_pendingCount == 1 ? '' : 's'} '
-                  'waiting to send. They retry automatically — '
-                  'check your connection if this stays.',
-                ),
+                content: Text(strings.pendingToSend(_pendingCount)),
                 actions: [
                   TextButton(
                     onPressed: () async {
                       await widget.state.retryOutbox();
                       await _load();
                     },
-                    child: const Text('Retry now'),
+                    child: Text(strings.retryNow),
                   ),
                 ],
               ),
             if (widget.state.isBlockedChat(_chat))
               MaterialBanner(
-                content: const Text(
-                  'You blocked this person. They cannot message '
-                  'you and are not told.',
-                ),
+                content: Text(strings.blockedBanner),
                 actions: [
                   TextButton(
                     onPressed: () async {
                       await confirmBlock(context, widget.state, _chat);
                       await _load();
                     },
-                    child: const Text('Unblock'),
+                    child: Text(strings.unblock),
                   ),
                 ],
               )
             else if (_chat.left)
-              const MaterialBanner(
-                content: Text(
-                  'You left this group. You will not receive new '
-                  'messages. Delete it from group info to remove '
-                  'it from this phone.',
-                ),
-                actions: [SizedBox.shrink()],
+              MaterialBanner(
+                content: Text(strings.leftBanner),
+                actions: const [SizedBox.shrink()],
               )
             else if (_chat.joinState == 'full')
-              const MaterialBanner(
-                content: Text(
-                  'This group is full at 5,000 members. New members '
-                  'cannot join until someone leaves. Existing '
-                  'members keep full access.',
-                ),
-                actions: [SizedBox.shrink()],
+              MaterialBanner(
+                content: Text(strings.fullBanner),
+                actions: const [SizedBox.shrink()],
               )
             else if (_chat.joinState == 'waiting' ||
                 _chat.joinState == 'declined' ||
@@ -2531,26 +2751,15 @@ class _ChatScreenState extends State<ChatScreen> {
                 _chat.joinState == 'banned')
               MaterialBanner(
                 content: Text(switch (_chat.joinState) {
-                  'declined' =>
-                    'An admin declined your request to join. '
-                        'You can ask again after 24 hours.',
-                  'removed' =>
-                    'You were removed from this group. Rejoin '
-                        'with the invite link to take part again.',
-                  'banned' => 'You were banned from this group.',
-                  _ =>
-                    'Waiting for an admin to approve you. You '
-                        'can read and send messages once approved.',
+                  'declined' => strings.declinedBanner,
+                  'removed' => strings.removedBanner,
+                  'banned' => strings.bannedBanner,
+                  _ => strings.waitingBanner,
                 }),
                 actions: const [SizedBox.shrink()],
               )
             else
-              const ChatPill(
-                icon: Icons.lock,
-                label:
-                    'Messages are end-to-end encrypted. Locked '
-                    'messages are waiting for the sender\'s key.',
-              ),
+              ChatPill(icon: Icons.lock, label: strings.e2eePill),
             if (_pinned.isNotEmpty)
               Container(
                 width: double.infinity,
@@ -2570,9 +2779,13 @@ class _ChatScreenState extends State<ChatScreen> {
                     Expanded(
                       child: Text(
                         _pinned.length == 1
-                            ? 'Pinned: ${AppState.snippetOf(_pinned.last)}'
-                            : '${_pinned.length} pinned · '
-                                  '${AppState.snippetOf(_pinned.last)}',
+                            ? strings.pinnedLabel(
+                                AppState.snippetOf(_pinned.last),
+                              )
+                            : strings.pinnedCountLabel(
+                                _pinned.length,
+                                AppState.snippetOf(_pinned.last),
+                              ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontSize: 13),
@@ -2581,7 +2794,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     if (_pinned.length > 1)
                       TextButton(
                         onPressed: _pinnedSheet,
-                        child: const Text('View all'),
+                        child: Text(strings.viewAll),
                       ),
                   ],
                 ),
@@ -2591,54 +2804,74 @@ class _ChatScreenState extends State<ChatScreen> {
               MaterialBanner(
                 leading: const Icon(Icons.cloud_off),
                 content: Text(
-                  '${widget.state.downloadFailures[_chat.id]!.length} '
-                  'media download(s) failed in this chat.',
+                  strings.mediaDownloadsFailed(
+                    widget.state.downloadFailures[_chat.id]!.length,
+                  ),
                 ),
                 actions: [
                   TextButton(
                     onPressed: () =>
                         widget.state.dismissDownloadFailures(_chat.id),
-                    child: const Text('Dismiss'),
+                    child: Text(strings.dismiss),
                   ),
                   TextButton(
                     onPressed: () async {
                       await widget.state.retryDownloadFailures(_chat.id);
                       await _load();
                     },
-                    child: const Text('Retry'),
+                    child: Text(strings.retry),
                   ),
                 ],
               ),
             if (_hasMore)
               TextButton(
                 onPressed: _loadingOlder ? null : _loadOlder,
-                child: Text(_loadingOlder ? 'Loading…' : 'Load older messages'),
+                child: Text(
+                  _loadingOlder ? strings.loading : strings.loadOlder,
+                ),
               ),
             if (_scheduled.isNotEmpty)
               MaterialBanner(
                 leading: const Icon(Icons.schedule_send),
                 content: Text(
-                  '${_scheduled.length} scheduled — next '
-                  '${_whenLabel(_scheduled.first.sendAt)}: '
-                  '${_scheduled.first.body}',
+                  '${_scheduled.length} '
+                  '${strings.scheduledLabel(_whenLabel(_scheduled.first.sendAt), _scheduled.first.body)}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
                 actions: [
                   TextButton(
                     onPressed: _showScheduled,
-                    child: const Text('View'),
+                    child: Text(strings.view),
                   ),
                 ],
               ),
             Expanded(
-              child: _messages.isEmpty
-                  ? const Center(
-                      child: ChatPill(label: 'No messages yet. Say hello!'),
+              child: _loadFailed && _messages.isEmpty
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ChatPill(label: strings.couldNotLoadMessages),
+                          FilledButton(
+                            onPressed: _load,
+                            child: Text(strings.retry),
+                          ),
+                        ],
+                      ),
                     )
+                  : _messages.isEmpty && !_initialLoaded
+                  ? Center(
+                      child: Semantics(
+                        liveRegion: true,
+                        child: ChatPill(label: strings.loadingMessages),
+                      ),
+                    )
+                  : _messages.isEmpty
+                  ? Center(child: ChatPill(label: strings.noMessagesYet))
                   : ListView.builder(
                       controller: _scroll,
-                      cacheExtent: 900,
+                      cacheExtent: widget.state.lowRamMode ? 300 : 900,
                       addAutomaticKeepAlives: false,
                       padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
                       itemCount: _messages.length,
@@ -2662,13 +2895,13 @@ class _ChatScreenState extends State<ChatScreen> {
               ListTile(
                 dense: true,
                 leading: const Icon(Icons.check_circle),
-                title: Text('${_selected.length} selected'),
+                title: Text(strings.selectedCount(_selected.length)),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     IconButton(
                       icon: const Icon(Icons.forward),
-                      tooltip: 'Forward selected',
+                      tooltip: strings.forwardSelected,
                       onPressed: () => _forwardPicker(
                         _messages
                             .where((m) => _selected.contains(m.id))
@@ -2677,7 +2910,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                     IconButton(
                       icon: const Icon(Icons.close),
-                      tooltip: 'Clear selection',
+                      tooltip: strings.clearSelection,
                       onPressed: () => setState(() => _selected.clear()),
                     ),
                   ],
@@ -2701,7 +2934,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'Reply to ${_replyTo!.sender}',
+                            strings.replyTo(_replyTo!.sender),
                             style: const TextStyle(
                               fontWeight: FontWeight.w700,
                               fontSize: 13,
@@ -2718,6 +2951,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                     IconButton(
                       icon: const Icon(Icons.close),
+                      tooltip: strings.cancelReply,
                       onPressed: () => setState(() => _replyTo = null),
                     ),
                   ],

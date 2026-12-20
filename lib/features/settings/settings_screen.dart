@@ -206,7 +206,9 @@ class SettingsScreen extends StatelessWidget {
               ),
             ),
             ListTile(
-              leading: Image.asset('assets/logo.png', width: 40, height: 40),
+              leading: ExcludeSemantics(
+                child: Image.asset('assets/logo.png', width: 40, height: 40),
+              ),
               title: Text(state.strings.about),
               subtitle: const Text(
                 '${AppVersion.label} · Unlimited messages. Chats '
@@ -232,7 +234,9 @@ class SettingsScreen extends StatelessWidget {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Image.asset('assets/logo.png', width: 96, height: 96),
+            ExcludeSemantics(
+              child: Image.asset('assets/logo.png', width: 96, height: 96),
+            ),
             const SizedBox(height: 12),
             const Text(
               'X Group',
@@ -672,11 +676,17 @@ class _StorageSectionState extends State<_StorageSection> {
         SwitchListTile(
           title: const Text('Low-RAM mode'),
           subtitle: const Text(
-            'Smaller pages, fewer parallel syncs, slower background checks. '
-            'For older phones.',
+            'Smaller pages and image cache, plain wallpaper, fewer '
+            'parallel syncs, slower background checks. For older phones.',
           ),
           value: state.lowRamMode,
-          onChanged: (v) => state.setLowRamMode(v),
+          onChanged: (v) {
+            PaintingBinding.instance.imageCache.maximumSizeBytes = v
+                ? 16 << 20
+                : 64 << 20;
+            if (v) PaintingBinding.instance.imageCache.clear();
+            state.setLowRamMode(v);
+          },
         ),
         SwitchListTile(
           title: const Text('Notification digest'),
@@ -878,6 +888,7 @@ class _AppearanceSection extends StatelessWidget {
       ListTile(
         leading: const Icon(Icons.wallpaper),
         title: Text(state.strings.wallpaper),
+        subtitle: Text(state.strings.wallpaperAllChats),
       ),
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
@@ -885,39 +896,54 @@ class _AppearanceSection extends StatelessWidget {
           children: [
             for (final option in ChatWallpaper.values) ...[
               Expanded(
-                child: InkWell(
-                  key: ValueKey('settings-wallpaper-${option.name}'),
-                  borderRadius: BorderRadius.circular(12),
+                child: Semantics(
+                  button: true,
+                  selected: state.chatWallpaper == option.name,
+                  label: switch (option) {
+                    ChatWallpaper.doodle => state.strings.wallpaperDoodle,
+                    ChatWallpaper.plain => state.strings.wallpaperPlain,
+                    ChatWallpaper.marigold => state.strings.wallpaperMarigold,
+                  },
+                  excludeSemantics: true,
                   onTap: () => state.setChatWallpaper(option.name),
-                  child: Column(
-                    children: [
-                      Container(
-                        height: 72,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: state.chatWallpaper == option.name
-                                ? XColors.chatGreen
-                                : Theme.of(context).colorScheme.outlineVariant,
-                            width: state.chatWallpaper == option.name ? 2.4 : 1,
+                  child: InkWell(
+                    key: ValueKey('settings-wallpaper-${option.name}'),
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => state.setChatWallpaper(option.name),
+                    child: Column(
+                      children: [
+                        Container(
+                          height: 72,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: state.chatWallpaper == option.name
+                                  ? XColors.chatGreen
+                                  : Theme.of(
+                                      context,
+                                    ).colorScheme.outlineVariant,
+                              width: state.chatWallpaper == option.name
+                                  ? 2.4
+                                  : 1,
+                            ),
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(11),
+                            child: ChatWallpaperBackground(
+                              wallpaper: option,
+                              child: const SizedBox.expand(),
+                            ),
                           ),
                         ),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(11),
-                          child: ChatWallpaperBackground(
-                            wallpaper: option,
-                            child: const SizedBox.expand(),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(switch (option) {
-                        ChatWallpaper.doodle => state.strings.wallpaperDoodle,
-                        ChatWallpaper.plain => state.strings.wallpaperPlain,
-                        ChatWallpaper.marigold =>
-                          state.strings.wallpaperMarigold,
-                      }, style: const TextStyle(fontSize: 13)),
-                    ],
+                        const SizedBox(height: 6),
+                        Text(switch (option) {
+                          ChatWallpaper.doodle => state.strings.wallpaperDoodle,
+                          ChatWallpaper.plain => state.strings.wallpaperPlain,
+                          ChatWallpaper.marigold =>
+                            state.strings.wallpaperMarigold,
+                        }, style: const TextStyle(fontSize: 13)),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -935,18 +961,28 @@ class _AppearanceSection extends StatelessWidget {
       ListTile(
         leading: const Icon(Icons.language),
         title: Text(state.strings.languageLabel),
-        subtitle: Text(
-          state.language == 'hi'
-              ? state.strings.hindiName
-              : state.strings.english,
-        ),
-        trailing: SegmentedButton<String>(
-          segments: [
-            ButtonSegment(value: 'en', label: Text(state.strings.english)),
-            ButtonSegment(value: 'hi', label: Text(state.strings.hindiName)),
-          ],
-          selected: {state.language},
-          onSelectionChanged: (v) => state.setLanguage(v.first),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SegmentedButton<String>(
+                segments: [
+                  ButtonSegment(
+                    value: 'en',
+                    label: Text(state.strings.english),
+                  ),
+                  ButtonSegment(
+                    value: 'hi',
+                    label: Text(state.strings.hindiName),
+                  ),
+                ],
+                selected: {state.language},
+                onSelectionChanged: (v) => state.setLanguage(v.first),
+              ),
+            ),
+          ),
         ),
       ),
       ListTile(

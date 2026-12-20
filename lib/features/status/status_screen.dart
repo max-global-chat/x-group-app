@@ -48,7 +48,11 @@ class StatusScreen extends StatelessWidget {
         final viewed = byAuthor.entries
             .where((e) => e.value.every((s) => s.viewed))
             .toList();
+        final strings = state.strings;
         return Scaffold(
+          appBar: Navigator.of(context).canPop()
+              ? AppBar(title: Text(strings.status))
+              : null,
           body: ListView(
             children: [
               ListTile(
@@ -74,11 +78,11 @@ class StatusScreen extends StatelessWidget {
                     ),
                   ],
                 ),
-                title: const Text('My status'),
+                title: Text(strings.myStatus),
                 subtitle: Text(
                   mine.isEmpty
-                      ? 'Tap to add · visible 24 hours · encrypted'
-                      : '${mine.length} update${mine.length == 1 ? '' : 's'} · '
+                      ? strings.tapToAddStatus
+                      : '${strings.statusUpdatesCount(mine.length)} · '
                             '${state.statusAudience.label}',
                 ),
                 onTap: () => _addStatus(context),
@@ -86,29 +90,25 @@ class StatusScreen extends StatelessWidget {
               if (mine.isNotEmpty)
                 ListTile(
                   leading: const Icon(Icons.visibility_outlined),
-                  title: const Text('View my status'),
-                  subtitle: const Text('See who viewed it'),
+                  title: Text(strings.viewMyStatus),
+                  subtitle: Text(strings.seeWhoViewed),
                   onTap: () => _openViewer(
                     context,
                     mine..sort((a, b) => a.createdAt.compareTo(b.createdAt)),
                   ),
                 ),
               if (recent.isNotEmpty) ...[
-                const _Header('Recent updates'),
+                _Header(strings.recentUpdates),
                 for (final e in recent) _authorTile(context, e.value),
               ],
               if (viewed.isNotEmpty) ...[
-                const _Header('Viewed updates'),
+                _Header(strings.viewedUpdates),
                 for (final e in viewed) _authorTile(context, e.value),
               ],
               if (theirs.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(24),
-                  child: Text(
-                    'No status updates yet. Updates from your '
-                    'contacts and groups appear here for 24 hours.',
-                    textAlign: TextAlign.center,
-                  ),
+                Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(strings.noStatusYet, textAlign: TextAlign.center),
                 ),
             ],
           ),
@@ -117,14 +117,14 @@ class StatusScreen extends StatelessWidget {
             children: [
               FloatingActionButton.small(
                 heroTag: 'status-text',
-                tooltip: 'Text status',
+                tooltip: strings.textStatus,
                 onPressed: () => _addStatus(context, textOnly: true),
                 child: const Icon(Icons.edit),
               ),
               const SizedBox(height: 12),
               FloatingActionButton(
                 heroTag: 'status-photo',
-                tooltip: 'Photo status',
+                tooltip: strings.photoStatus,
                 onPressed: () => _addStatus(context),
                 child: const Icon(Icons.camera_alt),
               ),
@@ -138,34 +138,45 @@ class StatusScreen extends StatelessWidget {
   Widget _authorTile(BuildContext context, List<StatusUpdate> updates) {
     final latest = updates.last;
     final unviewed = updates.any((s) => !s.viewed);
-    return ListTile(
-      leading: Container(
-        padding: const EdgeInsets.all(2),
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          border: Border.all(
-            color: unviewed
-                ? Theme.of(context).colorScheme.primary
-                : Theme.of(context).colorScheme.outlineVariant,
-            width: 2.5,
-          ),
-        ),
-        child: GroupAvatar(name: latest.authorName, radius: 24),
-      ),
-      title: Text(latest.authorName),
-      subtitle: Text(
-        '${_ago(latest.createdAt)} · ${updates.length} '
-        'update${updates.length == 1 ? '' : 's'}',
-      ),
+    return Semantics(
+      button: true,
+      excludeSemantics: true,
       onTap: () => _openViewer(context, updates),
+      label:
+          '${latest.authorName}, '
+          '${state.strings.statusUpdatesCount(updates.length)}, '
+          '${_ago(state, latest.createdAt)}'
+          '${unviewed ? ', ${state.strings.unread}' : ''}',
+      child: ListTile(
+        leading: Container(
+          padding: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: unviewed
+                  ? Theme.of(context).colorScheme.primary
+                  : Theme.of(context).colorScheme.outlineVariant,
+              width: 2.5,
+            ),
+          ),
+          child: GroupAvatar(name: latest.authorName, radius: 24),
+        ),
+        title: Text(latest.authorName),
+        subtitle: Text(
+          '${_ago(state, latest.createdAt)} · '
+          '${state.strings.statusUpdatesCount(updates.length)}',
+        ),
+        onTap: () => _openViewer(context, updates),
+      ),
     );
   }
 
-  static String _ago(int ms) {
+  static String _ago(AppState state, int ms) {
+    final strings = state.strings;
     final diff = DateTime.now().millisecondsSinceEpoch - ms;
-    if (diff < 60000) return 'just now';
-    if (diff < 3600000) return '${diff ~/ 60000}m ago';
-    return '${diff ~/ 3600000}h ago';
+    if (diff < 60000) return strings.justNow;
+    if (diff < 3600000) return strings.minutesAgo(diff ~/ 60000);
+    return strings.hoursAgo(diff ~/ 3600000);
   }
 
   Future<void> _openViewer(
@@ -395,6 +406,17 @@ Future<StatusAudience?> pickStatusAudience(
     ),
   );
 }
+
+const _statusColorNames = [
+  'deep green',
+  'teal',
+  'purple',
+  'pink',
+  'blue',
+  'orange',
+  'slate',
+  'black',
+];
 
 const _statusColors = [
   0xFF075E54,
@@ -663,6 +685,9 @@ class _StatusComposerState extends State<_StatusComposer> {
                         children: [
                           IconButton.filled(
                             iconSize: 56,
+                            tooltip: _recorder.recording
+                                ? 'Stop recording'
+                                : 'Record voice status',
                             onPressed: _toggleRecord,
                             icon: Icon(
                               _recorder.recording ? Icons.stop : Icons.mic,
@@ -734,24 +759,36 @@ class _StatusComposerState extends State<_StatusComposer> {
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                child: Wrap(
+                  alignment: WrapAlignment.center,
                   children: [
-                    for (final color in _statusColors)
-                      InkWell(
-                        onTap: () => setState(() => _bg = color),
-                        child: Container(
-                          margin: const EdgeInsets.symmetric(horizontal: 4),
-                          width: 34,
-                          height: 34,
-                          decoration: BoxDecoration(
-                            color: Color(color),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: _bg == color
-                                  ? Colors.white
-                                  : Colors.white38,
-                              width: 2,
+                    for (var i = 0; i < _statusColors.length; i++)
+                      Semantics(
+                        button: true,
+                        selected: _bg == _statusColors[i],
+                        label: 'Background ${_statusColorNames[i]}',
+                        excludeSemantics: true,
+                        onTap: () => setState(() => _bg = _statusColors[i]),
+                        child: InkWell(
+                          onTap: () => setState(() => _bg = _statusColors[i]),
+                          child: SizedBox(
+                            width: 48,
+                            height: 48,
+                            child: Center(
+                              child: Container(
+                                width: 34,
+                                height: 34,
+                                decoration: BoxDecoration(
+                                  color: Color(_statusColors[i]),
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: _bg == _statusColors[i]
+                                        ? Colors.white
+                                        : Colors.white38,
+                                    width: 2,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -943,7 +980,7 @@ class _StatusViewerScreenState extends State<StatusViewerScreen> {
                   style: const TextStyle(color: Colors.white),
                 ),
                 subtitle: Text(
-                  StatusScreen._ago(status.createdAt),
+                  StatusScreen._ago(widget.state, status.createdAt),
                   style: const TextStyle(color: Colors.white70),
                 ),
                 trailing: Row(
@@ -964,6 +1001,7 @@ class _StatusViewerScreenState extends State<StatusViewerScreen> {
                       ),
                     IconButton(
                       icon: const Icon(Icons.close, color: Colors.white),
+                      tooltip: widget.state.strings.close,
                       onPressed: () => Navigator.pop(context),
                     ),
                   ],
@@ -1027,7 +1065,10 @@ class _StatusViewerScreenState extends State<StatusViewerScreen> {
                                       ),
                                       title: Text(v.viewerName),
                                       subtitle: Text(
-                                        StatusScreen._ago(v.viewedAt),
+                                        StatusScreen._ago(
+                                          widget.state,
+                                          v.viewedAt,
+                                        ),
                                       ),
                                     ),
                                 ],
@@ -1071,6 +1112,7 @@ class _StatusViewerScreenState extends State<StatusViewerScreen> {
                         const SizedBox(width: 8),
                         IconButton.filled(
                           onPressed: _sendReply,
+                          tooltip: widget.state.strings.send,
                           icon: const Icon(Icons.send),
                         ),
                       ],
@@ -1121,6 +1163,9 @@ class _StatusViewerScreenState extends State<StatusViewerScreen> {
             if (status.mediaPath != null)
               IconButton.filled(
                 iconSize: 40,
+                tooltip: _player.isPlaying && _player.playingId == status.id
+                    ? 'Pause voice status'
+                    : 'Play voice status',
                 onPressed: () => _player.toggle(status.id, status.mediaPath!),
                 icon: Icon(
                   _player.isPlaying && _player.playingId == status.id

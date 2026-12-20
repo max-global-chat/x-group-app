@@ -33,9 +33,9 @@ extension AttachActionLabel on AttachAction {
     AttachAction.poll => s.poll,
     AttachAction.event => s.event,
     AttachAction.stickers => s.stickers,
-    AttachAction.voice => 'Voice note',
-    AttachAction.checklist => 'Checklist',
-    AttachAction.schedule => 'Schedule',
+    AttachAction.voice => s.voiceNote,
+    AttachAction.checklist => s.checklist,
+    AttachAction.schedule => s.schedule,
     AttachAction.gif => 'GIF',
   };
 
@@ -96,131 +96,147 @@ class AttachSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
+    final textScale = MediaQuery.textScalerOf(context).scale(1);
     return SafeArea(
       top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 36,
-              height: 4,
-              decoration: BoxDecoration(
-                color: dark ? XColors.mutedDark : const Color(0xFFD1D7DB),
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            if (onViewOnceChanged != null)
-              SwitchListTile(
-                secondary: const Icon(Icons.timer_outlined),
-                title: const Text('View once'),
-                subtitle: const Text(
-                  'Photo/video can be opened once, then it disappears',
+      child: SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: dark ? XColors.mutedDark : const Color(0xFFD1D7DB),
+                  borderRadius: BorderRadius.circular(2),
                 ),
-                value: viewOnce,
-                onChanged: onViewOnceChanged,
               ),
-            const SizedBox(height: 18),
-            GridView(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 4,
-                mainAxisSpacing: 18,
-                crossAxisSpacing: 8,
-                mainAxisExtent: 92,
-              ),
-              children: [
-                for (final action in AttachAction.values)
-                  InkWell(
-                    key: ValueKey('attach-${action.name}'),
-                    borderRadius: BorderRadius.circular(16),
-                    onTap: () => onAction(action),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 66,
-                          height: 46,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(23),
-                            border: Border.all(
-                              color: dark
-                                  ? const Color(0xFF2A3942)
-                                  : const Color(0xFFE9EDEF),
+              if (onViewOnceChanged != null)
+                SwitchListTile(
+                  secondary: const Icon(Icons.timer_outlined),
+                  title: Text(strings.viewOnce),
+                  subtitle: Text(strings.viewOnceHint),
+                  value: viewOnce,
+                  onChanged: onViewOnceChanged,
+                ),
+              const SizedBox(height: 18),
+              GridView(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 4,
+                  mainAxisSpacing: 18,
+                  crossAxisSpacing: 8,
+                  // Grow with text so labels never clip at 2x.
+                  mainAxisExtent: 92 + (textScale - 1).clamp(0, 1) * 36,
+                ),
+                children: [
+                  for (final action in AttachAction.values)
+                    Semantics(
+                      button: true,
+                      label: action.label(strings),
+                      excludeSemantics: true,
+                      onTap: () => onAction(action),
+                      child: InkWell(
+                        key: ValueKey('attach-${action.name}'),
+                        borderRadius: BorderRadius.circular(16),
+                        onTap: () => onAction(action),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 66,
+                              height: 46,
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(23),
+                                border: Border.all(
+                                  color: dark
+                                      ? const Color(0xFF2A3942)
+                                      : const Color(0xFFE9EDEF),
+                                ),
+                              ),
+                              child: Icon(
+                                action.icon,
+                                color: action.color,
+                                size: 28,
+                              ),
                             ),
-                          ),
-                          child: Icon(
-                            action.icon,
-                            color: action.color,
-                            size: 28,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          action.label(strings),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: dark
-                                ? const Color(0xFFD1D7DB)
-                                : const Color(0xFF3B4A54),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-            if (recentMediaPaths.isNotEmpty) ...[
-              const SizedBox(height: 16),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  strings.recentMedia,
-                  style: Theme.of(context).textTheme.labelLarge,
-                ),
-              ),
-              const SizedBox(height: 8),
-              SizedBox(
-                height: 76,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  itemCount: recentMediaPaths.length,
-                  separatorBuilder: (_, _) => const SizedBox(width: 4),
-                  itemBuilder: (context, i) {
-                    final path = recentMediaPaths[i];
-                    return InkWell(
-                      key: ValueKey('attach-recent-$i'),
-                      onTap: onRecentMedia == null
-                          ? null
-                          : () => onRecentMedia!(path),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: Image.file(
-                          File(path),
-                          width: 76,
-                          height: 76,
-                          fit: BoxFit.cover,
-                          cacheWidth: 228,
-                          errorBuilder: (_, _, _) => Container(
-                            width: 76,
-                            height: 76,
-                            color: dark
-                                ? XColors.composerDark
-                                : const Color(0xFFF0F2F5),
-                            child: const Icon(Icons.photo),
-                          ),
+                            const SizedBox(height: 8),
+                            Text(
+                              action.label(strings),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                color: dark
+                                    ? const Color(0xFFD1D7DB)
+                                    : const Color(0xFF3B4A54),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                    );
-                  },
-                ),
+                    ),
+                ],
               ),
+              if (recentMediaPaths.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    strings.recentMedia,
+                    style: Theme.of(context).textTheme.labelLarge,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  height: 76,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: recentMediaPaths.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 4),
+                    itemBuilder: (context, i) {
+                      final path = recentMediaPaths[i];
+                      return Semantics(
+                        button: true,
+                        label: strings.recentMedia,
+                        excludeSemantics: true,
+                        onTap: onRecentMedia == null
+                            ? null
+                            : () => onRecentMedia!(path),
+                        child: InkWell(
+                          key: ValueKey('attach-recent-$i'),
+                          onTap: onRecentMedia == null
+                              ? null
+                              : () => onRecentMedia!(path),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: Image.file(
+                              File(path),
+                              width: 76,
+                              height: 76,
+                              fit: BoxFit.cover,
+                              cacheWidth: 228,
+                              errorBuilder: (_, _, _) => Container(
+                                width: 76,
+                                height: 76,
+                                color: dark
+                                    ? XColors.composerDark
+                                    : const Color(0xFFF0F2F5),
+                                child: const Icon(Icons.photo),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
@@ -304,6 +320,7 @@ class ChatComposer extends StatelessWidget {
                         onSubmitted: enterIsSend ? (_) => onSend() : null,
                         decoration: InputDecoration(
                           hintText: strings.message,
+                          hintMaxLines: 1,
                           filled: false,
                           isDense: true,
                           contentPadding: const EdgeInsets.symmetric(
@@ -353,7 +370,9 @@ class ChatComposer extends StatelessWidget {
                   child: Icon(
                     empty ? Icons.mic : Icons.send,
                     color: const Color(0xFF111B21),
-                    semanticLabel: empty ? 'Record voice note' : 'Send',
+                    semanticLabel: empty
+                        ? strings.recordVoiceNote
+                        : strings.send,
                   ),
                 ),
               ),
@@ -399,21 +418,30 @@ class EmojiPickerSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // At least 48dp per cell (320dp wide -> 6 columns, not 8).
+    final width = MediaQuery.sizeOf(context).width - 24;
+    final columns = (width / 48).floor().clamp(4, 8);
     return SafeArea(
       top: false,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
         child: GridView.count(
-          crossAxisCount: 8,
+          crossAxisCount: columns,
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           children: [
             for (final emoji in emojis)
-              InkWell(
-                borderRadius: BorderRadius.circular(12),
+              Semantics(
+                button: true,
+                label: emoji,
+                excludeSemantics: true,
                 onTap: () => onEmoji(emoji),
-                child: Center(
-                  child: Text(emoji, style: const TextStyle(fontSize: 26)),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => onEmoji(emoji),
+                  child: Center(
+                    child: Text(emoji, style: const TextStyle(fontSize: 26)),
+                  ),
                 ),
               ),
           ],
@@ -454,7 +482,9 @@ class MessageTicks extends StatelessWidget {
         Icons.done_all,
         key: const ValueKey('ticks-read'),
         size: size,
-        color: XColors.tickBlue,
+        color: Theme.of(context).brightness == Brightness.dark
+            ? XColors.tickBlue
+            : XColors.tickBlueLight,
         semanticLabel: 'read',
       ),
       MessageStatus.failed => Icon(
@@ -507,14 +537,22 @@ class ChatPill extends StatelessWidget {
               const SizedBox(width: 6),
             ],
             Flexible(
-              child: Text(
-                label,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: dark
-                      ? const Color(0xFFD1D7DB)
-                      : const Color(0xFF54656F),
+              child: Semantics(
+                label: label,
+                excludeSemantics: true,
+                child: Text(
+                  label,
+                  // Cap at large text so the pill cannot eat the
+                  // whole chat; full text stays in semantics.
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: dark
+                        ? const Color(0xFFD1D7DB)
+                        : const Color(0xFF54656F),
+                  ),
                 ),
               ),
             ),

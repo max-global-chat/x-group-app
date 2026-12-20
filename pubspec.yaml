@@ -37,6 +37,9 @@ dependencies:
   image: ^4.5.4
   local_auth: ^3.0.2
   video_player: ^2.11.1
+  # Pinned to flutter_localizations' intl (CI Flutter 3.38.5).
+  intl: 0.20.2
+  url_launcher: ^6.3.2
 
 dev_dependencies:
   flutter_test:
@@ -48,5 +51,3 @@ flutter:
   uses-material-design: true
   assets:
     - assets/logo.png
-    - assets/i18n/en.json
-    - assets/i18n/hi.json

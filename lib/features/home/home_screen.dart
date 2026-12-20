@@ -10,25 +10,17 @@ import '../privacy/report_dialog.dart';
 import '../auth/onboarding_screen.dart';
 import '../search/search_screen.dart';
 import '../status/status_screen.dart';
+import '../../core/strings.dart';
 import '../../core/theme.dart';
 
-String _timeLabel(int ms) {
+String _timeLabel(AppStrings strings, int ms) {
   if (ms == 0) return '';
   final t = DateTime.fromMillisecondsSinceEpoch(ms);
   final now = DateTime.now();
-  final hh = t.hour % 12 == 0 ? 12 : t.hour % 12;
-  final mm = t.minute.toString().padLeft(2, '0');
-  final ampm = t.hour < 12 ? 'am' : 'pm';
   final sameDay =
       t.year == now.year && t.month == now.month && t.day == now.day;
-  final yesterday = now.subtract(const Duration(days: 1));
-  final isYesterday =
-      t.year == yesterday.year &&
-      t.month == yesterday.month &&
-      t.day == yesterday.day;
-  if (sameDay) return '$hh:$mm $ampm';
-  if (isYesterday) return 'Yesterday';
-  return '${t.day}/${t.month}/${t.year % 100}';
+  if (sameDay) return strings.timeLabel(t);
+  return strings.dayLabel(t, now: now);
 }
 
 /// Home chat list with local organization: filter chips
@@ -61,47 +53,67 @@ class _HomeScreenState extends State<HomeScreen> {
                 leading: Icon(
                   chat.pinnedChat ? Icons.push_pin : Icons.push_pin_outlined,
                 ),
-                title: Text(chat.pinnedChat ? 'Unpin chat' : 'Pin chat'),
+                title: Text(
+                  chat.pinnedChat
+                      ? state.strings.unpinChat
+                      : state.strings.pinChat,
+                ),
                 onTap: () => Navigator.pop(context, 'pin'),
               ),
               ListTile(
                 leading: Icon(
                   chat.archived ? Icons.unarchive : Icons.archive_outlined,
                 ),
-                title: Text(chat.archived ? 'Unarchive' : 'Archive'),
+                title: Text(
+                  chat.archived
+                      ? state.strings.unarchive
+                      : state.strings.archive,
+                ),
                 onTap: () => Navigator.pop(context, 'archive'),
               ),
               ListTile(
                 leading: const Icon(Icons.folder_outlined),
                 title: Text(
                   chat.folder == null
-                      ? 'Add to folder'
-                      : 'Folder: ${chat.folder}',
+                      ? state.strings.addToFolder
+                      : state.strings.folderNamed(chat.folder!),
                 ),
                 onTap: () => Navigator.pop(context, 'folder'),
               ),
               ListTile(
                 leading: Icon(chat.favorite ? Icons.star : Icons.star_border),
                 title: Text(
-                  chat.favorite ? 'Remove from favorites' : 'Favorite',
+                  chat.favorite
+                      ? state.strings.removeFromFavorites
+                      : state.strings.favorite,
                 ),
                 onTap: () => Navigator.pop(context, 'favorite'),
               ),
               ListTile(
                 leading: Icon(chat.muted ? Icons.volume_up : Icons.volume_off),
-                title: Text(chat.muted ? 'Unmute' : 'Mute'),
+                title: Text(
+                  chat.muted ? state.strings.unmute : state.strings.mute,
+                ),
                 onTap: () => Navigator.pop(context, 'mute'),
               ),
               ListTile(
                 leading: Icon(chat.lockedChat ? Icons.lock_open : Icons.lock),
-                title: Text(chat.lockedChat ? 'Unlock chat' : 'Lock chat'),
-                subtitle: const Text('Hidden behind your PIN'),
+                title: Text(
+                  chat.lockedChat
+                      ? state.strings.unlockChat
+                      : state.strings.lockChat,
+                ),
+                subtitle: Text(state.strings.hiddenBehindPin),
                 onTap: () => Navigator.pop(context, 'lock'),
               ),
               if (chat.kind == ChatKind.dm)
                 ListTile(
                   leading: const Icon(Icons.block),
-                  title: Text(state.isBlockedChat(chat) ? 'Unblock' : 'Block'),
+                  title: Text(
+                    state.isBlockedChat(chat)
+                        ? state.strings.unblock
+                        : state.strings.block,
+                  ),
                   onTap: () => Navigator.pop(context, 'block'),
                 ),
             ],
@@ -147,7 +159,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final choice = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Folder'),
+        title: Text(widget.state.strings.folder),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -162,13 +174,13 @@ class _HomeScreenState extends State<HomeScreen> {
               if (chat.folder != null)
                 ListTile(
                   leading: const Icon(Icons.folder_off_outlined),
-                  title: const Text('Remove from folder'),
+                  title: Text(widget.state.strings.removeFromFolder),
                   onTap: () => Navigator.pop(context, ''),
                 ),
               TextField(
                 controller: controller,
-                decoration: const InputDecoration(
-                  hintText: 'New folder name (e.g. Family, Work)',
+                decoration: InputDecoration(
+                  hintText: widget.state.strings.newFolderHint,
                 ),
               ),
             ],
@@ -177,11 +189,11 @@ class _HomeScreenState extends State<HomeScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
+            child: Text(widget.state.strings.cancel),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, controller.text.trim()),
-            child: const Text('Save'),
+            child: Text(widget.state.strings.save),
           ),
         ],
       ),
@@ -206,13 +218,13 @@ class _HomeScreenState extends State<HomeScreen> {
       filter: _filter,
       folder: folder,
     )..sort(compareChatsForHome);
-    const labels = <ChatFilter, String>{
-      ChatFilter.all: 'All',
-      ChatFilter.unread: 'Unread',
-      ChatFilter.groups: 'Groups',
-      ChatFilter.dms: 'DMs',
-      ChatFilter.favorites: 'Favorites',
-      ChatFilter.archived: 'Archived',
+    final labels = <ChatFilter, String>{
+      ChatFilter.all: strings.all,
+      ChatFilter.unread: strings.unread,
+      ChatFilter.groups: strings.groups,
+      ChatFilter.dms: strings.dms,
+      ChatFilter.favorites: strings.favorites,
+      ChatFilter.archived: strings.archived,
     };
     return Column(
       children: [
@@ -227,7 +239,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             child: Container(
-              height: 42,
+              constraints: const BoxConstraints(minHeight: 42),
               padding: const EdgeInsets.symmetric(horizontal: 16),
               decoration: BoxDecoration(
                 color: Theme.of(context).brightness == Brightness.dark
@@ -239,7 +251,13 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   const Icon(Icons.search, size: 20),
                   const SizedBox(width: 12),
-                  Text(strings.searchChats),
+                  Flexible(
+                    child: Text(
+                      strings.searchChats,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -284,8 +302,8 @@ class _HomeScreenState extends State<HomeScreen> {
             radius: 20,
             child: Icon(Icons.add_circle_outline, size: 20),
           ),
-          title: const Text('Status'),
-          subtitle: const Text('24-hour updates, your audience only'),
+          title: Text(strings.status),
+          subtitle: Text(strings.statusSubtitle),
           trailing: const Icon(Icons.chevron_right),
           onTap: () => Navigator.of(context).push(
             MaterialPageRoute<void>(builder: (_) => StatusScreen(state: state)),
@@ -295,15 +313,15 @@ class _HomeScreenState extends State<HomeScreen> {
           ListTile(
             dense: true,
             leading: const Icon(Icons.lock),
-            title: const Text('Locked chats'),
+            title: Text(strings.lockedChats),
             trailing: Badge(label: Text('${state.lockedChats.length}')),
             onTap: () => openLockedChats(context, state, widget.onOpenChat),
           ),
         SizedBox(
-          height: 48,
+          height: 56,
           child: ListView(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
             children: [
               for (final f in ChatFilter.values)
                 Padding(
@@ -337,23 +355,39 @@ class _HomeScreenState extends State<HomeScreen> {
                     state.chats.isEmpty
                         ? strings.noChats
                         : folder != null
-                        ? 'No chats in $folder yet. Long-press a chat to file it.'
+                        ? strings.noChatsInFolder(folder)
                         : _filter == ChatFilter.archived
-                        ? 'No archived chats.'
-                        : 'Nothing here yet.',
+                        ? strings.noArchivedChats
+                        : strings.nothingHereYet,
                   ),
                 )
               : ListView.builder(
-                  itemExtent: 72,
-                  cacheExtent: 720,
+                  // Fixed extent only at normal text size; large
+                  // text needs rows to grow instead of clipping.
+                  itemExtent: MediaQuery.textScalerOf(context).scale(1) > 1.15
+                      ? null
+                      : 72,
+                  cacheExtent: state.lowRamMode ? 240 : 720,
                   itemCount: chats.length,
                   itemBuilder: (context, i) {
                     final chat = chats[i];
                     return Semantics(
                       button: true,
-                      label:
-                          '${chat.title}'
-                          '${chat.unread > 0 ? ', ${strings.unreadLabel(chat.unread)}' : ''}',
+                      excludeSemantics: true,
+                      onTap: () => widget.onOpenChat(chat),
+                      onLongPress: () => _chatMenu(chat),
+                      label: [
+                        chat.title,
+                        if (chat.left)
+                          strings.youLeftGroup
+                        else if (chat.lastMessage.isNotEmpty)
+                          chat.lastMessage,
+                        if (chat.unread > 0) strings.unreadLabel(chat.unread),
+                        if (chat.pinnedChat) strings.pin,
+                        if (chat.muted) strings.mute,
+                        if (chat.favorite) strings.favorite,
+                        _timeLabel(strings, chat.lastAt),
+                      ].where((e) => e.isNotEmpty).join(', '),
                       child: ListTile(
                         minTileHeight: 72,
                         leading: Stack(
@@ -411,22 +445,24 @@ class _HomeScreenState extends State<HomeScreen> {
                                 state.presenceBadge(chat).online > 0) ...[
                               const SizedBox(width: 6),
                               Text(
-                                '${state.presenceBadge(chat).online} online',
+                                strings.onlineCount(
+                                  state.presenceBadge(chat).online,
+                                ),
                                 style: Theme.of(context).textTheme.bodySmall
-                                    ?.copyWith(color: Colors.green),
+                                    ?.copyWith(color: XColors.buttonGreen),
                               ),
                             ],
                           ],
                         ),
                         subtitle: Text(
                           chat.left
-                              ? 'You left this group'
+                              ? strings.youLeftGroup
                               : chat.joinState == 'checking'
                               ? 'Checking this group… messaging locked'
                               : chat.joinState == 'waiting'
                               ? strings.waitingApproval
                               : chat.joinState == 'full'
-                              ? 'This group is full (5,000 members)'
+                              ? strings.groupFull
                               : chat.lastMessage.isEmpty
                               ? switch (chat.kind) {
                                   ChatKind.group => strings.group,
@@ -438,41 +474,46 @@ class _HomeScreenState extends State<HomeScreen> {
                                 }
                               : state.chatOnline(chat) &&
                                     chat.kind == ChatKind.dm
-                              ? 'online · ${chat.lastMessage}'
+                              ? '${strings.online} · ${chat.lastMessage}'
                               : chat.lastMessage,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
-                        trailing: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              _timeLabel(chat.lastAt),
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: chat.unread > 0
-                                    ? FontWeight.w700
-                                    : FontWeight.w400,
-                                color: chat.unread > 0
-                                    ? XColors.sendGreen
-                                    : null,
+                        trailing: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerRight,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Text(
+                                _timeLabel(strings, chat.lastAt),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: chat.unread > 0
+                                      ? FontWeight.w700
+                                      : FontWeight.w400,
+                                  color: chat.unread > 0
+                                      ? XColors.buttonGreen
+                                      : null,
+                                ),
                               ),
-                            ),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (chat.pinnedChat)
-                                  const Icon(Icons.push_pin, size: 14),
-                                if (chat.favorite)
-                                  const Icon(Icons.star, size: 14),
-                                if (chat.muted)
-                                  const Icon(Icons.volume_off, size: 14),
-                                if (chat.unread > 0)
-                                  Badge(label: Text('${chat.unread}')),
-                              ],
-                            ),
-                          ],
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (chat.pinnedChat)
+                                    const Icon(Icons.push_pin, size: 14),
+                                  if (chat.favorite)
+                                    const Icon(Icons.star, size: 14),
+                                  if (chat.muted)
+                                    const Icon(Icons.volume_off, size: 14),
+                                  if (chat.unread > 0)
+                                    Badge(label: Text('${chat.unread}')),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                         onTap: () => widget.onOpenChat(chat),
                         onLongPress: () => _chatMenu(chat),
@@ -488,12 +529,18 @@ class _HomeScreenState extends State<HomeScreen> {
 
 /// Opens a chat and records it as the restore point. Back returns Home
 /// (Navigator pop) — exit only from Home.
-Future<void> openChat(BuildContext context, AppState state, Chat chat) async {
+Future<void> openChat(
+  BuildContext context,
+  AppState state,
+  Chat chat, {
+  String? focusMessageId,
+}) async {
   await state.openedChat(chat.id);
   if (!context.mounted) return;
   await Navigator.of(context).push(
     MaterialPageRoute<void>(
-      builder: (_) => ChatScreen(state: state, chat: chat),
+      builder: (_) =>
+          ChatScreen(state: state, chat: chat, focusMessageId: focusMessageId),
     ),
   );
   await state.reloadChats();
@@ -536,13 +583,13 @@ class _LockedChatsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Locked chats')),
+      appBar: AppBar(title: Text(state.strings.lockedChats)),
       body: AnimatedBuilder(
         animation: state,
         builder: (context, _) {
           final chats = state.lockedChats;
           if (chats.isEmpty) {
-            return const Center(child: Text('No locked chats.'));
+            return Center(child: Text(state.strings.noLockedChats));
           }
           return ListView.builder(
             itemCount: chats.length,
