@@ -127,6 +127,9 @@ abstract final class GroupMetaProtocol {
     // admins list (owner + co-admins) we mirror alongside.
     'rolesTs': 'roles',
     'auditTs': 'audit',
+    // Phase 6 channel flag: signed like other gated fields;
+    // older clients ignore it and see an announcement group.
+    'channelTs': 'channel',
   };
 
   static String inviteLink(String roomId) => '$inviteBase$roomId';

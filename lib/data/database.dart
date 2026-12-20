@@ -746,6 +746,63 @@ class AppDatabase {
         'updated_at': DateTime.now().millisecondsSinceEpoch,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
 
+  /// Room ids whose signed meta says `channel:true` (Phase 6).
+  /// LIKE pre-filter in SQLite, then verify the parsed flag so a
+  /// description merely mentioning the text cannot fake a channel.
+  Future<Set<String>> channelRoomIds() async {
+    final rows = await _db.query(
+      'group_meta',
+      columns: ['chat_id', 'meta_json'],
+      where: "meta_json LIKE '%\"channel\":true%'",
+    );
+    final out = <String>{};
+    for (final r in rows) {
+      try {
+        final decoded = jsonDecode(r['meta_json']! as String);
+        if (decoded is Map && decoded['channel'] == true) {
+          out.add(r['chat_id']! as String);
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /// Every event card across chats (Phase 6 Events screen).
+  /// Locked chats are excluded (their contents stay behind the
+  /// PIN), deleted/tombstoned cards never appear. Bounded.
+  Future<List<Message>> eventMessages({int limit = 500}) async {
+    final rows = await _db.rawQuery(
+      'SELECT m.* FROM messages m JOIN chats c ON c.id = m.chat_id '
+      'WHERE m.event_json IS NOT NULL AND m.deleted = 0 '
+      'AND c.locked_chat = 0 '
+      'ORDER BY m.created_at DESC LIMIT ?',
+      [limit.clamp(1, 1000)],
+    );
+    return rows.map(Message.fromMap).where((m) => m.event != null).toList();
+  }
+
+  /// All RSVPs in one query (Events screen; avoids N+1).
+  Future<List<EventRsvp>> allEventRsvps({int limit = 5000}) async {
+    final rows = await _db.query(
+      'event_rsvps',
+      orderBy: 'ts DESC',
+      limit: limit.clamp(1, 20000),
+    );
+    return rows
+        .map(
+          (r) => EventRsvp(
+            chatId: r['chat_id']! as String,
+            eventId: r['event_id']! as String,
+            byId: r['by_id']! as String,
+            byName: (r['by_name'] as String?) ?? '',
+            response: r['response']! as String,
+            ts: (r['ts'] as int?) ?? 0,
+          ),
+        )
+        .where((r) => EventRsvp.choices.contains(r.response))
+        .toList();
+  }
+
   /// Record a sighting of a member (message sender, presence,
   /// join request, admin list). Newer sightings win; empty fields
   /// never blank known ones.

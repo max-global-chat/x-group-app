@@ -26,6 +26,7 @@ import '../data/hardening.dart';
 import '../data/image_compressor.dart';
 import '../data/media_store.dart';
 import '../data/sticker_service.dart';
+import '../data/updates.dart';
 import '../data/models.dart';
 import '../data/permission_service.dart';
 import '../data/notification_service.dart';
@@ -160,9 +161,19 @@ class AppState extends ChangeNotifier {
     sendReadReceipts: readReceipts && !ghostMode,
   );
 
-  /// Locked chats never appear in the main list.
-  List<Chat> get visibleChats =>
-      chats.where((c) => !c.lockedChat).toList(growable: false);
+  /// Phase 6 channels: rooms whose signed meta says
+  /// `channel:true`, plus rooms this phone chose to follow by
+  /// link (meta may not have arrived yet). Channels live in the
+  /// Updates tab, never in the Chats list.
+  Set<String> channelIds = const {};
+  Set<String> channelFollows = const {};
+  bool isChannelRoom(String id) =>
+      channelIds.contains(id) || channelFollows.contains(id);
+
+  /// Locked chats and channels never appear in the main list.
+  List<Chat> get visibleChats => chats
+      .where((c) => !c.lockedChat && !isChannelRoom(c.id))
+      .toList(growable: false);
   List<Chat> get lockedChats =>
       chats.where((c) => c.lockedChat).toList(growable: false);
   bool enterSend = true;
@@ -582,11 +593,28 @@ class AppState extends ChangeNotifier {
     super.dispose();
   }
 
+  static Set<String> _decodeIdSet(String? raw) {
+    if (raw == null || raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<String>()
+            .where((id) => RegExp(r'^gc-[a-z0-9]{10}$').hasMatch(id))
+            .take(ChannelCaps.maxChannelsPerPhone)
+            .toSet();
+      }
+    } catch (_) {}
+    return const {};
+  }
+
   Future<void> reloadChats() async {
     chats = await db.chats();
     lastWakeResult = await db.setting('last_wake_result');
     statusUpdates = await db.activeStatus();
     blocked = await db.blockedPeople();
+    channelIds = await db.channelRoomIds();
+    channelFollows = _decodeIdSet(await db.setting('channel_follows'));
     notifyListeners();
     // Room interest may have changed (join/leave/mute): refresh
     // the FCM registration — deduped inside, no-op when unchanged
@@ -948,20 +976,29 @@ class AppState extends ChangeNotifier {
     return ok;
   }
 
-  Future<Chat> createGroup(String name) async {
+  Future<Chat> createGroup(
+    String name, {
+    String description = '',
+    bool channel = false,
+  }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final title = GroupMetaProtocol.cleanName(name);
     if (title.isEmpty) {
       throw ArgumentError('Give the group a name (up to 40 characters).');
     }
+    final cleanDescription =
+        description.trim().length > ChannelCaps.maxDescriptionLength
+        ? description.trim().substring(0, ChannelCaps.maxDescriptionLength)
+        : description.trim();
     final chat = Chat(
       id: Ids.newGroupRoomId(),
       kind: ChatKind.group,
       title: title,
+      description: cleanDescription.isEmpty ? null : cleanDescription,
       lastAt: now,
       createdBy: profile.displayName,
       createdAt: now,
-      disappearMs: defaultDisappearMs,
+      disappearMs: channel ? 0 : defaultDisappearMs,
     );
     await db.upsertChat(chat);
     // Creator is first admin; meta publishes retained so joiners
@@ -981,9 +1018,23 @@ class AppState extends ChangeNotifier {
       ],
       'adminsTs': now,
       'adminsBy': identity.deviceId ?? '',
-      'description': null,
+      'description': cleanDescription.isEmpty
+          ? null
+          : {
+              'text': cleanDescription,
+              'by': identity.deviceId ?? '',
+              'byName': profile.displayName,
+              'at': now,
+              'ts': now,
+            },
       'descriptionTs': now,
-      'safety': GroupSafety.empty().toJson(),
+      // A channel is announcement-only from its first meta, so
+      // there is never a window where followers can post.
+      'safety': (GroupSafety.empty()..setAnnouncementOnly(channel, now))
+          .toJson(),
+      'channel': channel,
+      'channelTs': channel ? now : 0,
+      'channelBy': channel ? (identity.deviceId ?? '') : '',
       'safetyTs': now,
       'safetyBy': identity.deviceId ?? '',
       'memberCount': 1,
@@ -2034,7 +2085,11 @@ class AppState extends ChangeNotifier {
   // ---- status ----
   List<String> resolveStatusRooms(StatusAudience audience) {
     final joined = chats.where(
-      (c) => !c.left && c.joinState == 'joined' && !c.blocked,
+      (c) =>
+          !c.left &&
+          c.joinState == 'joined' &&
+          !c.blocked &&
+          !isChannelRoom(c.id),
     );
     return switch (audience.kind) {
       StatusAudienceKind.contacts =>
@@ -2791,6 +2846,221 @@ class AppState extends ChangeNotifier {
       );
     }
     notifyListeners();
+  }
+
+  // ---- channels (Phase 6, Updates tab) ----
+  // A channel is an announcement-only E2EE group room; see
+  // lib/data/updates.dart for the honest architecture note.
+
+  Future<void> _saveChannelFollows() => db.setSetting(
+    'channel_follows',
+    jsonEncode(channelFollows.toList()..sort()),
+  );
+
+  Future<ChannelInfo> _channelInfo(Chat chat) async {
+    final meta = await db.groupMetaJson(chat.id) ?? const <String, dynamic>{};
+    return ChannelInfo(
+      chat: chat,
+      following: channelFollows.contains(chat.id),
+      verifiedChannel: meta['channel'] == true,
+      myRole: GroupRoles.roleOf(meta, identity.deviceId ?? ''),
+      followerCount: groups.memberCountOf(meta),
+      announcementOnly: GroupSafety.fromMeta(meta['safety']).announcementOnly,
+    );
+  }
+
+  /// Channels this phone owns or follows, newest activity first.
+  Future<List<ChannelInfo>> loadChannels() async {
+    await reloadChats();
+    final rooms =
+        chats
+            .where((c) => c.kind == ChatKind.group && isChannelRoom(c.id))
+            .toList()
+          ..sort((a, b) => b.lastAt.compareTo(a.lastAt));
+    return [for (final chat in rooms) await _channelInfo(chat)];
+  }
+
+  Future<ChannelInfo?> channelInfo(String roomId) async {
+    final chat = await db.chat(roomId);
+    if (chat == null) return null;
+    return _channelInfo(chat);
+  }
+
+  Future<Chat> createChannel(String name, {String description = ''}) async {
+    final title = GroupMetaProtocol.cleanName(name);
+    if (title.isEmpty) {
+      throw ArgumentError(
+        'Give the channel a name (up to ${ChannelCaps.maxNameLength} characters).',
+      );
+    }
+    if (description.trim().length > ChannelCaps.maxDescriptionLength) {
+      throw ArgumentError(
+        'Channel description is limited to '
+        '${ChannelCaps.maxDescriptionLength} characters.',
+      );
+    }
+    if (channelFollows.length >= ChannelCaps.maxChannelsPerPhone) {
+      throw StateError(
+        'You already follow ${ChannelCaps.maxChannelsPerPhone} channels '
+        'on this phone. Unfollow one first.',
+      );
+    }
+    final chat = await createGroup(
+      title,
+      description: description,
+      channel: true,
+    );
+    channelFollows = {...channelFollows, chat.id};
+    await _saveChannelFollows();
+    await reloadChats();
+    return chat;
+  }
+
+  /// Follow by invite link/code. Fail-closed like group join:
+  /// the room stays 'checking' until signed meta confirms
+  /// membership (and the channel flag); a full channel
+  /// (5,000 followers) refuses new follows.
+  Future<Chat> followChannel(String input) async {
+    final roomId = parseChannelRoomId(input);
+    if (roomId == null) {
+      throw ArgumentError('Paste a channel invite link or code (gc-…).');
+    }
+    final existing = await db.chat(roomId);
+    final alreadyIn =
+        existing != null && !existing.left && existing.joinState == 'joined';
+    if (!alreadyIn &&
+        !channelFollows.contains(roomId) &&
+        channelFollows.length >= ChannelCaps.maxChannelsPerPhone) {
+      throw StateError(
+        'You already follow ${ChannelCaps.maxChannelsPerPhone} channels '
+        'on this phone. Unfollow one first.',
+      );
+    }
+    // joinGroup enforces ban + the 5,000 cap when meta is known.
+    final chat = await joinGroup(roomId, previewName: 'Channel');
+    channelFollows = {...channelFollows, roomId};
+    await _saveChannelFollows();
+    await resolveJoinCheck(roomId);
+    await reloadChats();
+    return await db.chat(roomId) ?? chat;
+  }
+
+  /// Unfollow = leave the room. Posts already on this phone
+  /// stay until the channel is deleted locally (WhatsApp-style
+  /// leave); no new posts arrive.
+  Future<void> unfollowChannel(Chat chat) async {
+    channelFollows = {...channelFollows}..remove(chat.id);
+    await _saveChannelFollows();
+    await leaveGroup(chat);
+    await reloadChats();
+  }
+
+  /// Channel feed: privileged authors only. A follower message
+  /// that somehow reached this phone (modified client) is
+  /// never shown as a channel post.
+  Future<List<Message>> channelPosts(Chat chat) async {
+    final meta = await db.groupMetaJson(chat.id) ?? const <String, dynamic>{};
+    final messages = await db.messages(
+      chat.id,
+      limit: ChannelCaps.feedPageSize,
+    );
+    return messages.where((m) {
+      if (m.deleted || m.locked) return false;
+      if (m.mine) return true;
+      final senderId = m.senderId ?? '';
+      return senderId.isNotEmpty &&
+          GroupRoles.roleOf(meta, senderId).isPrivileged;
+    }).toList();
+  }
+
+  Future<Message> postToChannel(Chat chat, String text) async {
+    final clean = text.trim();
+    if (clean.isEmpty) {
+      throw ArgumentError('Write something to post.');
+    }
+    if (clean.length > ChannelCaps.maxPostLength) {
+      throw ArgumentError(
+        'Channel posts are limited to ${ChannelCaps.maxPostLength} characters.',
+      );
+    }
+    final info = await _channelInfo(await db.chat(chat.id) ?? chat);
+    if (!info.canPost) {
+      throw StateError(
+        info.postBlockReason ??
+            'Only the channel owner and admins can post here.',
+      );
+    }
+    // sendText re-checks the announcement gate in GroupService.
+    return sendText(info.chat, clean);
+  }
+
+  Future<void> markChannelRead(Chat chat) async {
+    await db.markRead(chat.id);
+    await notifications.cancelForChat(chat.id);
+    await reloadChats();
+  }
+
+  // ---- events (Phase 6, Updates tab) ----
+
+  /// Every event card on this phone with its RSVPs, across
+  /// chats (locked chats excluded in the DB query).
+  Future<List<EventItem>> loadEvents() async {
+    await reloadChats();
+    final messages = await db.eventMessages();
+    final rsvps = await db.allEventRsvps();
+    final byEvent = <String, List<EventRsvp>>{};
+    for (final r in rsvps) {
+      (byEvent['${r.chatId}|${r.eventId}'] ??= []).add(r);
+    }
+    final chatById = {for (final c in chats) c.id: c};
+    final myId = identity.deviceId ?? '';
+    final items = <EventItem>[];
+    for (final message in messages) {
+      final chat = chatById[message.chatId];
+      if (chat == null) continue;
+      final list = byEvent['${message.chatId}|${message.id}'] ?? const [];
+      items.add(
+        EventItem(
+          message: message,
+          chat: chat,
+          rsvps: list,
+          myResponse: list
+              .where((r) => r.byId == myId)
+              .map((r) => r.response)
+              .firstOrNull,
+        ),
+      );
+    }
+    return items;
+  }
+
+  /// Create an event in a chat I belong to (group, DM or Saved
+  /// messages). Delivery/RSVP ride the existing E2EE card +
+  /// rsvps side-event transport.
+  Future<Message> createEvent(Chat chat, EventData event) async {
+    final fresh = await db.chat(chat.id) ?? chat;
+    if (fresh.left) {
+      throw StateError('You left this chat. Rejoin to create an event.');
+    }
+    if (fresh.blocked) {
+      throw StateError('You blocked this person. Unblock first.');
+    }
+    if (fresh.kind == ChatKind.group && fresh.joinState != 'joined') {
+      throw StateError('You are not a confirmed member of this group yet.');
+    }
+    return sendEvent(fresh, event);
+  }
+
+  /// RSVP from the Events screen: same toggle semantics as the
+  /// chat card, but unauthorized/closed states are errors the
+  /// UI can show instead of silent no-ops.
+  Future<void> rsvpEvent(EventItem item, String response) async {
+    if (!EventRsvp.choices.contains(response)) {
+      throw ArgumentError('Choose Going, Maybe or Not going.');
+    }
+    final reason = item.rsvpBlockReason(DateTime.now().millisecondsSinceEpoch);
+    if (reason != null) throw StateError(reason);
+    await toggleRsvp(item.chat, item.message, response);
   }
 
   // ---- safety numbers / identity change ----

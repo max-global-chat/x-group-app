@@ -192,6 +192,9 @@ class GroupService {
     'topicsBy': '',
     'e2ee': false,
     'e2eeTs': 0,
+    'channel': false,
+    'channelTs': 0,
+    'channelBy': '',
   };
 
   Future<Map<String, dynamic>> metaFor(String roomId) async {
@@ -749,6 +752,32 @@ class GroupService {
             changed = true;
           }
         }
+      }
+    }
+    // Channel flag (Phase 6): one-way on, owner/admin-tier
+    // actor with a signed proof over the value. A plain member
+    // can never turn a group into a channel (or vice versa:
+    // there is no unset path).
+    if (data['channel'] == true && meta['channel'] != true) {
+      final ts = GroupMetaProtocol.clock(data['channelTs'], gts, nowMs: now);
+      final by = GroupMetaProtocol.cleanCtl(data['channelBy'], 128);
+      if (ts >= storedClock('channelTs') &&
+          by.isNotEmpty &&
+          GroupRoles.roleOf(meta, by).isAdminTier &&
+          await _verify(
+            data,
+            roomId: roomId,
+            actorId: by,
+            clockField: 'channelTs',
+            // First meta from the creator: no pin exists yet
+            // (same TOFU bootstrap as roles). Once a pin for
+            // the actor exists, the proof must match it.
+            requireBound: (await _boundDeviceIds(roomId)).values.contains(by),
+          )) {
+        meta['channel'] = true;
+        meta['channelTs'] = ts;
+        meta['channelBy'] = by;
+        changed = true;
       }
     }
     // Admin-gated fields this build preserves but does not edit.

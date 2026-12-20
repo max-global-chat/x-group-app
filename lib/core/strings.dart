@@ -162,6 +162,22 @@ class AppStrings {
             'groups appear here for 24 hours.';
   String get textStatus => hindi ? 'टेक्स्ट स्टेटस' : 'Text status';
   String get photoStatus => hindi ? 'फ़ोटो स्टेटस' : 'Photo status';
+  // Updates tab (Phase 6): status row + channels + events.
+  String get updates => hindi ? 'अपडेट' : 'Updates';
+  String get channels => hindi ? 'चैनल' : 'Channels';
+  String get events => hindi ? 'इवेंट' : 'Events';
+  String get statusPrivacy => hindi ? 'स्टेटस गोपनीयता' : 'Status privacy';
+  String get createChannel => hindi ? 'चैनल बनाएँ' : 'Create channel';
+  String get followChannel => hindi ? 'चैनल फ़ॉलो करें' : 'Follow channel';
+  String get following => hindi ? 'फ़ॉलो कर रहे हैं' : 'Following';
+  String get follow => hindi ? 'फ़ॉलो करें' : 'Follow';
+  String get unfollow => hindi ? 'अनफ़ॉलो करें' : 'Unfollow';
+  String get newEvent => hindi ? 'नया इवेंट' : 'New event';
+  String get upcoming => hindi ? 'आगामी' : 'Upcoming';
+  String get notResponded => hindi ? 'जवाब नहीं दिया' : 'Not responded';
+  String get going => hindi ? 'आ रहे हैं' : 'Going';
+  String get maybe => hindi ? 'शायद' : 'Maybe';
+  String get notGoing => hindi ? 'नहीं आ रहे' : 'Not going';
   String get justNow => hindi ? 'अभी-अभी' : 'just now';
   String minutesAgo(int n) => hindi ? '$n मिनट पहले' : '${n}m ago';
   String hoursAgo(int n) => hindi ? '$n घंटे पहले' : '${n}h ago';

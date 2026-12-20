@@ -85,14 +85,14 @@ class StatusScreen extends StatelessWidget {
                       : '${strings.statusUpdatesCount(mine.length)} · '
                             '${state.statusAudience.label}',
                 ),
-                onTap: () => _addStatus(context),
+                onTap: () => addStatus(context),
               ),
               if (mine.isNotEmpty)
                 ListTile(
                   leading: const Icon(Icons.visibility_outlined),
                   title: Text(strings.viewMyStatus),
                   subtitle: Text(strings.seeWhoViewed),
-                  onTap: () => _openViewer(
+                  onTap: () => openViewer(
                     context,
                     mine..sort((a, b) => a.createdAt.compareTo(b.createdAt)),
                   ),
@@ -118,14 +118,14 @@ class StatusScreen extends StatelessWidget {
               FloatingActionButton.small(
                 heroTag: 'status-text',
                 tooltip: strings.textStatus,
-                onPressed: () => _addStatus(context, textOnly: true),
+                onPressed: () => addStatus(context, textOnly: true),
                 child: const Icon(Icons.edit),
               ),
               const SizedBox(height: 12),
               FloatingActionButton(
                 heroTag: 'status-photo',
                 tooltip: strings.photoStatus,
-                onPressed: () => _addStatus(context),
+                onPressed: () => addStatus(context),
                 child: const Icon(Icons.camera_alt),
               ),
             ],
@@ -141,7 +141,7 @@ class StatusScreen extends StatelessWidget {
     return Semantics(
       button: true,
       excludeSemantics: true,
-      onTap: () => _openViewer(context, updates),
+      onTap: () => openViewer(context, updates),
       label:
           '${latest.authorName}, '
           '${state.strings.statusUpdatesCount(updates.length)}, '
@@ -166,7 +166,7 @@ class StatusScreen extends StatelessWidget {
           '${_ago(state, latest.createdAt)} · '
           '${state.strings.statusUpdatesCount(updates.length)}',
         ),
-        onTap: () => _openViewer(context, updates),
+        onTap: () => openViewer(context, updates),
       ),
     );
   }
@@ -179,7 +179,7 @@ class StatusScreen extends StatelessWidget {
     return strings.hoursAgo(diff ~/ 3600000);
   }
 
-  Future<void> _openViewer(
+  Future<void> openViewer(
     BuildContext context,
     List<StatusUpdate> updates,
   ) async {
@@ -191,7 +191,7 @@ class StatusScreen extends StatelessWidget {
     await state.reloadChats();
   }
 
-  Future<void> _addStatus(BuildContext context, {bool textOnly = false}) async {
+  Future<void> addStatus(BuildContext context, {bool textOnly = false}) async {
     var kind = 'text';
     String? mediaData;
     String? mediaPath;
@@ -313,7 +313,13 @@ Future<StatusAudience?> pickStatusAudience(
   var kind = current.kind;
   final selected = {...current.roomIds};
   final chats = state.chats
-      .where((c) => !c.left && c.joinState == 'joined' && !c.blocked)
+      .where(
+        (c) =>
+            !c.left &&
+            c.joinState == 'joined' &&
+            !c.blocked &&
+            !state.isChannelRoom(c.id),
+      )
       .toList();
   return showModalBottomSheet<StatusAudience>(
     context: context,
