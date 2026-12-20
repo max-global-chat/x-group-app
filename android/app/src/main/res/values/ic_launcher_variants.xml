@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- App-icon variants: background colour only. The X Group
+         logo foreground is identical in every variant. -->
+    <color name="ic_launcher_background_marigold">#F5A623</color>
+    <color name="ic_launcher_background_plum">#2B1538</color>
+    <color name="ic_launcher_background_dark">#111B21</color>
+</resources>

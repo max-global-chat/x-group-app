@@ -58,7 +58,9 @@ class _StickerPicker extends StatefulWidget {
 
 class _StickerPickerState extends State<_StickerPicker> {
   List<Sticker> _all = const [];
-  int _tab = 0; // 0 recent, 1 favourites, 2 mine
+  // Chats > Sticker suggestions off: no Recent (suggested)
+  // tab, picker opens on My stickers.
+  late int _tab = widget.state.p6.stickerSuggestions ? 0 : 2;
   bool _busy = false;
 
   @override
@@ -264,8 +266,9 @@ class _StickerPickerState extends State<_StickerPicker> {
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               child: SegmentedButton<int>(
-                segments: const [
-                  ButtonSegment(value: 0, label: Text('Recent')),
+                segments: [
+                  if (widget.state.p6.stickerSuggestions)
+                    const ButtonSegment(value: 0, label: Text('Recent')),
                   ButtonSegment(value: 1, label: Text('Favourites')),
                   ButtonSegment(value: 2, label: Text('My stickers')),
                 ],

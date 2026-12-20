@@ -17,6 +17,7 @@ import '../auth/sign_in_screen.dart';
 import '../group/avatar_crop.dart';
 import '../group/group_avatar.dart';
 import '../privacy/privacy_settings_screen.dart';
+import 'p6_sections.dart';
 import '../help/help_screen.dart';
 import '../../core/theme.dart';
 import '../chat/chat_ui.dart';
@@ -154,9 +155,10 @@ class SettingsScreen extends StatelessWidget {
                 onTap: () => _deleteAccount(context),
               ),
             ],
-            _AppearanceSection(state: state),
-            _NotificationsSection(state: state),
             _PrivacySection(state: state),
+            P6ChatsSection(state: state),
+            _NotificationsSection(state: state),
+            _AppearanceSection(state: state),
             _PermissionsSection(state: state),
             _StorageSection(state: state),
             ListTile(
@@ -723,12 +725,17 @@ class _StorageSectionState extends State<_StorageSection> {
             'your phone has them.',
           ),
         ),
-        for (final network in [NetworkKind.wifi, NetworkKind.mobile]) ...[
+        for (final network in [
+          NetworkKind.wifi,
+          NetworkKind.mobile,
+          NetworkKind.roaming,
+        ]) ...[
           ListTile(
-            title: Text(
-              network == NetworkKind.wifi ? 'On Wi-Fi' : 'On mobile data',
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
+            title: Text(switch (network) {
+              NetworkKind.wifi => 'On Wi-Fi',
+              NetworkKind.roaming => 'When roaming',
+              _ => 'On mobile data',
+            }, style: const TextStyle(fontWeight: FontWeight.w600)),
           ),
           for (final kind in MediaKind.values)
             SwitchListTile(
@@ -759,6 +766,7 @@ class _StorageSectionState extends State<_StorageSection> {
                   )
                 : null,
           ),
+        P6StorageExtras(state: state),
       ],
     );
   }
@@ -970,6 +978,10 @@ class _AppearanceSection extends StatelessWidget {
               child: SegmentedButton<String>(
                 segments: [
                   ButtonSegment(
+                    value: 'system',
+                    label: Text(state.strings.systemDefault),
+                  ),
+                  ButtonSegment(
                     value: 'en',
                     label: Text(state.strings.english),
                   ),
@@ -998,6 +1010,7 @@ class _AppearanceSection extends StatelessWidget {
         label: '${(state.textScale * 100).round()}%',
         onChanged: state.setTextScale,
       ),
+      P6AppearanceExtras(state: state),
     ],
   );
 }
@@ -1041,6 +1054,7 @@ class _NotificationsSection extends StatelessWidget {
         value: state.notifVibrate,
         onChanged: state.setNotifVibrate,
       ),
+      P6NotificationsExtras(state: state),
     ],
   );
 }

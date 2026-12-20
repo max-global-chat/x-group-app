@@ -328,7 +328,11 @@ class _ChatScreenState extends State<ChatScreen> {
     // newest first, de-duplicated. Tapping re-sends via the normal
     // encrypted attachment path.
     final recent = <String>[];
-    for (final m in _messages.reversed) {
+    // Chats > Show recent media in attach sheet.
+    for (final m
+        in widget.state.p6.showRecentMedia
+            ? _messages.reversed
+            : const <Message>[]) {
       if (m.isImage && m.mediaOnDevice && !recent.contains(m.mediaPath)) {
         recent.add(m.mediaPath!);
         if (recent.length >= 12) break;
@@ -421,6 +425,23 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _shareLocation() async {
+    // Privacy > Live location audience, enforced before any
+    // location is read: contacts-only means DM chats only,
+    // Nobody means location sharing is off entirely.
+    final p6 = widget.state.p6;
+    final allowed = p6.liveLocation.allowsRoom(
+      isDm: widget.chat.kind == ChatKind.dm,
+      peerPubkey: widget.chat.peerPubkey,
+      excepted: p6.exceptedFor('liveLocation'),
+    );
+    if (!allowed) {
+      _snack(
+        'Location sharing is off for this chat '
+        '(Settings > Privacy > Live location: '
+        '${p6.liveLocation.label}).',
+      );
+      return;
+    }
     final st = await widget.state.permissions.request(AppPermission.location);
     if (!st.usable) {
       _snack('Location permission is off.');
@@ -1382,7 +1403,14 @@ class _ChatScreenState extends State<ChatScreen> {
     // kill the animation. Sent as-is, animated everywhere.
     if (mime.startsWith('image/') && mime != 'image/gif') {
       final bytes = await file.readAsBytes();
-      final compressed = ImageCompressor.compress(bytes, ImageTargets.media);
+      final target = widget.state.p6.uploadPhotoTarget;
+      final compressed = ImageCompressor.compress(
+        bytes,
+        ImageTarget(
+          maxDimension: target.maxDimension,
+          maxBytes: target.maxBytes,
+        ),
+      );
       if (compressed != null && compressed.bytes.length < bytes.length) {
         final tmp = File(
           '${Directory.systemTemp.path}/xg_${DateTime.now().millisecondsSinceEpoch}.jpg',

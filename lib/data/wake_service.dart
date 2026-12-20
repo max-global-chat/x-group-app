@@ -12,6 +12,8 @@ import 'database.dart';
 import 'identity_service.dart';
 import 'models.dart';
 import 'notification_service.dart';
+import 'p6_settings.dart';
+import 'privacy/privacy_models.dart';
 import 'transport/mqtt_transport.dart';
 import 'transport/nostr_event.dart';
 import 'transport/nostr_transport.dart';
@@ -125,6 +127,27 @@ Future<WakeResult> handlePushWake({
       sound: (await db.setting('notif_sound')) != '0',
       vibrate: (await db.setting('notif_vibrate')) != '0',
     );
+    // Phase-6 preferences in this isolate too: badge/LED/tone/
+    // pattern/priority and sync audiences/rules must not revert
+    // to defaults just because the app was closed.
+    final p6 = P6Settings.decode(await db.setting(P6Settings.storageKey));
+    notifications.applyPreferences(
+      vibratePattern: p6.vibratePattern,
+      ledColor: p6.ledColor,
+      badge: p6.badge,
+      highPriority: p6.highPriority,
+      messageTone: p6.messageTone,
+      statusTone: p6.statusTone,
+    );
+    final ghost = (await db.setting('ghost_mode')) == '1';
+    final privacyGate = PrivacyGate(
+      hidePresence:
+          ghost ||
+          (await db.setting('hide_online')) == '1' ||
+          p6.lastSeen == PrivacyAudience.nobody,
+      hideTyping: ghost || (await db.setting('hide_typing')) == '1',
+      sendReadReceipts: !ghost && (await db.setting('read_receipts')) != '0',
+    );
     wireLineStore(db, notifications);
     final showPreview = (await db.setting('show_preview')) != '0';
     // Smart alerts are ONE toggle in Settings; two legacy keys
@@ -172,6 +195,8 @@ Future<WakeResult> handlePushWake({
           nostr: NostrRelayTransport(secret: () => identity.secret),
           showPreview: showPreview,
           mentionsOnlyLargeGroups: smartAlerts,
+          privacyGate: () => privacyGate,
+          p6: p6,
         );
     // Digest setting applies closed-app too (was foreground
     // only); flushed below — a 60s digest timer would die

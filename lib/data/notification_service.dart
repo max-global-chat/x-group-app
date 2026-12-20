@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:typed_data' show Int64List;
+import 'dart:ui' show Color;
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
@@ -65,6 +67,37 @@ class NotificationService {
   bool sound = true;
   bool vibrate = true;
 
+  /// Phase-6 notification preferences. Android freezes a
+  /// channel's sound/vibration/lights/importance at creation,
+  /// so each combination selects its own channel variant (see
+  /// [channelIdFor]); the values below are the live selection.
+  String vibratePattern = 'default'; // default|short|long
+  String ledColor = 'off'; // off|green|orange|blue|white
+  bool badgeEnabled = true;
+  bool highPriority = true;
+  String messageTone = 'default'; // default|chime|pop
+  String statusTone = 'default';
+
+  static const ledColors = <String, Color>{
+    'green': Color(0xFF00A884),
+    'orange': Color(0xFFF5A623),
+    'blue': Color(0xFF53BDEB),
+    'white': Color(0xFFFFFFFF),
+  };
+
+  static Int64List? vibrationPatternFor(String pattern) => switch (pattern) {
+    'short' => Int64List.fromList([0, 80]),
+    'long' => Int64List.fromList([0, 400, 150, 400]),
+    _ => null, // system default pattern
+  };
+
+  /// Raw-resource sound for a tone choice; null = system default.
+  static AndroidNotificationSound? soundFor(String tone) => switch (tone) {
+    'chime' => const RawResourceAndroidNotificationSound('tone_chime'),
+    'pop' => const RawResourceAndroidNotificationSound('tone_pop'),
+    _ => null,
+  };
+
   /// Grouped lines must survive isolate death: every closed-app
   /// wake is a fresh isolate, so in-memory lines alone made
   /// each wake replace the grouped notification with a single
@@ -118,13 +151,42 @@ class NotificationService {
     this.vibrate = vibrate;
   }
 
+  /// Apply the phase-6 preferences (from P6Settings) in one go.
+  /// Call on load in EVERY isolate that may alert (UI + wake),
+  /// and on every settings change.
+  void applyPreferences({
+    required String vibratePattern,
+    required String ledColor,
+    required bool badge,
+    required bool highPriority,
+    required String messageTone,
+    required String statusTone,
+  }) {
+    this.vibratePattern = vibratePattern;
+    this.ledColor = ledColor;
+    badgeEnabled = badge;
+    this.highPriority = highPriority;
+    this.messageTone = messageTone;
+    this.statusTone = statusTone;
+  }
+
   /// Real channel the next alert will use (diagnostics must
   /// not hard-code "sound + vibrate").
-  String get activeChannelId => channelIdFor(sound: sound, vibrate: vibrate);
+  String get activeChannelId => channelIdFor(
+    sound: sound,
+    vibrate: vibrate,
+    tone: messageTone,
+    pattern: vibratePattern,
+    led: ledColor,
+    badge: badgeEnabled,
+    highPriority: highPriority,
+  );
   String get channelDescription =>
-      'Channel: Messages ($activeChannelId, high importance, '
-      'sound ${sound ? 'on' : 'off'}, '
-      'vibrate ${vibrate ? 'on' : 'off'}, badge on)';
+      'Channel: Messages ($activeChannelId, '
+      '${highPriority ? 'high' : 'default'} importance, '
+      'sound ${sound ? 'on ($messageTone)' : 'off'}, '
+      'vibrate ${vibrate ? 'on ($vibratePattern)' : 'off'}, '
+      'LED $ledColor, badge ${badgeEnabled ? 'on' : 'off'})';
   bool _ready = false;
   String? _launchChatId;
 
@@ -133,24 +195,67 @@ class NotificationService {
   /// among channel variants instead of pretending per-message
   /// flags work on Android 8+.
   static const channelId = 'messages_v2';
-  static String channelIdFor({required bool sound, required bool vibrate}) =>
-      switch ((sound, vibrate)) {
+
+  /// Channel variant id. The all-defaults combination keeps the
+  /// legacy v2 ids (existing installs keep their channel and
+  /// any system-side tweaks); any phase-6 deviation gets a v3
+  /// id encoding the full combination, because Android will not
+  /// mutate an existing channel's sound/lights/importance.
+  static String channelIdFor({
+    required bool sound,
+    required bool vibrate,
+    String tone = 'default',
+    String pattern = 'default',
+    String led = 'off',
+    bool badge = true,
+    bool highPriority = true,
+  }) {
+    if (tone == 'default' &&
+        pattern == 'default' &&
+        led == 'off' &&
+        badge &&
+        highPriority) {
+      return switch ((sound, vibrate)) {
         (true, true) => channelId,
         (true, false) => 'messages_v2_s',
         (false, true) => 'messages_v2_v',
         (false, false) => 'messages_v2_q',
       };
+    }
+    return 'messages_v3_${sound ? tone : 'silent'}'
+        '_${vibrate ? pattern : 'novib'}'
+        '_led$led${badge ? '' : '_nobadge'}'
+        '${highPriority ? '' : '_normal'}';
+  }
 
-  static AndroidNotificationChannel _channelFor(bool sound, bool vibrate) =>
-      AndroidNotificationChannel(
-        channelIdFor(sound: sound, vibrate: vibrate),
-        'Messages',
-        description: 'New X Group messages',
-        importance: Importance.high,
-        playSound: sound,
-        enableVibration: vibrate,
-        showBadge: true,
-      );
+  AndroidNotificationChannel _channelFor(
+    bool sound,
+    bool vibrate, {
+    String? tone,
+  }) {
+    final t = tone ?? messageTone;
+    return AndroidNotificationChannel(
+      channelIdFor(
+        sound: sound,
+        vibrate: vibrate,
+        tone: t,
+        pattern: vibratePattern,
+        led: ledColor,
+        badge: badgeEnabled,
+        highPriority: highPriority,
+      ),
+      'Messages',
+      description: 'New X Group messages',
+      importance: highPriority ? Importance.high : Importance.defaultImportance,
+      playSound: sound,
+      sound: sound ? soundFor(t) : null,
+      enableVibration: vibrate,
+      vibrationPattern: vibrate ? vibrationPatternFor(vibratePattern) : null,
+      enableLights: ledColor != 'off',
+      ledColor: ledColors[ledColor],
+      showBadge: badgeEnabled,
+    );
+  }
 
   /// Stable cross-isolate notification id for a chat.
   static int idForChat(String chatId) {
@@ -190,16 +295,51 @@ class NotificationService {
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
         >();
+    // Legacy sound/vibrate variants plus the exact active
+    // phase-6 variant. Other variants are created on demand by
+    // _ensureChannel when settings change — pre-creating every
+    // combination would flood system notification settings.
     for (final s in [true, false]) {
       for (final v in [true, false]) {
-        await android?.createNotificationChannel(_channelFor(s, v));
+        await android?.createNotificationChannel(
+          AndroidNotificationChannel(
+            channelIdFor(sound: s, vibrate: v),
+            'Messages',
+            description: 'New X Group messages',
+            importance: Importance.high,
+            playSound: s,
+            enableVibration: v,
+            showBadge: true,
+          ),
+        );
       }
     }
+    await android?.createNotificationChannel(_channelFor(sound, vibrate));
+    await android?.createNotificationChannel(
+      _channelFor(sound, vibrate, tone: statusTone),
+    );
     final launch = await _plugin.getNotificationAppLaunchDetails();
     if (launch?.didNotificationLaunchApp ?? false) {
       _launchChatId = launch?.notificationResponse?.payload;
     }
     _ready = true;
+  }
+
+  /// Create the exact active variant channel if this isolate
+  /// has not yet (settings may have changed since init).
+  Future<void> _ensureChannel(String tone) async {
+    try {
+      final android = _plugin
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >();
+      await android?.createNotificationChannel(
+        _channelFor(sound, vibrate, tone: tone),
+      );
+      await android?.createNotificationChannel(
+        _channelFor(false, false, tone: tone),
+      );
+    } catch (_) {}
   }
 
   String? takeLaunchChatId() {
@@ -238,7 +378,7 @@ class NotificationService {
     // under this; it must never sound/vibrate itself.
     try {
       await init();
-      if (count <= 0) {
+      if (count <= 0 || !badgeEnabled) {
         await _plugin.cancel(summaryId);
         _lines.clear();
         return;
@@ -304,8 +444,78 @@ class NotificationService {
     int? whenMs,
     int chatUnread = 0,
     bool actions = true,
+  }) => _showMessage(
+    chatId: chatId,
+    title: title,
+    body: body,
+    showPreview: showPreview,
+    badgeCount: badgeCount,
+    whenMs: whenMs,
+    chatUnread: chatUnread,
+    actions: actions,
+    tone: messageTone,
+  );
+
+  /// Status alert: same stable per-chat id/grouping, but the
+  /// user's separate status tone. No shade actions (a status is
+  /// not a message to reply to from the shade).
+  Future<void> showStatusAlert({
+    required String chatId,
+    required String title,
+    required String body,
+    bool showPreview = true,
+    int badgeCount = 0,
+  }) async {
+    try {
+      await _showMessage(
+        chatId: chatId,
+        title: title,
+        body: body,
+        showPreview: showPreview,
+        badgeCount: badgeCount,
+        actions: false,
+        tone: statusTone,
+      );
+    } catch (_) {
+      // Alert surface unavailable (test isolate): status itself
+      // is already filed; never let the alert break filing.
+    }
+  }
+
+  /// Reaction alert (someone reacted to my message).
+  Future<void> showReactionAlert({
+    required String chatId,
+    required String title,
+    required String body,
+    bool showPreview = true,
+    int badgeCount = 0,
+  }) async {
+    try {
+      await _showMessage(
+        chatId: chatId,
+        title: title,
+        body: body,
+        showPreview: showPreview,
+        badgeCount: badgeCount,
+        actions: false,
+        tone: messageTone,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _showMessage({
+    required String chatId,
+    required String title,
+    required String body,
+    bool showPreview = true,
+    int badgeCount = 0,
+    int? whenMs,
+    int chatUnread = 0,
+    bool actions = true,
+    required String tone,
   }) async {
     await init();
+    await _ensureChannel(tone);
     var text = showPreview && body.isNotEmpty ? body : 'New message';
     if (chatUnread > 1 && showPreview) {
       text = '$text  ·  $chatUnread unread';
@@ -313,7 +523,7 @@ class NotificationService {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final alert = shouldAlert(_lastAlertAt[chatId], nowMs);
     if (alert) _lastAlertAt[chatId] = nowMs;
-    final channel = _channelFor(sound && alert, vibrate && alert);
+    final channel = _channelFor(sound && alert, vibrate && alert, tone: tone);
     var lines = _lines[chatId];
     if (lines == null) {
       // Fresh isolate (closed-app wake): restore grouped lines
@@ -368,9 +578,9 @@ class NotificationService {
         ),
         iOS: DarwinNotificationDetails(
           presentAlert: true,
-          presentBadge: true,
+          presentBadge: badgeEnabled,
           presentSound: sound,
-          badgeNumber: badgeCount,
+          badgeNumber: badgeEnabled ? badgeCount : 0,
         ),
       ),
       payload: chatId,
@@ -389,6 +599,7 @@ class NotificationService {
     bool actions = true,
   }) async {
     await init();
+    await _ensureChannel(messageTone);
     final count = lines.length;
     await _plugin.show(
       idForChat(chatId),
@@ -396,14 +607,32 @@ class NotificationService {
       '$count new messages',
       NotificationDetails(
         android: AndroidNotificationDetails(
-          channelIdFor(sound: sound, vibrate: vibrate),
+          channelIdFor(
+            sound: sound,
+            vibrate: vibrate,
+            tone: messageTone,
+            pattern: vibratePattern,
+            led: ledColor,
+            badge: badgeEnabled,
+            highPriority: highPriority,
+          ),
           'Messages',
           channelDescription: 'New chat messages',
-          importance: Importance.high,
-          priority: Priority.high,
+          importance: highPriority
+              ? Importance.high
+              : Importance.defaultImportance,
+          priority: highPriority ? Priority.high : Priority.defaultPriority,
           playSound: sound,
+          sound: sound ? soundFor(messageTone) : null,
           enableVibration: vibrate,
-          number: badgeCount > 0 ? badgeCount : null,
+          vibrationPattern: vibrate
+              ? vibrationPatternFor(vibratePattern)
+              : null,
+          enableLights: ledColor != 'off',
+          ledColor: ledColors[ledColor],
+          ledOnMs: ledColor == 'off' ? null : 1000,
+          ledOffMs: ledColor == 'off' ? null : 2000,
+          number: badgeEnabled && badgeCount > 0 ? badgeCount : null,
           category: AndroidNotificationCategory.message,
           visibility: NotificationVisibility.private,
           groupKey: groupKey,
@@ -417,9 +646,9 @@ class NotificationService {
         ),
         iOS: DarwinNotificationDetails(
           presentAlert: true,
-          presentBadge: true,
+          presentBadge: badgeEnabled,
           presentSound: sound,
-          badgeNumber: badgeCount,
+          badgeNumber: badgeEnabled ? badgeCount : 0,
           threadIdentifier: chatId,
         ),
       ),

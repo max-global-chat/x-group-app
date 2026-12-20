@@ -29,7 +29,7 @@ class XGroupApp extends StatelessWidget {
       animation: state,
       builder: (context, _) => MaterialApp(
         title: 'X Group',
-        locale: Locale(state.language),
+        locale: Locale(state.effectiveLanguage),
         supportedLocales: const [Locale('en'), Locale('hi')],
         localizationsDelegates: const [
           GlobalMaterialLocalizations.delegate,
@@ -46,6 +46,11 @@ class XGroupApp extends StatelessWidget {
               textScaler: TextScaler.linear(
                 (system * state.textScale).clamp(0.85, 2.0),
               ),
+              // Animations setting: off/reduced also honours the
+              // phone's own reduce-motion (never re-enable what
+              // the system disabled).
+              disableAnimations:
+                  media.disableAnimations || state.p6.animations != 'on',
             ),
             // App lock overlays the Navigator itself, so an open
             // chat route is covered too, not just Home.
@@ -55,8 +60,20 @@ class XGroupApp extends StatelessWidget {
           );
         },
         debugShowCheckedModeBanner: false,
-        theme: xGroupTheme(Brightness.light),
-        darkTheme: xGroupTheme(Brightness.dark),
+        theme: xGroupTheme(
+          Brightness.light,
+          accent: state.p6.accent,
+          highContrast: state.p6.highContrast,
+          fontFamily: state.p6.fontFamily,
+          animations: state.p6.animations == 'on',
+        ),
+        darkTheme: xGroupTheme(
+          Brightness.dark,
+          accent: state.p6.accent,
+          highContrast: state.p6.highContrast,
+          fontFamily: state.p6.fontFamily,
+          animations: state.p6.animations == 'on',
+        ),
         themeMode: switch (state.themeMode) {
           'light' => ThemeMode.light,
           'dark' => ThemeMode.dark,

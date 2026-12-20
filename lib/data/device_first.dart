@@ -70,23 +70,34 @@ class DeviceFirstSettings {
       MediaKind.video: false,
       MediaKind.document: false,
     },
+    // Roaming defaults to NOTHING auto-downloading (surprise-
+    // bill guard); every cell is user-configurable in
+    // Settings > Storage & data.
+    this.roaming = const {
+      MediaKind.photo: false,
+      MediaKind.audio: false,
+      MediaKind.video: false,
+      MediaKind.document: false,
+    },
   });
 
   final bool saveToGallery;
   final Map<MediaKind, bool> wifi;
   final Map<MediaKind, bool> mobile;
+  final Map<MediaKind, bool> roaming;
 
   static const defaults = DeviceFirstSettings();
 
   bool shouldAutoDownload(MediaKind kind, NetworkKind network) {
-    // Roaming never auto-downloads (surprise-bill guard); the
-    // user can still tap to download. No connectivity plugin is
-    // bundled, so unknown is honest: it follows the MOBILE rule
-    // (never the Wi-Fi rule) until app_state wires a real kind.
+    // No connectivity plugin is bundled, so unknown is honest:
+    // it follows the MOBILE rule (never the Wi-Fi rule) until
+    // app_state wires a real kind. Roaming follows its own
+    // user-set rule (all-off by default).
     return switch (network) {
       NetworkKind.wifi => wifi[kind] ?? false,
       NetworkKind.mobile || NetworkKind.unknown => mobile[kind] ?? false,
-      NetworkKind.roaming || NetworkKind.offline => false,
+      NetworkKind.roaming => roaming[kind] ?? false,
+      NetworkKind.offline => false,
     };
   }
 
@@ -98,17 +109,22 @@ class DeviceFirstSettings {
   }) {
     var nextWifi = wifi;
     var nextMobile = mobile;
+    var nextRoaming = roaming;
     if (network != null && kind != null && value != null) {
-      if (network == NetworkKind.wifi) {
-        nextWifi = {...wifi, kind: value};
-      } else {
-        nextMobile = {...mobile, kind: value};
+      switch (network) {
+        case NetworkKind.wifi:
+          nextWifi = {...wifi, kind: value};
+        case NetworkKind.roaming:
+          nextRoaming = {...roaming, kind: value};
+        default:
+          nextMobile = {...mobile, kind: value};
       }
     }
     return DeviceFirstSettings(
       saveToGallery: saveToGallery ?? this.saveToGallery,
       wifi: nextWifi,
       mobile: nextMobile,
+      roaming: nextRoaming,
     );
   }
 
@@ -116,6 +132,7 @@ class DeviceFirstSettings {
     'saveToGallery': saveToGallery,
     'wifi': {for (final e in wifi.entries) e.key.name: e.value},
     'mobile': {for (final e in mobile.entries) e.key.name: e.value},
+    'roaming': {for (final e in roaming.entries) e.key.name: e.value},
   };
 
   factory DeviceFirstSettings.fromJson(Map<String, dynamic>? json) {
@@ -136,6 +153,7 @@ class DeviceFirstSettings {
           : true,
       wifi: parse(json['wifi'], defaults.wifi),
       mobile: parse(json['mobile'], defaults.mobile),
+      roaming: parse(json['roaming'], defaults.roaming),
     );
   }
 }
