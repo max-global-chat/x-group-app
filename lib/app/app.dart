@@ -7,12 +7,14 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import '../core/theme.dart';
 import '../data/notification_service.dart';
 import '../data/group_meta.dart';
+import '../data/models.dart';
 import '../features/auth/onboarding_screen.dart';
 import '../features/explore/explore_screen.dart';
 import '../features/group/join_screen.dart';
 import '../features/home/home_screen.dart';
 import '../features/privacy/lock_screen.dart';
-import '../features/status/status_screen.dart';
+import '../features/updates/channel_screen.dart';
+import '../features/updates/updates_screen.dart';
 import '../features/permissions/permission_flow_screen.dart';
 import '../features/search/search_screen.dart';
 import '../features/settings/settings_screen.dart';
@@ -98,7 +100,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
   bool _restored = false;
   bool? _needsPermissions;
   bool _setupDone = false;
-  int _tab = 0; // 0 chats, 1 status
+  int _tab = 0; // 0 chats, 1 updates
   static const _deepLinkChannel = MethodChannel('dev.xgroup.app/deep_link');
   DeepLink? _pendingLink;
   bool _handlingLink = false;
@@ -137,7 +139,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
           (c) => openChat(context, widget.state, c),
         );
       } else {
-        await openChat(context, widget.state, chat);
+        await _openChatOrChannel(chat);
       }
     };
     // Warm deep links (onNewIntent) queue until the app is
@@ -246,7 +248,23 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
       }
       return;
     }
-    await openChat(context, widget.state, chat);
+    await _openChatOrChannel(chat);
+  }
+
+  /// Channel rooms open in the Updates channel feed, never as
+  /// a group chat (notification tap / last-chat restore).
+  Future<void> _openChatOrChannel(Chat chat) async {
+    if (!mounted) return;
+    if (widget.state.isChannelRoom(chat.id)) {
+      setState(() => _tab = 1);
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ChannelScreen(state: widget.state, chat: chat),
+        ),
+      );
+    } else {
+      await openChat(context, widget.state, chat);
+    }
   }
 
   Future<void> _newChatSheet() async {
@@ -432,7 +450,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
                 child: Image.asset('assets/logo.png', width: 36, height: 36),
               ),
               const SizedBox(width: 10),
-              Text(_tab == 1 ? 'Status' : 'X Group'),
+              Text(_tab == 1 ? widget.state.strings.updates : 'X Group'),
             ],
           ),
           actions: [
@@ -466,7 +484,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
           ],
         ),
         body: _tab == 1
-            ? StatusScreen(state: widget.state)
+            ? UpdatesScreen(state: widget.state)
             : HomeScreen(
                 state: widget.state,
                 onOpenChat: (chat) => openChat(context, widget.state, chat),
@@ -496,7 +514,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
                 child: const Icon(Icons.donut_large_outlined),
               ),
               selectedIcon: const Icon(Icons.donut_large),
-              label: widget.state.strings.status,
+              label: widget.state.strings.updates,
             ),
           ],
         ),
