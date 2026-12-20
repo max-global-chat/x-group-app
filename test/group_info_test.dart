@@ -771,6 +771,14 @@ void main() {
     await tester.tap(find.text('Media'));
     await tester.pumpAndSettle();
     expect(find.text('Disappearing messages'), findsOneWidget);
+    // Encryption/notifications/media-visibility live in Settings.
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Encryption'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('Encryption'), findsOneWidget);
     await tester.runAsync(() async {
       await Future<void>.delayed(const Duration(milliseconds: 200));

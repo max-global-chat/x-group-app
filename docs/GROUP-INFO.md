@@ -6,28 +6,41 @@ lands and the merge is re-tested (both touch sync/chat).
 
 ## UI
 - Chat header tap (group) → Group info: NestedScrollView with
-  collapsing header (photo, name, member count, Add/edit
-  description), Share/Search pills, sticky Members/Media/
-  Settings tabs.
+  collapsing header (photo, name, X/5,000 member count,
+  Add/edit description), Share/Search/Add-to-list pills,
+  overflow (Add members, Edit name, Edit description, Create
+  similar group, Export chat), sticky Members/Media/Settings
+  tabs. Left/waiting/declined/removed/banned/full states show
+  a banner and disable group-wide edits; per-phone choices
+  stay available.
 - Members: count + search, Add members (share/copy/QR/find
   people — groups have no server roster, joining is by invite),
   Pending requests with badge (admins), You first, rows with
   avatar/name/@username/code/flag/Admin chip, See all, View
   member changes, member sheet (Message, Make/remove admin,
   Become an admin bootstrap).
-- Media: photo grid (tap opens/downloads), Manage storage +
-  clear, Notifications mute switch, Media visibility
-  (default/show/hide, saved per group; gallery saving itself is
-  not in this build and the sheet says so), Encryption info
-  (honest E2EE status), Disappearing messages timer.
+- Media: photo grid (tap opens/downloads, loading + empty
+  states), Manage storage + clear, auto-download,
+  Disappearing messages timer.
 - Settings: edit name (≤40) / photo (data URL ≤200k, remove) /
   description (≤500), invite link copy/share + QR
   (`https://x-group.is-a.dev/#g=gc-…`, qr_flutter + share_plus
   pinned exact for CI Flutter 3.38.5), group permissions
   (Approve new members, Only admins can send — both safety
   object; Edit group info = everyone, as in the PWA),
-  Favorites, Add to list (honest not-yet), Export chat (real
-  text share, last 500), red Clear chat / Leave group /
+  Notifications mute switch (timed-mute expiry shown), Media
+  visibility gallery toggle (show/hide per group over the app
+  Save-to-Gallery default; view-once/disappearing/locked media
+  never reach the gallery), Encryption (honest E2EE status
+  dialog), Chat lock (PIN-gated, explains when no PIN),
+  Restricted chat (= announcement-only, manageGroup-gated),
+  Translate messages toggle (per-chat, on-device; incoming
+  bubbles show translation under the original), Favorites,
+  Add to list (real Home lists/folders + Favorites, one
+  custom list at a time), Create similar group (same
+  name/photo/description, members never added silently),
+  Export chat (real text share, last 2,000, empty/failure
+  states), red Clear chat / Leave group /
   Delete group (local, after leaving or admin local delete) /
   Report group (honest: no moderation server, offers leave),
   created-by footer.
@@ -101,9 +114,8 @@ lands and the merge is re-tested (both touch sync/chat).
   is no protocol to forcibly remove a member (same as PWA).
   Leaving keeps an admin in the admin list until another
   admin removes them (PWA behaviour, stated in the dialog).
-- **Lists, gallery media-visibility saving, report
-  moderation**: placeholders with honest copy, not fake
-  controls.
+- **Report moderation**: no central moderation server; the
+  report is stored on-device and sent E2EE to group admins.
 - Disappearing timer is set/published (admin-gated) and
   enforced on this phone: sender stamps `expiresAt` at send
   time (PWA field), expired rows + media files are swept in

@@ -11,6 +11,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../app/app_state.dart';
 import '../../core/theme.dart';
 import '../../data/database.dart';
+import '../../data/feature_gaps.dart' show chatFolders;
 import '../../data/group_meta.dart';
 import '../../data/group_roles.dart';
 import '../../data/group_service.dart';
@@ -20,13 +21,21 @@ import '../../data/models.dart';
 import '../home/home_screen.dart';
 import '../privacy/report_dialog.dart';
 import '../search/search_screen.dart';
+import '../status/status_screen.dart';
 import 'avatar_crop.dart';
 import 'group_avatar.dart';
 
 /// WhatsApp-style group info: collapsing header (photo, name,
-/// member count, description), Share/Search pills, sticky
-/// Members / Media / Settings tabs. Everything edits through
-/// GroupService so changes publish on the PWA meta protocol.
+/// X/5,000 member count, description), Share/Search/Add-to-list
+/// pills, overflow (add members, edit name/description, create
+/// similar group, export), sticky Members / Media / Settings
+/// tabs. Settings carries notifications, media-visibility
+/// gallery toggle, encryption, chat lock, restricted chat,
+/// translate toggle, favorites/lists, export, clear, leave and
+/// report — all wired to real services, no dead controls.
+/// Everything group-wide edits through GroupService so changes
+/// publish on the PWA meta protocol; per-phone choices (mute,
+/// gallery, lock, translate, list) stay on this device.
 class GroupInfoScreen extends StatefulWidget {
   const GroupInfoScreen({super.key, required this.state, required this.chat});
   final AppState state;
@@ -43,6 +52,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   bool _loadFailed = false;
   String _memberQuery = '';
   int _memberPages = 1;
+  bool _translateOn = false;
+  int? _muteUntilMs;
   final _memberSearchFocus = FocusNode();
 
   AppState get state => widget.state;
@@ -67,10 +78,20 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   Future<void> _load() async {
     try {
       final data = await state.groups.load(roomId);
+      final translateOn = await state.chatTranslateEnabled(roomId);
+      final muteUntil = int.tryParse(
+        await state.db.setting('mute_until:$roomId') ?? '',
+      );
       if (mounted) {
         setState(() {
           _data = data;
           _loadFailed = false;
+          _translateOn = translateOn;
+          _muteUntilMs =
+              (muteUntil != null &&
+                  muteUntil > DateTime.now().millisecondsSinceEpoch)
+              ? muteUntil
+              : null;
         });
       }
     } catch (_) {
@@ -102,7 +123,35 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
 
   String get _inviteLink => GroupMetaProtocol.inviteLink(roomId);
 
+  /// True when this phone may act in the group (not left,
+  /// waiting, declined, removed or banned). Unauthorized
+  /// states get an explanation instead of a dead control.
+  bool get _canParticipate {
+    final chat = _data?.chat ?? widget.chat;
+    return !chat.left && chat.joinState == 'joined';
+  }
+
+  String get _notParticipatingReason {
+    final chat = _data?.chat ?? widget.chat;
+    if (chat.left) return 'You left this group.';
+    return switch (chat.joinState) {
+      'waiting' => 'Waiting for admin approval.',
+      'declined' => 'Your request to join was declined.',
+      'removed' => 'You were removed from this group.',
+      'banned' => 'You were banned from this group.',
+      'full' => 'This group is full at 5,000 members.',
+      _ => 'You cannot act in this group right now.',
+    };
+  }
+
+  bool _requireParticipate() {
+    if (_canParticipate) return true;
+    _snack(_notParticipatingReason);
+    return false;
+  }
+
   Future<void> _shareInvite() async {
+    if (!_requireParticipate()) return;
     if (_data?.isFull ?? false) {
       _snack(
         'This group is full at 5,000 members — the invite link '
@@ -154,12 +203,43 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
             // Grow with text scale so name/description/buttons
             // are not clipped at 2x.
             expandedHeight:
-                340 +
+                404 +
                 (MediaQuery.textScalerOf(context).scale(1) - 1).clamp(0, 1) *
                     160,
             pinned: true,
             forceElevated: innerBoxIsScrolled,
             title: innerBoxIsScrolled ? Text(chat.title) : null,
+            actions: [
+              PopupMenuButton<String>(
+                tooltip: state.strings.moreOptions,
+                onSelected: (choice) => unawaited(_overflow(data, choice)),
+                itemBuilder: (context) => [
+                  PopupMenuItem(
+                    value: 'add',
+                    enabled: _canParticipate && !data.isFull,
+                    child: Text(state.strings.addMembers),
+                  ),
+                  PopupMenuItem(
+                    value: 'name',
+                    enabled: _canParticipate,
+                    child: Text(state.strings.editGroupName),
+                  ),
+                  PopupMenuItem(
+                    value: 'description',
+                    enabled: _canParticipate,
+                    child: Text(state.strings.editGroupDescription),
+                  ),
+                  PopupMenuItem(
+                    value: 'similar',
+                    child: Text(state.strings.createSimilarGroup),
+                  ),
+                  PopupMenuItem(
+                    value: 'export',
+                    child: Text(state.strings.exportChat),
+                  ),
+                ],
+              ),
+            ],
             flexibleSpace: FlexibleSpaceBar(
               background: SafeArea(
                 child: Column(
@@ -189,14 +269,19 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                     const SizedBox(height: 4),
                     Text(
                       '${state.strings.group} · '
-                      '${state.strings.memberCountLabel(data.memberCount)}',
+                      '${state.strings.memberCapLabel(data.memberCount)}'
+                      '${data.isFull ? ' · ${state.strings.groupFull}' : ''}',
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                     ),
                     const SizedBox(height: 8),
                     InkWell(
-                      onTap: () => _editDescription(data),
+                      onTap: () {
+                        if (_requireParticipate()) {
+                          unawaited(_editDescription(data));
+                        }
+                      },
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 32),
                         child: Text(
@@ -224,8 +309,26 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                               borderRadius: BorderRadius.circular(24),
                             ),
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 22,
-                              vertical: 12,
+                              horizontal: 16,
+                              vertical: 10,
+                            ),
+                          ),
+                          onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => StatusScreen(state: state),
+                            ),
+                          ),
+                          icon: const Icon(Icons.donut_large),
+                          label: Text(state.strings.status),
+                        ),
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 10,
                             ),
                           ),
                           onPressed: _shareInvite,
@@ -238,8 +341,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                               borderRadius: BorderRadius.circular(24),
                             ),
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 22,
-                              vertical: 12,
+                              horizontal: 16,
+                              vertical: 10,
                             ),
                           ),
                           onPressed: () {
@@ -248,6 +351,24 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                           },
                           icon: const Icon(Icons.search),
                           label: Text(state.strings.search),
+                        ),
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 10,
+                            ),
+                          ),
+                          onPressed: () => unawaited(_listsSheet(data)),
+                          icon: const Icon(Icons.playlist_add),
+                          label: Text(
+                            chat.folder == null
+                                ? state.strings.addToList
+                                : state.strings.folderNamed(chat.folder!),
+                          ),
                         ),
                       ],
                     ),
@@ -314,10 +435,11 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         .take(_memberPages * GroupCap.memberPageSize)
         .toList();
     final header = <Widget>[
+      if (!_canParticipate || data.isFull) _statusBanner(data),
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
         child: Text(
-          '${data.memberCount} members',
+          state.strings.memberCapLabel(data.memberCount),
           style: Theme.of(context).textTheme.titleSmall,
         ),
       ),
@@ -349,6 +471,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         ),
         onTap: data.isFull
             ? () => _snack('This group is full at 5,000 members.')
+            : !_canParticipate
+            ? () => _snack(_notParticipatingReason)
             : () => _addMembersSheet(data),
       ),
       if (data.pending.isNotEmpty && data.can(GroupPerm.approveMembers))
@@ -384,6 +508,19 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       const Divider(),
     ];
     final footer = <Widget>[
+      if (filtered.isEmpty)
+        ListTile(
+          leading: const Icon(Icons.person_search),
+          title: Text(
+            query.isEmpty
+                ? 'No members seen on this phone yet.'
+                : 'No members match "$_memberQuery".',
+          ),
+          subtitle: const Text(
+            'Members appear here once this phone has seen them '
+            'in the group.',
+          ),
+        ),
       if (filtered.length > visible.length)
         ListTile(
           title: Text(
@@ -1261,21 +1398,25 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
     return ListView(
       padding: EdgeInsets.zero,
       children: [
+        if (!_canParticipate || data.isFull) _statusBanner(data),
         ListTile(
           leading: const Icon(Icons.edit),
-          title: const Text('Edit group name'),
+          title: Text(state.strings.editGroupName),
           subtitle: Text(chat.title),
+          enabled: _canParticipate,
           onTap: () => _editName(data),
         ),
         ListTile(
           leading: const Icon(Icons.photo_camera),
           title: const Text('Edit group photo'),
+          enabled: _canParticipate,
           onTap: () => _editPhoto(data),
         ),
         ListTile(
           leading: const Icon(Icons.description),
-          title: const Text('Edit group description'),
+          title: Text(state.strings.editGroupDescription),
           subtitle: Text(data.description?.text ?? 'Add group description'),
+          enabled: _canParticipate,
           onTap: () => _editDescription(data),
         ),
         const Divider(),
@@ -1309,6 +1450,102 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           onTap: () => _showQr(data),
         ),
         const Divider(),
+        SwitchListTile(
+          secondary: const Icon(Icons.notifications),
+          title: Text(state.strings.notifications),
+          subtitle: Text(
+            !chat.muted
+                ? 'On for this group'
+                : _muteUntilMs != null
+                ? 'Muted until '
+                      '${state.strings.timeLabel(DateTime.fromMillisecondsSinceEpoch(_muteUntilMs!))}'
+                : 'Muted — no alerts for this group',
+          ),
+          value: !chat.muted,
+          onChanged: (value) => unawaited(
+            _guard(
+              () => state.setChatMuted(chat, !value),
+              value
+                  ? 'Notifications on for this group.'
+                  : 'Notifications muted for this group.',
+            ),
+          ),
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.photo_library),
+          title: Text(state.strings.mediaVisibility),
+          subtitle: Text(
+            '${switch (chat.mediaVisibility) {
+              'show' => 'New photos/videos also save to this '
+                  "phone's gallery (X Group album)",
+              'hide' => 'New media stays only inside X Group',
+              _ => state.deviceFirst.saveToGallery ? 'App default: save to gallery' : 'App default: keep only in X Group',
+            }}. View-once, disappearing and locked-chat '
+            'media never reach the gallery.',
+          ),
+          value: switch (chat.mediaVisibility) {
+            'show' => true,
+            'hide' => false,
+            _ => state.deviceFirst.saveToGallery,
+          },
+          onChanged: (value) => unawaited(
+            _guard(
+              () => state.setMediaVisibility(chat, value ? 'show' : 'hide'),
+              value
+                  ? 'New media will show in your gallery.'
+                  : 'New media will stay only in X Group.',
+            ),
+          ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.lock),
+          title: Text(state.strings.encryption),
+          subtitle: Text(
+            data.meta['e2ee'] == true
+                ? 'End-to-end encrypted — tap to verify'
+                : 'Not end-to-end encrypted yet — tap for details',
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _encryptionDialog(data),
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.lock_person_outlined),
+          title: Text(state.strings.chatLock),
+          subtitle: Text(
+            chat.lockedChat
+                ? 'Hidden behind your PIN in Locked chats'
+                : state.appLock.hasPin
+                ? 'Hide this group behind your PIN'
+                : 'Set an app PIN first (Settings > Privacy)',
+          ),
+          value: chat.lockedChat,
+          onChanged: (value) => unawaited(
+            _guard(
+              () => state.setChatLocked(chat, value),
+              value
+                  ? 'Group locked — find it in Locked chats.'
+                  : 'Group unlocked.',
+            ),
+          ),
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.translate),
+          title: Text(state.strings.translateMessages),
+          subtitle: const Text(
+            'Show Hindi/English translation under incoming '
+            'messages, translated on this phone only',
+          ),
+          value: _translateOn,
+          onChanged: (value) => unawaited(
+            _guard(
+              () => state.setChatTranslate(chat, value),
+              value
+                  ? 'Translation on for this group.'
+                  : 'Translation off for this group.',
+            ),
+          ),
+        ),
+        const Divider(),
         const ListTile(
           title: Text(
             'Group permissions',
@@ -1339,13 +1576,14 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         ),
         SwitchListTile(
           secondary: const Icon(Icons.campaign),
-          title: const Text('Announcement only'),
+          title: Text(state.strings.restrictedChat),
           subtitle: Text(
             data.can(GroupPerm.manageGroup)
-                ? 'Only owner, co-admins and moderators can send. '
-                      'Members can still read everything.'
-                : 'Only admins with group-settings permission can '
-                      'change this.',
+                ? 'Announcement only: only owner, co-admins and '
+                      'moderators can send. Members can still '
+                      'read everything.'
+                : 'Announcement only. Only admins with '
+                      'group-settings permission can change this.',
           ),
           value: data.safety.announcementOnly,
           onChanged: data.can(GroupPerm.manageGroup)
@@ -1353,8 +1591,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                   _guard(
                     () => state.groups.setAnnouncementOnly(roomId, value),
                     value
-                        ? 'Announcement only — admins/moderators can send.'
-                        : 'Everyone can send.',
+                        ? 'Restricted chat on — only admins/'
+                              'moderators can send.'
+                        : 'Restricted chat off — everyone can send.',
                   ),
                 )
               : null,
@@ -1452,7 +1691,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         const Divider(),
         SwitchListTile(
           secondary: const Icon(Icons.star),
-          title: const Text('Add to Favorites'),
+          title: Text(state.strings.addToFavorites),
+          subtitle: const Text('Shows under the Favorites filter on Home'),
           value: chat.favorite,
           onChanged: (value) => unawaited(
             _guard(
@@ -1462,28 +1702,41 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           ),
         ),
         ListTile(
-          leading: const Icon(Icons.list),
-          title: const Text('Add to list'),
-          subtitle: const Text('Lists are not in this build yet.'),
-          onTap: () => _snack('Lists are not in this build yet.'),
+          leading: const Icon(Icons.playlist_add),
+          title: Text(state.strings.addToList),
+          subtitle: Text(
+            chat.folder == null
+                ? 'File this group under a Home list'
+                : 'In list: ${chat.folder}',
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => unawaited(_listsSheet(data)),
+        ),
+        ListTile(
+          leading: const Icon(Icons.group_add_outlined),
+          title: Text(state.strings.createSimilarGroup),
+          subtitle: const Text(
+            'New group with the same name, photo and description',
+          ),
+          onTap: () => unawaited(_createSimilar(data)),
         ),
         ListTile(
           leading: const Icon(Icons.ios_share),
-          title: const Text('Export chat'),
+          title: Text(state.strings.exportChat),
           subtitle: const Text('Share a text copy of this chat'),
           onTap: () => unawaited(_exportChat(data)),
         ),
         const Divider(),
         ListTile(
           leading: Icon(Icons.delete_sweep, color: red),
-          title: Text('Clear chat', style: TextStyle(color: red)),
+          title: Text(state.strings.clearChat, style: TextStyle(color: red)),
           subtitle: const Text('Deletes messages on this phone only'),
           onTap: () => _confirmClear(data),
         ),
         if (!chat.left)
           ListTile(
             leading: Icon(Icons.exit_to_app, color: red),
-            title: Text('Leave group', style: TextStyle(color: red)),
+            title: Text(state.strings.leaveGroup, style: TextStyle(color: red)),
             onTap: () => _confirmLeave(data),
           )
         else
@@ -1508,7 +1761,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           ),
         ListTile(
           leading: Icon(Icons.report, color: red),
-          title: Text('Report group', style: TextStyle(color: red)),
+          title: Text(state.strings.reportGroup, style: TextStyle(color: red)),
           onTap: () => _reportDialog(data),
         ),
         const SizedBox(height: 16),
@@ -1997,18 +2250,298 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   }
 
   Future<void> _exportChat(GroupInfoData data) async {
-    final messages = await state.db.messages(roomId, limit: 500);
-    final buffer = StringBuffer('${data.chat.title} — X Group export\n');
-    for (final message in messages) {
-      final when = DateTime.fromMillisecondsSinceEpoch(message.createdAt);
-      buffer.writeln(
-        '[${when.day}/${when.month}/${when.year} '
-        '${when.hour}:${when.minute.toString().padLeft(2, '0')}] '
-        '${message.sender}: '
-        '${message.deleted ? 'This message was deleted' : message.body}',
-      );
+    try {
+      final messages = await state.db.messages(roomId, limit: 2000);
+      if (messages.isEmpty) {
+        _snack('Nothing to export yet — this group has no messages.');
+        return;
+      }
+      final buffer = StringBuffer('${data.chat.title} — X Group export\n');
+      if (messages.length >= 2000) {
+        buffer.writeln('(most recent 2,000 messages)');
+      }
+      for (final message in messages) {
+        final when = DateTime.fromMillisecondsSinceEpoch(message.createdAt);
+        final body = message.deleted
+            ? 'This message was deleted'
+            : message.body.isNotEmpty
+            ? message.body
+            : message.hasMedia
+            ? '[${message.mediaName ?? 'media'}]'
+            : '';
+        buffer.writeln(
+          '[${when.day}/${when.month}/${when.year} '
+          '${when.hour}:${when.minute.toString().padLeft(2, '0')}] '
+          '${message.sender}: $body',
+        );
+      }
+      await SharePlus.instance.share(ShareParams(text: buffer.toString()));
+    } catch (_) {
+      _snack('Export failed. Try again.');
     }
-    await SharePlus.instance.share(ShareParams(text: buffer.toString()));
+  }
+
+  Widget _statusBanner(GroupInfoData data) {
+    final text = !_canParticipate
+        ? _notParticipatingReason
+        : 'This group is full at 5,000 members — the invite '
+              'link will not admit anyone new until someone '
+              'leaves. Existing members keep full access.';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Card(
+        child: ListTile(
+          leading: const Icon(Icons.info_outline),
+          title: Text(text),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _overflow(GroupInfoData data, String choice) async {
+    switch (choice) {
+      case 'add':
+        if (_requireParticipate() && !data.isFull) {
+          await _addMembersSheet(data);
+        } else if (data.isFull) {
+          _snack('This group is full at 5,000 members.');
+        }
+      case 'name':
+        if (_requireParticipate()) await _editName(data);
+      case 'description':
+        if (_requireParticipate()) await _editDescription(data);
+      case 'similar':
+        await _createSimilar(data);
+      case 'export':
+        await _exportChat(data);
+    }
+  }
+
+  /// Add to list: Favorites + custom Home lists (folders).
+  /// One custom list at a time — that is the real Home model;
+  /// the sheet says so instead of faking multi-list membership.
+  Future<void> _listsSheet(GroupInfoData data) async {
+    final chat = data.chat;
+    final folders = chatFolders(state.chats);
+    final controller = TextEditingController();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  title: Text(state.strings.addToList),
+                  subtitle: const Text(
+                    'Lists filter your Home chats on this phone. '
+                    'A chat sits in one custom list at a time.',
+                  ),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.star),
+                  title: Text(state.strings.favorites),
+                  trailing: chat.favorite ? const Icon(Icons.check) : null,
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    unawaited(
+                      _guard(
+                        () => state.setChatFavorite(chat, !chat.favorite),
+                        chat.favorite
+                            ? 'Removed from Favorites.'
+                            : 'Added to Favorites.',
+                      ),
+                    );
+                  },
+                ),
+                if (folders.isEmpty)
+                  const ListTile(
+                    leading: Icon(Icons.playlist_add),
+                    title: Text('No lists yet'),
+                    subtitle: Text('Create your first list below.'),
+                  ),
+                for (final folder in folders)
+                  ListTile(
+                    leading: const Icon(Icons.folder_outlined),
+                    title: Text(folder),
+                    trailing: chat.folder == folder
+                        ? const Icon(Icons.check)
+                        : null,
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      unawaited(
+                        _guard(
+                          () => state.setChatFolder(chat, folder),
+                          'Added to list "$folder".',
+                        ),
+                      );
+                    },
+                  ),
+                if (chat.folder != null)
+                  ListTile(
+                    leading: const Icon(Icons.folder_off_outlined),
+                    title: Text(state.strings.removeFromFolder),
+                    onTap: () {
+                      Navigator.pop(sheetContext);
+                      unawaited(
+                        _guard(
+                          () => state.setChatFolder(chat, null),
+                          'Removed from list "${chat.folder}".',
+                        ),
+                      );
+                    },
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: controller,
+                          maxLength: 40,
+                          decoration: InputDecoration(
+                            hintText: state.strings.newFolderHint,
+                            isDense: true,
+                            counterText: '',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: () {
+                          final name = controller.text.trim();
+                          if (name.isEmpty) return;
+                          Navigator.pop(sheetContext);
+                          unawaited(
+                            _guard(
+                              () => state.setChatFolder(chat, name),
+                              'Added to list "$name".',
+                            ),
+                          );
+                        },
+                        child: Text(state.strings.create),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _encryptionDialog(GroupInfoData data) {
+    final e2ee = data.meta['e2ee'] == true;
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(state.strings.encryption),
+        content: Text(
+          e2ee
+              ? 'Messages in this group are end-to-end '
+                    'encrypted (Signal sender keys): only '
+                    'members\' phones can read them. A locked '
+                    'message is waiting for its sender\'s key. '
+                    'Group name, photo and member activity are '
+                    'not encrypted. There is no single safety '
+                    'number for a group — verify a person in '
+                    'your 1-to-1 chat with them.'
+              : 'This group is not flagged end-to-end '
+                    'encrypted yet, so messages sent here may '
+                    'not be encrypted. Locked messages were '
+                    'encrypted by their sender and wait for '
+                    'that sender\'s key. Group name, photo and '
+                    'member activity are never encrypted.',
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(state.strings.close),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Create similar group: a fresh group (you are owner) with
+  /// the same name/photo/description. Members are NOT copied
+  /// or added silently — share the new invite link to bring
+  /// people over, exactly like any new group.
+  Future<void> _createSimilar(GroupInfoData data) async {
+    final controller = TextEditingController(text: data.chat.title);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(state.strings.createSimilarGroup),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: controller,
+              autofocus: true,
+              maxLength: GroupMetaProtocol.maxNameLength,
+              decoration: InputDecoration(labelText: state.strings.groupName),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Same photo and description are copied. Members '
+              'are not added — share the new invite link so '
+              'people join themselves.',
+              style: TextStyle(fontSize: 12.5),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text(state.strings.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, controller.text),
+            child: Text(state.strings.create),
+          ),
+        ],
+      ),
+    );
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    try {
+      final created = await state.createGroup(name);
+      final description = data.description?.text.trim() ?? '';
+      if (description.isNotEmpty) {
+        await state.groups.setDescription(created.id, description);
+      }
+      final logo = data.chat.logo;
+      if (logo != null && logo.isNotEmpty) {
+        await state.setGroupLogo(created, logo);
+      }
+      // createGroup's unawaited publishMeta can land after the
+      // description copy and wipe it (meta read-modify-write
+      // race); verify and re-apply once.
+      if (description.isNotEmpty) {
+        final check = await state.groups.load(created.id);
+        if (check.description?.text != description) {
+          await state.groups.setDescription(created.id, description);
+        }
+      }
+      if (!mounted) return;
+      _snack('Similar group created — share its invite link.');
+      await openChat(context, state, created);
+      await _load();
+    } on StateError catch (e) {
+      _snack(e.message);
+    } on ArgumentError catch (e) {
+      _snack('${e.message}');
+    } catch (_) {
+      _snack('Could not create the group. Try again.');
+    }
   }
 
   Future<void> _confirmClear(GroupInfoData data) async {
@@ -2118,8 +2651,9 @@ class _TabBarDelegate extends SliverPersistentHeaderDelegate {
       oldDelegate.tabBar != tabBar;
 }
 
-/// Media tab: gallery grid, storage, notifications, media
-/// visibility, encryption info, disappearing timer.
+/// Media tab: gallery grid, storage, auto-download,
+/// disappearing timer. (Notifications, media visibility and
+/// encryption live in Settings.)
 class _MediaTab extends StatefulWidget {
   const _MediaTab({
     required this.state,
@@ -2139,6 +2673,7 @@ class _MediaTab extends StatefulWidget {
 class _MediaTabState extends State<_MediaTab> {
   List<Message> _media = const [];
   int _mediaBytes = 0;
+  bool _loading = true;
 
   @override
   void initState() {
@@ -2165,6 +2700,7 @@ class _MediaTabState extends State<_MediaTab> {
       setState(() {
         _media = media;
         _mediaBytes = bytes ?? 0;
+        _loading = false;
       });
     }
   }
@@ -2177,7 +2713,12 @@ class _MediaTabState extends State<_MediaTab> {
     return ListView(
       padding: EdgeInsets.zero,
       children: [
-        if (images.isEmpty)
+        if (_loading)
+          Padding(
+            padding: const EdgeInsets.all(24),
+            child: Center(child: Text(widget.state.strings.loading)),
+          )
+        else if (images.isEmpty)
           const Padding(
             padding: EdgeInsets.all(24),
             child: Center(child: Text('No photos shared yet.')),
@@ -2252,26 +2793,6 @@ class _MediaTabState extends State<_MediaTab> {
             child: const Text('Clear'),
           ),
         ),
-        SwitchListTile(
-          secondary: const Icon(Icons.notifications),
-          title: const Text('Notifications'),
-          subtitle: Text(chat.muted ? 'Muted' : 'On for this group'),
-          value: !chat.muted,
-          onChanged: (value) async {
-            await widget.state.setChatMuted(chat, !value);
-            await widget.onChanged();
-          },
-        ),
-        ListTile(
-          leading: const Icon(Icons.photo_library),
-          title: const Text('Media visibility'),
-          subtitle: Text(switch (chat.mediaVisibility) {
-            'show' => 'Show new media in this phone\'s gallery',
-            'hide' => 'Keep new media only inside X Group',
-            _ => 'Use the app default',
-          }),
-          onTap: () => _mediaVisibilitySheet(chat),
-        ),
         ListTile(
           leading: const Icon(Icons.download_outlined),
           title: const Text('Auto-download media'),
@@ -2310,20 +2831,6 @@ class _MediaTabState extends State<_MediaTab> {
           },
         ),
         ListTile(
-          leading: const Icon(Icons.lock),
-          title: const Text('Encryption'),
-          subtitle: Text(
-            data.meta['e2ee'] == true
-                ? 'This group uses end-to-end encryption in the '
-                      'web app. This build cannot decrypt those '
-                      'messages yet — they show as locked, and '
-                      'messages you send here are not encrypted.'
-                : 'Group encryption is not in this build yet — '
-                      'messages you send here are not encrypted. '
-                      'Locked messages were encrypted by the sender.',
-          ),
-        ),
-        ListTile(
           leading: const Icon(Icons.timer),
           title: const Text('Disappearing messages'),
           subtitle: Text(
@@ -2337,43 +2844,6 @@ class _MediaTabState extends State<_MediaTab> {
         ),
       ],
     );
-  }
-
-  Future<void> _mediaVisibilitySheet(Chat chat) async {
-    final choice = await showModalBottomSheet<String>(
-      context: context,
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final (value, label) in [
-              ('default', 'Use app default'),
-              ('show', 'Show in gallery'),
-              ('hide', 'Keep only in X Group'),
-            ])
-              ListTile(
-                title: Text(label),
-                trailing: chat.mediaVisibility == value
-                    ? const Icon(Icons.check)
-                    : null,
-                onTap: () => Navigator.pop(context, value),
-              ),
-            const Padding(
-              padding: EdgeInsets.all(16),
-              child: Text(
-                'This build keeps media inside the app either '
-                'way; the choice is saved for when gallery '
-                'saving lands.',
-                style: TextStyle(fontSize: 12),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (choice == null) return;
-    await widget.state.setMediaVisibility(chat, choice);
-    await widget.onChanged();
   }
 
   Future<void> _disappearSheet(GroupInfoData data) async {

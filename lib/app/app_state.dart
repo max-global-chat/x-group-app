@@ -2200,6 +2200,17 @@ class AppState extends ChangeNotifier {
   TranslationResult translateMessage(String text) =>
       OnDeviceTranslator.translate(text);
 
+  /// Per-chat auto-translate (this device only, Group info >
+  /// Settings). When on, incoming text bubbles show the
+  /// on-device translation under the original.
+  Future<bool> chatTranslateEnabled(String chatId) async =>
+      (await db.setting('translate_chat:$chatId')) == '1';
+
+  Future<void> setChatTranslate(Chat chat, bool enabled) async {
+    await db.setSetting('translate_chat:${chat.id}', enabled ? '1' : null);
+    notifyListeners();
+  }
+
   Future<void> setEnterSend(bool v) async {
     enterSend = v;
     await db.setSetting('enter_send', v ? '1' : '0');

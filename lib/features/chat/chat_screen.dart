@@ -59,6 +59,7 @@ class _ChatScreenState extends State<ChatScreen> {
   int _memberCount = 0;
   int _pendingCount = 0;
   bool _iAmAdmin = false;
+  bool _translateChat = false;
   final _recorder = VoiceRecorder();
   final _player = VoicePlayer();
   Timer? _recordTimer;
@@ -186,6 +187,9 @@ class _ChatScreenState extends State<ChatScreen> {
         return byTs != 0 ? byTs : a.id.compareTo(b.id);
       });
     final pending = await widget.state.pendingForChat(widget.chat.id);
+    final translateChat = await widget.state.chatTranslateEnabled(
+      widget.chat.id,
+    );
     final scheduled = await widget.state.scheduledFor(widget.chat.id);
     final reactions = await widget.state.reactions(widget.chat.id);
     final pinned = await widget.state.pinned(widget.chat.id);
@@ -216,6 +220,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _eventRsvps = eventRsvps;
       _memberCount = memberCount;
       _iAmAdmin = iAmAdmin;
+      _translateChat = translateChat;
     });
     final focusId = widget.focusMessageId;
     if (focusId != null && !_focusDone) {
@@ -647,9 +652,37 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     final segments = parseSpoilers(m.body);
     if (segments.every((seg) => !seg.spoiler)) {
-      return Text(
+      final original = Text(
         m.body,
         style: m.locked ? const TextStyle(fontStyle: FontStyle.italic) : null,
+      );
+      // Group-info Translate toggle: incoming text shows the
+      // on-device translation under the original (never sent
+      // anywhere). Spoiler/checklist bodies are left alone.
+      if (!_translateChat || m.mine || m.locked || m.body.trim().isEmpty) {
+        return original;
+      }
+      final result = widget.state.translateMessage(m.body);
+      if (result.text.trim() == m.body.trim() || result.coverage == 0) {
+        return original;
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          original,
+          const SizedBox(height: 4),
+          Text(
+            result.text,
+            style: const TextStyle(fontStyle: FontStyle.italic, fontSize: 13),
+          ),
+          Text(
+            result.fromHindi
+                ? 'Hindi → English · on-device'
+                : 'English → Hindi · on-device',
+            style: const TextStyle(fontSize: 10.5),
+          ),
+        ],
       );
     }
     return Wrap(
