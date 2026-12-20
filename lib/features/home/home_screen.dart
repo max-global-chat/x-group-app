@@ -226,302 +226,311 @@ class _HomeScreenState extends State<HomeScreen> {
       ChatFilter.favorites: strings.favorites,
       ChatFilter.archived: strings.archived,
     };
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
-          child: InkWell(
-            key: const ValueKey('home-search'),
-            borderRadius: BorderRadius.circular(24),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => SearchScreen(state: state),
-              ),
-            ),
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 42),
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              decoration: BoxDecoration(
-                color: Theme.of(context).brightness == Brightness.dark
-                    ? const Color(0xFF1F2C34)
-                    : const Color(0xFFF0F2F5),
-                borderRadius: BorderRadius.circular(24),
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.search, size: 20),
-                  const SizedBox(width: 12),
-                  Flexible(
-                    child: Text(
-                      strings.searchChats,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        if (state.showIdentityBanner)
-          MaterialBanner(
-            content: const Text(
-              'Set up your ID so friends can find you by '
-              '@username or code.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => SetupIdScreen(
-                      state: state,
-                      onDone: () => Navigator.of(context).pop(),
-                    ),
-                  ),
-                ),
-                child: const Text('Set up ID'),
-              ),
-            ],
-          ),
-        if (state.notificationsDenied)
-          MaterialBanner(
-            content: const Text(
-              'Notifications are off — messages only alert you '
-              'when you open the app.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => state.permissions.openSettings(),
-                child: const Text('Allow'),
-              ),
-            ],
-          ),
-        ListTile(
-          dense: true,
-          leading: const CircleAvatar(
-            radius: 20,
-            child: Icon(Icons.add_circle_outline, size: 20),
-          ),
-          title: Text(strings.status),
-          subtitle: Text(strings.statusSubtitle),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute<void>(builder: (_) => StatusScreen(state: state)),
-          ),
-        ),
-        if (state.lockedChats.isNotEmpty)
-          ListTile(
-            dense: true,
-            leading: const Icon(Icons.lock),
-            title: Text(strings.lockedChats),
-            trailing: Badge(label: Text('${state.lockedChats.length}')),
-            onTap: () => openLockedChats(context, state, widget.onOpenChat),
-          ),
-        SizedBox(
-          height: 56,
-          child: ListView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+    final largeText = MediaQuery.textScalerOf(context).scale(1) > 1.15;
+    // One chat row, shared by the fixed/variable-extent slivers.
+    Widget chatTile(BuildContext context, int i) {
+      final chat = chats[i];
+      return Semantics(
+        button: true,
+        excludeSemantics: true,
+        onTap: () => widget.onOpenChat(chat),
+        onLongPress: () => _chatMenu(chat),
+        label: [
+          chat.title,
+          if (chat.left)
+            strings.youLeftGroup
+          else if (chat.lastMessage.isNotEmpty)
+            chat.lastMessage,
+          if (chat.unread > 0) strings.unreadLabel(chat.unread),
+          if (chat.pinnedChat) strings.pin,
+          if (chat.muted) strings.mute,
+          if (chat.favorite) strings.favorite,
+          _timeLabel(strings, chat.lastAt),
+        ].where((e) => e.isNotEmpty).join(', '),
+        child: ListTile(
+          minTileHeight: 72,
+          leading: Stack(
             children: [
-              for (final f in ChatFilter.values)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(labels[f]!),
-                    selected: folder == null && _filter == f,
-                    onSelected: (_) => setState(() {
-                      _filter = f;
-                      _folder = null;
-                    }),
-                  ),
-                ),
-              for (final name in folders)
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    avatar: const Icon(Icons.folder, size: 16),
-                    label: Text(name),
-                    selected: folder == name,
-                    onSelected: (_) => setState(() => _folder = name),
+              chat.kind == ChatKind.saved
+                  ? CircleAvatar(
+                      radius: 26,
+                      backgroundColor: Theme.of(
+                        context,
+                      ).colorScheme.primaryContainer,
+                      child: const Icon(Icons.bookmark),
+                    )
+                  : GroupAvatar(name: chat.title, logo: chat.logo, radius: 26),
+              if (state.chatOnline(chat))
+                Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: Container(
+                    width: 14,
+                    height: 14,
+                    decoration: BoxDecoration(
+                      color: Colors.green,
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: Theme.of(context).scaffoldBackgroundColor,
+                        width: 2,
+                      ),
+                    ),
                   ),
                 ),
             ],
           ),
-        ),
-        Expanded(
-          child: chats.isEmpty
-              ? Center(
-                  child: Text(
-                    state.chats.isEmpty
-                        ? strings.noChats
-                        : folder != null
-                        ? strings.noChatsInFolder(folder)
-                        : _filter == ChatFilter.archived
-                        ? strings.noArchivedChats
-                        : strings.nothingHereYet,
+          title: Row(
+            children: [
+              Flexible(
+                child: Text(
+                  chat.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 16.5,
+                    fontWeight: chat.unread > 0
+                        ? FontWeight.w700
+                        : FontWeight.w600,
                   ),
-                )
-              : ListView.builder(
-                  // Fixed extent only at normal text size; large
-                  // text needs rows to grow instead of clipping.
-                  itemExtent: MediaQuery.textScalerOf(context).scale(1) > 1.15
-                      ? null
-                      : 72,
-                  cacheExtent: state.lowRamMode ? 240 : 720,
-                  itemCount: chats.length,
-                  itemBuilder: (context, i) {
-                    final chat = chats[i];
-                    return Semantics(
-                      button: true,
-                      excludeSemantics: true,
-                      onTap: () => widget.onOpenChat(chat),
-                      onLongPress: () => _chatMenu(chat),
-                      label: [
-                        chat.title,
-                        if (chat.left)
-                          strings.youLeftGroup
-                        else if (chat.lastMessage.isNotEmpty)
-                          chat.lastMessage,
-                        if (chat.unread > 0) strings.unreadLabel(chat.unread),
-                        if (chat.pinnedChat) strings.pin,
-                        if (chat.muted) strings.mute,
-                        if (chat.favorite) strings.favorite,
-                        _timeLabel(strings, chat.lastAt),
-                      ].where((e) => e.isNotEmpty).join(', '),
-                      child: ListTile(
-                        minTileHeight: 72,
-                        leading: Stack(
-                          children: [
-                            chat.kind == ChatKind.saved
-                                ? CircleAvatar(
-                                    radius: 26,
-                                    backgroundColor: Theme.of(
-                                      context,
-                                    ).colorScheme.primaryContainer,
-                                    child: const Icon(Icons.bookmark),
-                                  )
-                                : GroupAvatar(
-                                    name: chat.title,
-                                    logo: chat.logo,
-                                    radius: 26,
-                                  ),
-                            if (state.chatOnline(chat))
-                              Positioned(
-                                right: 0,
-                                bottom: 0,
-                                child: Container(
-                                  width: 14,
-                                  height: 14,
-                                  decoration: BoxDecoration(
-                                    color: Colors.green,
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: Theme.of(
-                                        context,
-                                      ).scaffoldBackgroundColor,
-                                      width: 2,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                        title: Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                chat.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 16.5,
-                                  fontWeight: chat.unread > 0
-                                      ? FontWeight.w700
-                                      : FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            if (chat.kind == ChatKind.group &&
-                                state.presenceBadge(chat).online > 0) ...[
-                              const SizedBox(width: 6),
-                              Text(
-                                strings.onlineCount(
-                                  state.presenceBadge(chat).online,
-                                ),
-                                style: Theme.of(context).textTheme.bodySmall
-                                    ?.copyWith(color: XColors.buttonGreen),
-                              ),
-                            ],
-                          ],
-                        ),
-                        subtitle: Text(
-                          chat.left
-                              ? strings.youLeftGroup
-                              : chat.joinState == 'checking'
-                              ? 'Checking this group… messaging locked'
-                              : chat.joinState == 'waiting'
-                              ? strings.waitingApproval
-                              : chat.joinState == 'full'
-                              ? strings.groupFull
-                              : chat.lastMessage.isEmpty
-                              ? switch (chat.kind) {
-                                  ChatKind.group => strings.group,
-                                  ChatKind.dm =>
-                                    chat.username != null
-                                        ? '@${chat.username}'
-                                        : strings.directMessage,
-                                  ChatKind.saved => strings.savedNotes,
-                                }
-                              : state.chatOnline(chat) &&
-                                    chat.kind == ChatKind.dm
-                              ? '${strings.online} · ${chat.lastMessage}'
-                              : chat.lastMessage,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerRight,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              Text(
-                                _timeLabel(strings, chat.lastAt),
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: chat.unread > 0
-                                      ? FontWeight.w700
-                                      : FontWeight.w400,
-                                  color: chat.unread > 0
-                                      ? XColors.buttonGreen
-                                      : null,
-                                ),
-                              ),
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (chat.pinnedChat)
-                                    const Icon(Icons.push_pin, size: 14),
-                                  if (chat.favorite)
-                                    const Icon(Icons.star, size: 14),
-                                  if (chat.muted)
-                                    const Icon(Icons.volume_off, size: 14),
-                                  if (chat.unread > 0)
-                                    Badge(label: Text('${chat.unread}')),
-                                ],
-                              ),
-                            ],
+                ),
+              ),
+              if (chat.kind == ChatKind.group &&
+                  state.presenceBadge(chat).online > 0) ...[
+                const SizedBox(width: 6),
+                Text(
+                  strings.onlineCount(state.presenceBadge(chat).online),
+                  style: Theme.of(
+                    context,
+                  ).textTheme.bodySmall?.copyWith(color: XColors.buttonGreen),
+                ),
+              ],
+            ],
+          ),
+          subtitle: Text(
+            chat.left
+                ? strings.youLeftGroup
+                : chat.joinState == 'checking'
+                ? 'Checking this group… messaging locked'
+                : chat.joinState == 'waiting'
+                ? strings.waitingApproval
+                : chat.joinState == 'full'
+                ? strings.groupFull
+                : chat.lastMessage.isEmpty
+                ? switch (chat.kind) {
+                    ChatKind.group => strings.group,
+                    ChatKind.dm =>
+                      chat.username != null
+                          ? '@${chat.username}'
+                          : strings.directMessage,
+                    ChatKind.saved => strings.savedNotes,
+                  }
+                : state.chatOnline(chat) && chat.kind == ChatKind.dm
+                ? '${strings.online} · ${chat.lastMessage}'
+                : chat.lastMessage,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailing: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerRight,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  _timeLabel(strings, chat.lastAt),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: chat.unread > 0
+                        ? FontWeight.w700
+                        : FontWeight.w400,
+                    color: chat.unread > 0 ? XColors.buttonGreen : null,
+                  ),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (chat.pinnedChat) const Icon(Icons.push_pin, size: 14),
+                    if (chat.favorite) const Icon(Icons.star, size: 14),
+                    if (chat.muted) const Icon(Icons.volume_off, size: 14),
+                    if (chat.unread > 0) Badge(label: Text('${chat.unread}')),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          onTap: () => widget.onOpenChat(chat),
+          onLongPress: () => _chatMenu(chat),
+        ),
+      );
+    }
+
+    // One scroll surface for header + chats. At large text sizes
+    // (or with both banners showing) the header alone can exceed
+    // the screen; the old fixed Column overflowed by 230px at
+    // 320dp/textScale 2 and hid the chats. Now search, banners,
+    // status and chips scroll away and the chats follow.
+    return CustomScrollView(
+      cacheExtent: state.lowRamMode ? 240 : 720,
+      slivers: [
+        SliverToBoxAdapter(
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 6, 14, 2),
+                child: InkWell(
+                  key: const ValueKey('home-search'),
+                  borderRadius: BorderRadius.circular(24),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => SearchScreen(state: state),
+                    ),
+                  ),
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 42),
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).brightness == Brightness.dark
+                          ? const Color(0xFF1F2C34)
+                          : const Color(0xFFF0F2F5),
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.search, size: 20),
+                        const SizedBox(width: 12),
+                        Flexible(
+                          child: Text(
+                            strings.searchChats,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        onTap: () => widget.onOpenChat(chat),
-                        onLongPress: () => _chatMenu(chat),
-                      ),
-                    );
-                  },
+                      ],
+                    ),
+                  ),
                 ),
+              ),
+              if (state.showIdentityBanner)
+                MaterialBanner(
+                  content: const Text(
+                    'Set up your ID so friends can find you by '
+                    '@username or code.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => SetupIdScreen(
+                            state: state,
+                            onDone: () => Navigator.of(context).pop(),
+                          ),
+                        ),
+                      ),
+                      child: const Text('Set up ID'),
+                    ),
+                  ],
+                ),
+              if (state.notificationsDenied)
+                MaterialBanner(
+                  content: const Text(
+                    'Notifications are off — messages only alert you '
+                    'when you open the app.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => state.permissions.openSettings(),
+                      child: const Text('Allow'),
+                    ),
+                  ],
+                ),
+              ListTile(
+                dense: true,
+                leading: const CircleAvatar(
+                  radius: 20,
+                  child: Icon(Icons.add_circle_outline, size: 20),
+                ),
+                title: Text(strings.status),
+                subtitle: Text(strings.statusSubtitle),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => StatusScreen(state: state),
+                  ),
+                ),
+              ),
+              if (state.lockedChats.isNotEmpty)
+                ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.lock),
+                  title: Text(strings.lockedChats),
+                  trailing: Badge(label: Text('${state.lockedChats.length}')),
+                  onTap: () =>
+                      openLockedChats(context, state, widget.onOpenChat),
+                ),
+              // Intrinsic height (no fixed 56): chips grow with the
+              // user's text size instead of clipping/overflowing.
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                child: Row(
+                  children: [
+                    for (final f in ChatFilter.values)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(labels[f]!),
+                          selected: folder == null && _filter == f,
+                          onSelected: (_) => setState(() {
+                            _filter = f;
+                            _folder = null;
+                          }),
+                        ),
+                      ),
+                    for (final name in folders)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          avatar: const Icon(Icons.folder, size: 16),
+                          label: Text(name),
+                          selected: folder == name,
+                          onSelected: (_) => setState(() => _folder = name),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
+        if (chats.isEmpty)
+          SliverFillRemaining(
+            hasScrollBody: false,
+            child: Center(
+              child: Text(
+                state.chats.isEmpty
+                    ? strings.noChats
+                    : folder != null
+                    ? strings.noChatsInFolder(folder)
+                    : _filter == ChatFilter.archived
+                    ? strings.noArchivedChats
+                    : strings.nothingHereYet,
+              ),
+            ),
+          )
+        else if (largeText)
+          // Large text: rows grow instead of clipping.
+          SliverList.builder(itemCount: chats.length, itemBuilder: chatTile)
+        else
+          SliverFixedExtentList.builder(
+            itemExtent: 72,
+            itemCount: chats.length,
+            itemBuilder: chatTile,
+          ),
       ],
     );
   }

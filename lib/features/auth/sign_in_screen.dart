@@ -78,7 +78,7 @@ class _SignInScreenState extends State<SignInScreen> {
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() {});
-      if (!_lockout.isLocked() && _resend.canResend) _tick?.cancel();
+      if (!_lockout.isLocked() && _resend.canResend()) _tick?.cancel();
     });
   }
 
@@ -356,7 +356,7 @@ class _SignInScreenState extends State<SignInScreen> {
   }
 
   Future<void> _resendCode() async {
-    if (!_resend.canResend) return;
+    if (!_resend.canResend()) return;
     try {
       if (_mode == 'verify') {
         await widget.state.api.resendVerification(_email.text.trim());
@@ -656,9 +656,9 @@ class _SignInScreenState extends State<SignInScreen> {
           ],
           if (_mode == 'verify' || (_mode == 'forgot' && _forgotByEmail))
             TextButton(
-              onPressed: _resend.canResend && !_busy ? _resendCode : null,
+              onPressed: _resend.canResend() && !_busy ? _resendCode : null,
               child: Text(
-                _resend.canResend
+                _resend.canResend()
                     ? 'Resend code'
                     : 'Resend code in ${_resend.remaining()}s',
               ),

@@ -97,11 +97,17 @@ void main() {
 
     test('resend cooldown 60s + spam note', () {
       final cooldown = ResendCooldown();
+      // Fake time throughout: every read takes the same t0-based
+      // clock. (canResend used to read the wall clock, so this
+      // failed once real time passed t0 + 60s.)
       final t0 = DateTime(2026, 12, 20, 2);
+      expect(cooldown.canResend(t0), isTrue);
       cooldown.markSent(t0);
       expect(cooldown.remaining(t0), 60);
-      expect(cooldown.canResend, isFalse);
+      expect(cooldown.canResend(t0), isFalse);
+      expect(cooldown.canResend(t0.add(const Duration(seconds: 59))), isFalse);
       expect(cooldown.remaining(t0.add(const Duration(seconds: 61))), 0);
+      expect(cooldown.canResend(t0.add(const Duration(seconds: 61))), isTrue);
       expect(ResendCooldown.spamNote, contains('Spam'));
     });
 

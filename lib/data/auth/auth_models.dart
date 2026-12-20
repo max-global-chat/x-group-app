@@ -215,7 +215,10 @@ class ResendCooldown {
     return left < 0 ? 0 : left;
   }
 
-  bool get canResend => remaining() == 0;
+  /// Optional [now] like [remaining]/LockoutState.isLocked, so
+  /// tests can use fake time instead of the wall clock (a getter
+  /// reading DateTime.now() made the cooldown test a time bomb).
+  bool canResend([DateTime? now]) => remaining(now) == 0;
   static const spamNote =
       'No email yet? Wait a minute, then check Spam / Promotions. '
       'Codes expire in 15 minutes.';
