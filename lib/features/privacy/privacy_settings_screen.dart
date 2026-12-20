@@ -9,6 +9,7 @@ import '../../data/p6_settings.dart';
 import '../../data/privacy/app_lock_service.dart';
 import '../../data/privacy/privacy_models.dart';
 import '../../data/privacy/two_step_service.dart';
+import '../home/home_screen.dart' show openChat, openLockedChats;
 import 'lock_screen.dart';
 
 /// Privacy & security: app lock, locked chats, ghost mode,
@@ -576,6 +577,13 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
                   state.lockedChats.isEmpty
                       ? 'Long-press a chat to lock it here'
                       : '${state.lockedChats.length} locked',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                // Same PIN-gated folder as Home — never a dead tile.
+                onTap: () => openLockedChats(
+                  context,
+                  state,
+                  (chat) => openChat(context, state, chat),
                 ),
               ),
               const _Header('Two-step verification'),

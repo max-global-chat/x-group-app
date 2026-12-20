@@ -19,6 +19,7 @@ import '../privacy/privacy_settings_screen.dart';
 import 'p6_sections.dart';
 import '../help/help_screen.dart';
 import '../tools/tools_screen.dart';
+import '../updates/updates_screen.dart';
 import '../../core/theme.dart';
 import '../chat/chat_ui.dart';
 
@@ -136,31 +137,6 @@ class SettingsScreen extends StatelessWidget {
                 onTap: () => _regenCode(context),
               ),
               ListTile(
-                leading: const Icon(Icons.devices),
-                title: const Text('Account, devices & email'),
-                subtitle: const Text(
-                  'Active devices, change email, Google recovery, '
-                  'deactivate, delete (7-day grace)',
-                ),
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => AccountHubScreen(state: state),
-                  ),
-                ),
-              ),
-              ListTile(
-                leading: const Icon(Icons.qr_code),
-                title: const Text('Profile, bio & invite link'),
-                subtitle: const Text(
-                  'Photo/avatar, bio, x-group.is-a.dev/u/username QR',
-                ),
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => AccountHubScreen(state: state),
-                  ),
-                ),
-              ),
-              ListTile(
                 leading: const Icon(Icons.delete_outline),
                 title: const Text('Delete account'),
                 subtitle: const Text(
@@ -176,6 +152,17 @@ class SettingsScreen extends StatelessWidget {
             _AppearanceSection(state: state),
             _PermissionsSection(state: state),
             _StorageSection(state: state),
+            ListTile(
+              leading: const Icon(Icons.donut_large_outlined),
+              title: Text(state.strings.updates),
+              subtitle: const Text('Status, channels you follow and events.'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => UpdatesScreen(state: state),
+                ),
+              ),
+            ),
             ListTile(
               leading: const Icon(Icons.explore),
               title: const Text('Explore groups'),

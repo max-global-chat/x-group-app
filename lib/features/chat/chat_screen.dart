@@ -26,6 +26,7 @@ import 'chat_gallery_screen.dart';
 import 'attach_cards.dart';
 import '../privacy/report_dialog.dart';
 import '../../data/privacy/app_lock_service.dart';
+import '../../data/account/account_prefs.dart' show ScamAlertPolicy;
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({
@@ -70,6 +71,8 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _initialLoaded = false;
   bool _viewOnceNext = false;
   bool _loadFailed = false;
+  bool _identityChanged = false;
+  bool _scamDismissed = false;
   String? _highlightId;
   bool _focusDone = false;
   final _focusKey = GlobalKey();
@@ -191,6 +194,9 @@ class _ChatScreenState extends State<ChatScreen> {
       widget.chat.id,
     );
     final scheduled = await widget.state.scheduledFor(widget.chat.id);
+    final identityChanged = widget.chat.kind == ChatKind.dm
+        ? await widget.state.identityChangedFor(widget.chat)
+        : false;
     final reactions = await widget.state.reactions(widget.chat.id);
     final pinned = await widget.state.pinned(widget.chat.id);
     // One query for all polls (was N+1 per poll per load).
@@ -221,6 +227,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _memberCount = memberCount;
       _iAmAdmin = iAmAdmin;
       _translateChat = translateChat;
+      _identityChanged = identityChanged;
     });
     final focusId = widget.focusMessageId;
     if (focusId != null && !_focusDone) {
@@ -2646,6 +2653,40 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  /// In-thread scam warnings (DM only, Settings > Account >
+  /// Scam alerts). Warn-only, computed on-device from loaded
+  /// incoming text; locked/deleted/view-once bodies excluded.
+  /// First-contact link check only when the full history is
+  /// loaded (no older page), so it never mislabels.
+  List<String> _scamWarnings() {
+    if (_chat.kind != ChatKind.dm) return const [];
+    final policy = ScamAlertPolicy(
+      enabled: widget.state.accountPrefs.scamAlerts,
+    );
+    final incoming = _messages
+        .where((m) => !m.mine && !m.deleted && !m.locked && m.body.isNotEmpty)
+        .toList();
+    if (incoming.isEmpty && !_identityChanged) return const [];
+    final warnings = <String>{
+      ...policy.warnings(
+        firstContact: !_hasMore && incoming.length == 1,
+        identityChanged: _identityChanged,
+        body: incoming.isEmpty ? '' : incoming.last.body,
+      ),
+      // Earliest message: only its first-contact link warning,
+      // never stale code/money warnings from old messages.
+      if (!_hasMore && incoming.length > 1)
+        ...policy
+            .warnings(
+              firstContact: true,
+              identityChanged: false,
+              body: incoming.first.body,
+            )
+            .where((w) => w.startsWith('First message')),
+    };
+    return warnings.toList(growable: false);
+  }
+
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -2858,6 +2899,17 @@ class _ChatScreenState extends State<ChatScreen> {
               )
             else
               ChatPill(icon: Icons.lock, label: strings.e2eePill),
+            if (!_scamDismissed && _scamWarnings().isNotEmpty)
+              MaterialBanner(
+                leading: const Icon(Icons.warning_amber, color: Colors.orange),
+                content: Text('Scam alert: ${_scamWarnings().join(' ')}'),
+                actions: [
+                  TextButton(
+                    onPressed: () => setState(() => _scamDismissed = true),
+                    child: Text(strings.dismiss),
+                  ),
+                ],
+              ),
             if (_pinned.isNotEmpty)
               Container(
                 width: double.infinity,
