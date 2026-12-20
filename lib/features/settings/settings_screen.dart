@@ -18,6 +18,7 @@ import '../group/group_avatar.dart';
 import '../privacy/privacy_settings_screen.dart';
 import 'p6_sections.dart';
 import '../help/help_screen.dart';
+import '../tools/tools_screen.dart';
 import '../../core/theme.dart';
 import '../chat/chat_ui.dart';
 
@@ -189,6 +190,19 @@ class SettingsScreen extends StatelessWidget {
               ),
             ),
             ListTile(
+              leading: const Icon(Icons.storefront_outlined),
+              title: const Text('Business & creator tools'),
+              subtitle: const Text(
+                'Profile, hours, catalog, quick replies, lists, '
+                'manual orders. No online payments.',
+              ),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ToolsScreen(state: state),
+                ),
+              ),
+            ),
+            ListTile(
               leading: const Icon(Icons.admin_panel_settings),
               title: const Text('Owner dashboard'),
               subtitle: const Text(
@@ -215,7 +229,7 @@ class SettingsScreen extends StatelessWidget {
               leading: const Icon(Icons.help_outline),
               title: Text(state.strings.helpFeedback),
               subtitle: const Text(
-                'Searchable FAQ and bug reports with ticket numbers.',
+                'FAQ, feedback, reports, privacy, terms and app info.',
               ),
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute(builder: (_) => HelpScreen(state: state)),
