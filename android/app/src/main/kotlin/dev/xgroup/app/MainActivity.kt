@@ -1,6 +1,8 @@
 package dev.xgroup.app
 
+import android.app.KeyguardManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Environment
@@ -116,6 +118,33 @@ class MainActivity : FlutterFragmentActivity() {
                     result.error("gallery_failed", e.message, null)
                 }
             }
+        // Passkey capability probe (phase 6): reports only what
+        // this phone can do. Credential Manager passkeys need
+        // Android 14 (API 34)+ and a secure screen lock. No
+        // credential is created here — enrolment also needs the
+        // WebAuthn server module, which Dart probes separately
+        // and reports honestly as pending until it deploys.
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "dev.xgroup.app/passkeys"
+        ).setMethodCallHandler { call, result ->
+            if (call.method != "capability") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            val keyguard = getSystemService(Context.KEYGUARD_SERVICE)
+                as? KeyguardManager
+            result.success(
+                mapOf(
+                    "platform" to "android",
+                    "osVersion" to Build.VERSION.RELEASE,
+                    "sdkInt" to Build.VERSION.SDK_INT,
+                    "credentialManager" to
+                        (Build.VERSION.SDK_INT >= 34),
+                    "secureLock" to (keyguard?.isDeviceSecure == true)
+                )
+            )
+        }
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "xgroup/secure_window"

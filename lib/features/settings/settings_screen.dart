@@ -11,8 +11,7 @@ import '../explore/explore_screen.dart';
 import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/permission_service.dart';
-import '../auth/account_screen.dart';
-import '../auth/onboarding_screen.dart';
+import '../account/account_hub_screen.dart';
 import '../auth/sign_in_screen.dart';
 import '../group/avatar_crop.dart';
 import '../group/group_avatar.dart';
@@ -91,6 +90,21 @@ class SettingsScreen extends StatelessWidget {
                 }
               },
             ),
+            ListTile(
+              leading: const Icon(Icons.manage_accounts_outlined),
+              title: const Text('Account'),
+              subtitle: const Text(
+                'Profile QR & @username, linked devices, '
+                'passkeys, password & email, two-step, security '
+                'alerts, business/creator, info export',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => AccountHubScreen(state: state),
+                ),
+              ),
+            ),
             if (state.accountUsername != null) ...[
               ListTile(
                 leading: const Icon(Icons.password),
@@ -128,7 +142,7 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(
-                    builder: (_) => AccountScreen(state: state),
+                    builder: (_) => AccountHubScreen(state: state),
                   ),
                 ),
               ),
@@ -140,7 +154,7 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 onTap: () => Navigator.of(context).push(
                   MaterialPageRoute(
-                    builder: (_) => OnboardingScreen(state: state),
+                    builder: (_) => AccountHubScreen(state: state),
                   ),
                 ),
               ),

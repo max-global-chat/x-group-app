@@ -408,6 +408,43 @@ abstract final class Faq {
       'change username handle alias cooldown',
     ),
     FaqEntry(
+      'Can I use a passkey?',
+      'Settings > Account shows whether your phone supports '
+          'passkeys. Server support is not switched on yet, so '
+          'there is nothing to enrol today — password + recovery '
+          'code and Google sign-in keep working, and no SMS is '
+          'ever needed.',
+      'passkey fingerprint face biometric webauthn',
+    ),
+    FaqEntry(
+      'What are security notifications and scam alerts?',
+      'Settings > Account. Security notifications alert you '
+          'about new sign-ins, linked devices and password, '
+          'email or username changes. Scam alerts warn about '
+          'first-contact links, changed security keys, and '
+          'requests for codes, passwords or money. X Group '
+          'staff never ask for your code.',
+      'security notifications scam alerts fraud warning',
+    ),
+    FaqEntry(
+      'Business or creator profile?',
+      'Settings > Account lets you label your profile '
+          'Business or Creator instead of Personal. It changes '
+          'the label only — chats, encryption and your '
+          '@username stay the same.',
+      'business creator profile label shop',
+    ),
+    FaqEntry(
+      'How do I get a copy of my account info?',
+      'Settings > Account > Request account info asks for '
+          'the server-held copy by email, and Export info from '
+          'this phone shares a JSON file with your profile, '
+          'account, security settings and chat list. Message '
+          'contents are end-to-end encrypted and are not in '
+          'either file.',
+      'export download account info data copy json',
+    ),
+    FaqEntry(
       'How do I report a bug?',
       'Settings > Help > Report a bug. Add a screenshot if you '
           'can — you will get a ticket number to quote.',
