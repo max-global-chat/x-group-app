@@ -408,6 +408,31 @@ abstract final class Faq {
       'change username handle alias cooldown',
     ),
     FaqEntry(
+      'How do business / creator tools work?',
+      'Settings > Business & creator tools: business profile '
+          'with hours, address, links and social, a catalog you '
+          'can share, greeting and away messages, quick replies '
+          'and customer lists. Everything is saved only on your '
+          'phone and shared only when you share it.',
+      'business creator shop catalog tools profile hours quick reply greeting away list',
+    ),
+    FaqEntry(
+      'Can customers pay me inside X Group?',
+      'No. X Group has no payment gateway and moves no money. '
+          'You can show your UPI QR (display only) so a customer '
+          'pays you with their own UPI app, and note orders and '
+          'payments manually in Business tools. Always check '
+          'the name and amount in the UPI app.',
+      'payment pay upi qr money order gateway checkout',
+    ),
+    FaqEntry(
+      'How do I report a channel, group or user?',
+      'Settings > Help > Report a channel, group or user. '
+          'Only what you type in the form is sent; you get a '
+          'ticket number when it reaches us.',
+      'report channel group user spam scam harassment block',
+    ),
+    FaqEntry(
       'How do I report a bug?',
       'Settings > Help > Report a bug. Add a screenshot if you '
           'can — you will get a ticket number to quote.',
