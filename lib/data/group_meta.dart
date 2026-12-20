@@ -135,9 +135,23 @@ abstract final class GroupMetaProtocol {
   /// a go.php preview link (`?g=<id>`), or a bare `gc-…` id.
   /// Returns null for anything that is not a group id — the join
   /// box must never create a phantom group from junk.
-  static String? parseInvite(String input) {
+  /// Invite expiry (`exp=` unix seconds or ms) when present.
+  static int? inviteExpiryMs(String input) {
+    final m = RegExp(r'[?&#]exp=(\d{9,16})').firstMatch(input.trim());
+    if (m == null) return null;
+    final v = int.tryParse(m.group(1)!);
+    if (v == null) return null;
+    return v < 100000000000 ? v * 1000 : v; // seconds vs ms
+  }
+
+  static String? parseInvite(String input, {int? nowMs}) {
     final text = input.trim();
     if (text.isEmpty || text.length > 2048) return null;
+    final exp = inviteExpiryMs(text);
+    if (exp != null &&
+        exp <= (nowMs ?? DateTime.now().millisecondsSinceEpoch)) {
+      return null; // expired invite link: never join from it
+    }
     final match = RegExp(r'gc-[a-z0-9]{10}').firstMatch(text);
     if (match == null) return null;
     final id = match.group(0)!;
@@ -357,6 +371,47 @@ abstract final class GroupMetaProtocol {
         actorId == myDeviceId;
   }
 
+  /// Signed-actor check without a value digest, for info fields
+  /// (name/logo/description) the web protocol does not digest:
+  /// proof must be a fresh signed meta-actor event naming
+  /// [actorId] for this room, and that pubkey must be BOUND to
+  /// the device id (signed bundle / joinreq pin), or be me.
+  static Future<bool> verifyActorBound(
+    Map<String, dynamic> meta, {
+    required String actorId,
+    required String roomId,
+    required String Function(String pubkey) boundDeviceId,
+    String? myPubkey,
+    String? myDeviceId,
+    int? nowMs,
+  }) async {
+    if (actorId.isEmpty) return false;
+    final event = NostrEvent.tryParse(meta['_actorEv']);
+    if (event == null || !await event.verify()) return false;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(event.content);
+    } catch (_) {
+      return false;
+    }
+    if (decoded is! Map ||
+        decoded['type'] != 'meta-actor' ||
+        decoded['deviceId'] != actorId) {
+      return false;
+    }
+    final room = decoded['room'];
+    if (room is String && room.isNotEmpty && room != roomId) return false;
+    final ts = decoded['ts'];
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    if (ts is num && (ts.toInt() - now).abs() > 7 * 24 * 3600 * 1000) {
+      return false;
+    }
+    if (boundDeviceId(event.pubkey) == actorId) return true;
+    return myPubkey != null &&
+        event.pubkey == myPubkey &&
+        actorId == myDeviceId;
+  }
+
   static String disappearLabel(int ms) => switch (ms) {
     86400000 => '24 hours',
     604800000 => '7 days',
@@ -462,10 +517,13 @@ class GroupSafety {
     final safety = GroupSafety(raw);
     raw['approveJoin'] = safety.approveJoin;
     raw['approveSince'] = safety.approveJoin ? safety.approveSince : 0;
-    raw['approved'] = cleanDecisions(raw['approved'], 5000);
+    // Approved/removed/banned are NEVER silently evicted by a
+    // cap (evicting a ban unbans; evicting an approval locks a
+    // member out). Only signed admins can grow these lists.
+    raw['approved'] = cleanDecisions(raw['approved'], 100000);
     raw['declined'] = cleanDecisions(raw['declined'], 500);
-    raw['removed'] = cleanDecisions(raw['removed'], 5000);
-    raw['banned'] = cleanDecisions(raw['banned'], 5000);
+    raw['removed'] = cleanDecisions(raw['removed'], 100000);
+    raw['banned'] = cleanDecisions(raw['banned'], 100000);
     raw['keywords'] = cleanKeywords(raw['keywords']);
     raw['slowSec'] = safety.slowSec;
     raw['announcement'] = safety.announcementOnly;
@@ -479,7 +537,7 @@ class GroupSafety {
     return v is num && v.isFinite && v > 0 ? GroupMetaProtocol.clock(v, 0) : 0;
   }
 
-  List<List<dynamic>> get approved => cleanDecisions(raw['approved'], 5000);
+  List<List<dynamic>> get approved => cleanDecisions(raw['approved'], 100000);
   List<List<dynamic>> get declined => cleanDecisions(raw['declined'], 500);
 
   static List<List<dynamic>> cleanDecisions(Object? value, int cap) {
@@ -518,7 +576,55 @@ class GroupSafety {
     return out.length <= cap ? out : out.sublist(out.length - cap);
   }
 
+  /// Tombstones for cleared decisions: [id, atMs, kind] where
+  /// kind is banned|removed|declined|approved. Without them a
+  /// merge with a stale safety object resurrects an unban /
+  /// re-approval (union merge has no deletion). Latest wins.
+  List<List<dynamic>> get tombstones {
+    final out = <List<dynamic>>[];
+    final rawList = raw['tombstones'];
+    if (rawList is List) {
+      for (final e in rawList) {
+        if (e is List && e.length >= 3 && e[1] is num) {
+          out.add([cleanCtlId(e[0]), (e[1] as num).toInt(), '${e[2]}']);
+        }
+      }
+    }
+    return out.where((e) => (e[0] as String).isNotEmpty).toList();
+  }
+
+  static String cleanCtlId(Object? v) => GroupMetaProtocol.cleanCtl(v, 128);
+
+  int _tombstoneAt(String id, String kind) {
+    var at = 0;
+    for (final e in tombstones) {
+      if (e[0] == id && e[2] == kind && (e[1] as int) > at) at = e[1] as int;
+    }
+    return at;
+  }
+
+  void _addTombstone(String id, String kind, int nowMs) {
+    final list = tombstones
+      ..removeWhere((e) => e[0] == id && e[2] == kind)
+      ..add([id, nowMs, kind]);
+    list.sort((a, b) => (a[1] as int).compareTo(b[1] as int));
+    raw['tombstones'] = list.length <= 10000
+        ? list
+        : list.sublist(list.length - 10000);
+  }
+
+  void _applyTombstones() {
+    List<List<dynamic>> filter(List<List<dynamic>> list, String kind) => list
+        .where((e) => (e[1] as int) > _tombstoneAt(e[0] as String, kind))
+        .toList();
+    raw['banned'] = filter(banned, 'banned');
+    raw['removed'] = filter(removed, 'removed');
+    raw['declined'] = filter(declined, 'declined');
+    raw['approved'] = filter(approved, 'approved');
+  }
+
   void _resolveOverlap() {
+    _applyTombstones();
     final approvedAt = {for (final e in approved) e[0] as String: e[1] as int};
     final declinedAt = {for (final e in declined) e[0] as String: e[1] as int};
     raw['approved'] = approved
@@ -533,10 +639,21 @@ class GroupSafety {
   /// admins): per-id latest wins. Returns true when changed.
   bool mergeDecisionsFrom(GroupSafety other) {
     final before = jsonEncode([approved, declined, removed, banned]);
-    raw['approved'] = cleanDecisions([...approved, ...other.approved], 5000);
+    // Tombstones merge first (latest per id+kind) so a stale
+    // object's ban cannot resurrect after an unban.
+    final mergedTomb = <String, List<dynamic>>{};
+    for (final e in [...tombstones, ...other.tombstones]) {
+      final key = '${e[0]}|${e[2]}';
+      final old = mergedTomb[key];
+      if (old == null || (e[1] as int) > (old[1] as int)) {
+        mergedTomb[key] = e;
+      }
+    }
+    raw['tombstones'] = mergedTomb.values.toList();
+    raw['approved'] = cleanDecisions([...approved, ...other.approved], 100000);
     raw['declined'] = cleanDecisions([...declined, ...other.declined], 500);
-    raw['removed'] = cleanDecisions([...removed, ...other.removed], 5000);
-    raw['banned'] = cleanDecisions([...banned, ...other.banned], 5000);
+    raw['removed'] = cleanDecisions([...removed, ...other.removed], 100000);
+    raw['banned'] = cleanDecisions([...banned, ...other.banned], 100000);
     _resolveOverlap();
     return jsonEncode([approved, declined, removed, banned]) != before;
   }
@@ -569,11 +686,22 @@ class GroupSafety {
     final d = decisionFor(id);
     if (d.approvedAt > 0 && d.approvedAt >= d.declinedAt) return 'approved';
     if (d.declinedAt > d.approvedAt) return 'declined';
+    // Grandfather by epoch: already a member before approval
+    // was switched on (joinedAfterMs = first-seen / chat-created
+    // time before approveSince), or explicitly grandfathered.
+    final gf = raw['grandfathered'];
+    if (gf is Map && gf.containsKey(id)) return 'approved';
+    if (approveSince > 0 && joinedAfterMs > 0 && joinedAfterMs < approveSince) {
+      return 'approved';
+    }
     return 'waiting';
   }
 
-  List<List<dynamic>> get removed => cleanDecisions(raw['removed'], 5000);
-  List<List<dynamic>> get banned => cleanDecisions(raw['banned'], 5000);
+  bool get infoLocked =>
+      raw['infoLocked'] == true || raw['editInfo'] == 'admins';
+
+  List<List<dynamic>> get removed => cleanDecisions(raw['removed'], 100000);
+  List<List<dynamic>> get banned => cleanDecisions(raw['banned'], 100000);
 
   int _decisionAt(List<List<dynamic>> list, String id) {
     var at = 0;
@@ -593,12 +721,22 @@ class GroupSafety {
     raw['removed'] = cleanDecisions(list, 5000);
   }
 
-  void clearApproved(String id) {
+  void clearApproved(String id, {int? nowMs}) {
     raw['approved'] = approved.where((e) => e[0] != id).toList();
+    _addTombstone(
+      id,
+      'approved',
+      nowMs ?? DateTime.now().millisecondsSinceEpoch,
+    );
   }
 
-  void clearRemoved(String id) {
+  void clearRemoved(String id, {int? nowMs}) {
     raw['removed'] = removed.where((e) => e[0] != id).toList();
+    _addTombstone(
+      id,
+      'removed',
+      nowMs ?? DateTime.now().millisecondsSinceEpoch,
+    );
   }
 
   void setBanned(String id, int nowMs) {
@@ -608,9 +746,11 @@ class GroupSafety {
     setRemoved(id, nowMs);
   }
 
-  void clearBanned(String id) {
+  void clearBanned(String id, {int? nowMs}) {
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     raw['banned'] = banned.where((e) => e[0] != id).toList();
-    clearRemoved(id);
+    _addTombstone(id, 'banned', now);
+    clearRemoved(id, nowMs: now);
   }
 
   // ---- slow mode / announcement / automod keywords ----
@@ -679,8 +819,12 @@ class GroupSafety {
     list.add(pub.isEmpty ? <dynamic>[id, nowMs] : <dynamic>[id, nowMs, pub]);
     raw[approve ? 'approved' : 'declined'] = cleanDecisions(
       list,
-      approve ? 5000 : 500,
+      approve ? 100000 : 500,
     );
+    if (approve) {
+      raw['declined'] = declined.where((e) => e[0] != id).toList();
+      _addTombstone(id, 'declined', nowMs);
+    }
     _resolveOverlap();
   }
 

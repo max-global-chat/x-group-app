@@ -60,6 +60,7 @@ const nostrChannelFor = {
   'reactions': 'reaction',
   'edits': 'edit',
   'votes': 'vote',
+  'checklists': 'checklist',
   'rsvps': 'rsvp',
   'pins': 'pin',
   'receipts': 'receipt',

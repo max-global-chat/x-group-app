@@ -672,6 +672,7 @@ void main() {
         memberId: attacker.deviceId!,
         name: 'Attacker',
         pubkey: attacker.publicKeyHex,
+        pubkeyTrusted: true,
       );
       final now = DateTime.now().millisecondsSinceEpoch + 1000;
       final meta = await service.metaFor(room);
@@ -718,6 +719,7 @@ void main() {
         memberId: me.deviceId!,
         name: 'Asha',
         pubkey: me.publicKeyHex,
+        pubkeyTrusted: true,
       );
       // Bootstrap admins/roles from the published meta.
       await service2.applyMeta(room, jsonDecode(jsonEncode(published)));
@@ -749,6 +751,7 @@ void main() {
         memberId: me.deviceId!,
         name: 'Asha',
         pubkey: me.publicKeyHex,
+        pubkeyTrusted: true,
       );
       await service2.applyMeta(room, published);
       final meta2 = await service2.metaFor(room);

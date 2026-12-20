@@ -251,9 +251,11 @@ abstract final class GroupRoles {
         if (old == null || next.role.rank > old.role.rank) byId[id] = next;
       }
     }
+    final sorted = byId.values.toList()
+      ..sort((a, b) => b.role.rank.compareTo(a.role.rank));
     final out = <RoleEntry>[];
     var ownerSeen = false;
-    for (final entry in byId.values) {
+    for (final entry in sorted) {
       if (entry.role == GroupRole.member) continue;
       if (entry.role == GroupRole.owner) {
         if (ownerSeen) {
@@ -324,10 +326,21 @@ abstract final class GroupRoles {
     required bool targetIsActor,
   }) {
     if (bootstrap) return targetIsActor && nextRole == GroupRole.owner;
-    if (actor.role == GroupRole.owner) return true;
+    if (actor.role == GroupRole.owner) {
+      // Owner stepping down to non-owner with no transfer would
+      // leave the group ownerless (caller transfers atomically
+      // by promoting the target, not by demoting self alone).
+      if (targetIsActor && nextRole != GroupRole.owner) return false;
+      return true;
+    }
     if (!actor.can(GroupPerm.manageRoles)) return false;
     if (nextRole == GroupRole.owner) return false;
-    if (target.role.rank >= GroupRole.coAdmin.rank) return false;
+    // Promotion rank: nobody grants a rank above their own
+    // (perms-subset validation stops a limited co-admin from
+    // minting a full-perm co-admin), and nobody touches an
+    // equal/higher-ranked target.
+    if (nextRole.rank > actor.role.rank) return false;
+    if (target.role.rank >= actor.role.rank) return false;
     return true;
   }
 
@@ -687,7 +700,8 @@ abstract final class Automod {
     }
     if (config.newMemberMinutes > 0 && memberSinceMs > 0) {
       final ageMs = messageAtMs - memberSinceMs;
-      if (ageMs >= 0 && ageMs < config.newMemberMinutes * 60000) {
+      // Backdated stamps (age < 0) are still new-member traffic.
+      if (ageMs < config.newMemberMinutes * 60000) {
         if (config.newMemberLinks && links > 0) {
           return hit('New members cannot post links yet');
         }
@@ -752,10 +766,9 @@ bool validateRoleTransition({
         after.first.role == GroupRole.owner;
   }
   if (actor.role == GroupRole.owner) {
-    // Owner may do anything except leave the group ownerless
-    // while other privileged entries remain.
+    // Owner may do anything except leave the group ownerless.
     final owners = after.where((e) => e.role == GroupRole.owner).length;
-    return owners == 1 || after.isEmpty;
+    return owners == 1;
   }
   if (!actor.can(GroupPerm.manageRoles)) return false;
   final ids = {...beforeById.keys, ...afterById.keys};
@@ -782,15 +795,37 @@ bool validateRoleTransition({
     )) {
       return false;
     }
-    // Granular perms may only be customised on entries the
-    // actor outranks (canSetRole already excludes co-admin+).
+    // Perms subset: nobody grants a permission they do not
+    // themselves hold (effective perms of the new entry must be
+    // a subset of the actor's), whatever the role defaults say.
     if (newEntry != null &&
-        newEntry.role == GroupRole.coAdmin &&
-        oldEntry?.role != GroupRole.coAdmin) {
-      // Promoting to co-admin is allowed; pre-loading custom
-      // perms on the promotion is not (owner tunes co-admins).
-      if (newEntry.perms != null) return false;
+        !newEntry.effectivePerms.every(actor.effectivePerms.contains)) {
+      return false;
     }
+  }
+  return true;
+}
+
+/// Legacy `admins`-list transition validation (groups with no
+/// roles field yet; first admin = owner). An existing admin may
+/// add/remove admins, but only the first admin (owner) may
+/// remove/replace themselves, and the list may never become
+/// empty (ownerless) once it existed. Bootstrap (empty before)
+/// may claim exactly the actor.
+bool validateAdminTransition({
+  required List<AdminEntry> before,
+  required List<AdminEntry> after,
+  required String actorId,
+}) {
+  if (before.isEmpty) {
+    return after.isNotEmpty && after.first.id == actorId;
+  }
+  if (after.isEmpty) return false; // ownerless forbidden
+  if (!before.any((a) => a.id == actorId)) return false;
+  final ownerId = before.first.id;
+  if (actorId != ownerId && after.first.id != ownerId) return false;
+  if (actorId != ownerId && !after.any((a) => a.id == ownerId)) {
+    return false;
   }
   return true;
 }

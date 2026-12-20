@@ -10,6 +10,7 @@ import '../models.dart';
 import '../media_store.dart';
 import '../notification_service.dart';
 import '../crypto/signal_crypto.dart';
+import '../group_meta.dart';
 import '../group_roles.dart';
 import '../group_service.dart';
 import '../hardening.dart';
@@ -84,6 +85,8 @@ class SyncEngine {
         );
     groups.publishChannel = (room, channel, object) =>
         publishChannelBoth(room, channel, object);
+    groups.onMemberRemoved = (room, memberId, pubkey) =>
+        this.crypto.purgeRoomMember(room, pubkey: pubkey, deviceId: memberId);
     groups.encryptSideEvent = (room, object) async {
       if (!this.crypto.isReady) await this.crypto.init();
       return this.crypto.encryptObject(room, object);
@@ -200,6 +203,7 @@ class SyncEngine {
   }
 
   final Set<String> _pausedTransfers = {};
+  final Set<String> _transfersInFlight = {};
 
   bool isTransferPaused(String messageId) =>
       _pausedTransfers.contains(messageId);
@@ -251,6 +255,8 @@ class SyncEngine {
   /// message/media is stored on this phone.
   DeviceFirstSettings deviceFirst;
   NetworkKind networkKind;
+  AdaptiveQuality get adaptiveQuality =>
+      AdaptiveQuality.forNetwork(networkKind);
 
   /// Ephemeral awareness (slice 6): typing/presence/profile are
   /// public metadata like the PWA — never message content.
@@ -410,7 +416,10 @@ class SyncEngine {
       await flushSideEvents();
       // Bounded fanout (was fully serial: 100 rooms = 100 round
       // trips before any pull; unbounded would storm sockets).
+      final joinByRoom = {for (final c in await db.chats()) c.id: c.joinState};
       await runBatched(rooms, lowRam.roomConcurrency, (room) async {
+        // Waiting/banned/removed: no presence/profile/bundle.
+        if (Rooms.isGroup(room) && joinByRoom[room] != 'joined') return;
         // Ghost mode / hide-online: no presence publish at all.
         if (!gate.hidePresence) await groups.publishPresence(room);
         await publishProfile(room);
@@ -528,7 +537,13 @@ class SyncEngine {
         final manifest = await _uploadChunked(message, file);
         if (manifest == null) return false;
         chunksJson = manifest.toJson();
-      } else if (message.mediaSize <= 512 * 1024) {
+      } else if (message.mediaSize <=
+          (AdaptiveQuality.forNetwork(networkKind).maxBytes <
+                  Envelope.inlineMediaMaxBytes
+              ? AdaptiveQuality.forNetwork(networkKind).maxBytes
+              : Envelope.inlineMediaMaxBytes)) {
+        // Inline cap aligned with web (~180KB); on slow links
+        // the adaptive cap routes to hosted instead.
         // Inline: bytes ride inside the Signal envelope itself.
         final bytes = await file.readAsBytes();
         dataUrl =
@@ -616,9 +631,8 @@ class SyncEngine {
           room: message.chatId,
           event: event.toJson(),
           deviceId: _deviceId,
+          // Kind ONLY: no plaintext text/name/filename to server.
           pushPreview: {
-            'from': p.displayName,
-            'group': '',
             'kind': message.isPoll
                 ? 'poll'
                 : message.isSticker
@@ -634,14 +648,6 @@ class SyncEngine {
                       ? 'photo'
                       : 'file')
                 : 'text',
-            'text': message.isSticker
-                ? 'Sticker'
-                : message.hasMedia && !message.isContact && !message.isEvent
-                ? (message.mediaName ?? 'File')
-                : () {
-                    final safe = spoilerSafeText(message.body);
-                    return safe.length > 120 ? safe.substring(0, 120) : safe;
-                  }(),
           },
         );
         return true;
@@ -691,8 +697,10 @@ class SyncEngine {
         (chat.left ||
             chat.joinState == 'waiting' ||
             chat.joinState == 'declined' ||
+            chat.joinState == 'banned' ||
+            chat.joinState == 'removed' ||
             chat.joinState == 'full')) {
-      return false; // approval/full gate: meta only, no messages
+      return false; // approval/full/banned gate: meta only
     }
     var cursor = int.tryParse(await db.setting('sync_cursor:$room') ?? '') ?? 0;
     final alert = notify ?? true;
@@ -771,13 +779,30 @@ class SyncEngine {
     String? authorPubkey,
   }) async {
     if (!crypto.isReady) await crypto.init();
+    // While waiting/banned/removed/full/left only meta (to learn
+    // approval) and joinreq traffic apply; everything else drops.
+    if (channel != 'meta' && channel != 'joinreq') {
+      final chat = await db.chat(room);
+      if (chat != null &&
+          (chat.left ||
+              const {
+                'waiting',
+                'declined',
+                'banned',
+                'removed',
+                'full',
+              }.contains(chat.joinState))) {
+        return;
+      }
+    }
     switch (channel) {
       case 'meta':
         if (Rooms.isGroup(room)) await groups.applyMeta(room, object);
       case 'joinreq':
         if (Rooms.isGroup(room)) await groups.ingestJoinRequest(room, object);
       case 'deletes':
-        if (Rooms.isGroup(room)) await _ingestDelete(room, object);
+        // DM deletes route too (author-only, E2EE envelope).
+        await _ingestDelete(room, object, authorPubkey: authorPubkey);
       case 'presence':
         if (await db.isBlocked(
           pubkey: object['pub'] as String?,
@@ -808,13 +833,20 @@ class SyncEngine {
       case 'status':
       case 'privacy':
       case 'reports':
-        await _ingestSideEvent(room, channel, object);
+        await _ingestSideEvent(
+          room,
+          channel,
+          object,
+          authorPubkey: authorPubkey,
+        );
       case 'messages':
         final chat = await db.chat(room);
         if (chat != null &&
             (chat.left ||
                 chat.joinState == 'waiting' ||
                 chat.joinState == 'declined' ||
+                chat.joinState == 'banned' ||
+                chat.joinState == 'removed' ||
                 chat.joinState == 'full')) {
           return;
         }
@@ -823,7 +855,11 @@ class SyncEngine {
         await crypto.ingestBundle(room, object);
         await retryLocked();
       case 'keydist':
-        final status = await crypto.ingestKeyDist(room, object);
+        final status = await crypto.ingestKeyDist(
+          room,
+          object,
+          authorPubkey: authorPubkey,
+        );
         lastKeyDistStatus = status;
         if (status == 'ok') {
           await retryLocked();
@@ -848,7 +884,11 @@ class SyncEngine {
   /// signed proof inside must belong to the envelope sender.
   /// Plaintext is accepted only for non-E2EE rooms (PWA legacy);
   /// GroupService re-checks author/admin + proof binding.
-  Future<void> _ingestDelete(String room, Map<String, dynamic> object) async {
+  Future<void> _ingestDelete(
+    String room,
+    Map<String, dynamic> object, {
+    String? authorPubkey,
+  }) async {
     if (object['v'] == 2 && object['enc'] == 1) {
       final inner = await crypto.decryptEnvelope(room, object);
       if (inner == null) {
@@ -863,9 +903,18 @@ class SyncEngine {
       if (inner['id'] != object['id']) return;
       final proof = inner['proof'];
       if (proof is Map && proof['pubkey'] != object['from']) return;
-      await groups.ingestDelete(room, inner, decrypted: true);
+      await groups.ingestDelete(
+        room,
+        inner,
+        decrypted: true,
+        envelopeAuthorPub: object['from'] as String?,
+      );
       return;
     }
+    // Plaintext delete: never in DM / E2EE rooms.
+    if (Rooms.isDm(room)) return;
+    final meta = await db.groupMetaJson(room);
+    if (meta?['e2ee'] == true) return;
     await groups.ingestDelete(room, object);
   }
 
@@ -911,13 +960,22 @@ class SyncEngine {
       if (inner != null) {
         // Inner id must match envelope id (PWA encryptObject).
         if (inner['id'] != object['id']) return null;
-        return Envelope.parseObject(
+        final inbound = Envelope.parseObject(
           inner,
           room: room,
           myPubkey: _pubkey,
           myDeviceId: _deviceId,
-          authorPubkey: from as String?,
+          authorPubkey: from is String ? from : null,
         );
+        if (inbound == null) return null;
+        if (!await _fromIdBound(
+          room,
+          inbound.message,
+          from is String ? from : null,
+        )) {
+          return null;
+        }
+        return inbound;
       }
       // Locked: file placeholder with ciphertext, ask for keys.
       final locked = Envelope.parseObject(
@@ -934,13 +992,39 @@ class SyncEngine {
       }
       return locked;
     }
-    return Envelope.parseObject(
+    // v1 plaintext: rejected in DMs (always E2EE) and in
+    // E2EE-flagged groups. Legacy open groups only.
+    if (Rooms.isDm(room)) return null;
+    final meta = await db.groupMetaJson(room);
+    if (meta?['e2ee'] == true) return null;
+    final inbound = Envelope.parseObject(
       object,
       room: room,
       myPubkey: _pubkey,
       myDeviceId: _deviceId,
       authorPubkey: authorPubkey,
     );
+    if (inbound == null) return null;
+    if (!await _fromIdBound(room, inbound.message, authorPubkey)) {
+      return null;
+    }
+    return inbound;
+  }
+
+  /// Message fromId must match the pinned device for the author
+  /// key (and vice versa) when a pin exists.
+  Future<bool> _fromIdBound(
+    String room,
+    Message message,
+    String? authorPub,
+  ) async {
+    final fromId = message.senderId;
+    if (authorPub == null || fromId == null || fromId.isEmpty) return true;
+    final boundDevice = await db.boundDeviceId(room, authorPub);
+    if (boundDevice != null && boundDevice != fromId) return false;
+    final boundPub = await db.boundPubkey(room, fromId);
+    if (boundPub != null && boundPub != authorPub) return false;
+    return true;
   }
 
   /// Signed server event -> Inbound (decrypting v2).
@@ -1220,6 +1304,22 @@ class SyncEngine {
 
   Future<int> _wakeRoomNow(String room) async {
     resetWakeCounter();
+    // Banned/removed/waiting/full/left: a push wake must not
+    // pull, decrypt or notify. (FCM layer should also drop the
+    // wake before starting the isolate — noted for notif owner.)
+    final wakeChat = await db.chat(room);
+    if (wakeChat != null &&
+        (wakeChat.left ||
+            wakeChat.blocked ||
+            const {
+              'waiting',
+              'declined',
+              'banned',
+              'removed',
+              'full',
+            }.contains(wakeChat.joinState))) {
+      return 0;
+    }
     if (!crypto.isReady) await crypto.init();
     final wasStarted = _started;
     if (!wasStarted) {
@@ -1312,16 +1412,49 @@ class SyncEngine {
         authorPubkey: from,
       );
       if (inbound == null) continue;
+      if (!await _fromIdBound(message.chatId, inbound.message, from)) {
+        continue;
+      }
+      // Re-evaluate membership/moderation at unlock time: a
+      // sender banned/unapproved since filing must not surface.
+      if (Rooms.isGroup(message.chatId)) {
+        final verdict = await groups.evaluateInbound(
+          message.chatId,
+          inbound.message,
+        );
+        if (verdict.verdict == AutomodVerdict.block) {
+          await db.deleteMessageLocal(message.id);
+          changed = true;
+          continue;
+        }
+        if (verdict.verdict == AutomodVerdict.hold) {
+          await db.holdMessage(inbound.message, verdict.reason);
+          await db.deleteMessageLocal(message.id);
+          changed = true;
+          continue;
+        }
+      }
+      if (await db.isBlocked(
+        pubkey: from,
+        deviceId: inbound.message.senderId,
+      )) {
+        await db.deleteMessageLocal(message.id);
+        changed = true;
+        continue;
+      }
       await db.unlockMessage(
         Message(
           id: message.id,
           chatId: message.chatId,
           sender: inbound.message.sender,
+          senderId: inbound.message.senderId,
           body: inbound.message.body,
           createdAt: message.createdAt,
           mine: false,
           status: MessageStatus.sent,
           senderPubkey: from,
+          expiresAt: inbound.message.expiresAt,
+          mediaChunks: inbound.message.mediaChunks,
           mediaName: inbound.message.mediaName,
           mediaType: inbound.message.mediaType,
           mediaSize: inbound.message.mediaSize,
@@ -1344,6 +1477,28 @@ class SyncEngine {
         ),
       );
       changed = true;
+      final unlockedMsg = await db.messageById(message.id);
+      if (unlockedMsg != null && unlockedMsg.hasMedia) {
+        final c = await db.chat(message.chatId);
+        final auto = switch (c?.autoDownload) {
+          'always' => true,
+          'never' => false,
+          _ =>
+            autoDownloadMedia &&
+                deviceFirst.shouldAutoDownload(
+                  mediaKindOf(
+                    mimeType: unlockedMsg.mediaType,
+                    fileName: unlockedMsg.mediaName,
+                  ),
+                  networkKind,
+                ),
+        };
+        if (auto || unlockedMsg.viewOnce) {
+          unawaited(_saveInboundMedia(unlockedMsg));
+        }
+      } else if (unlockedMsg != null) {
+        unawaited(_ackStored(unlockedMsg));
+      }
       // A locked alert upgrades in place to the real preview
       // once the key lands (same stable notification id), if
       // the chat is still unread, unmuted and not open.
@@ -1356,11 +1511,19 @@ class SyncEngine {
         if (unlocked != null) {
           await notifications.showMessage(
             chatId: message.chatId,
-            title: chat.kind == ChatKind.dm
+            title: chat.lockedChat
+                ? 'X Group'
+                : chat.kind == ChatKind.dm
                 ? unlocked.sender
                 : '${chat.title} · ${unlocked.sender}',
-            body: notificationBody(unlocked),
-            showPreview: showPreview && unlocked.expiresAt == null,
+            body: chat.lockedChat
+                ? 'New message'
+                : notificationBody(unlocked, viewOnce: unlocked.viewOnce),
+            showPreview:
+                showPreview &&
+                !chat.lockedChat &&
+                !unlocked.viewOnce &&
+                unlocked.expiresAt == null,
             badgeCount: await db.totalUnread(),
             whenMs: unlocked.createdAt,
           );
@@ -1386,26 +1549,18 @@ class SyncEngine {
       return false;
     }
     final knownChat = await db.chat(room);
-    await db.insertChatIfAbsent(
-      Chat(
-        id: room,
-        kind: Rooms.isDm(room) ? ChatKind.dm : ChatKind.group,
-        title: Rooms.isDm(room) ? message.sender : 'Group',
-        lastAt: message.createdAt,
-      ),
-    );
-    if (knownChat == null && Rooms.isValid(room)) {
-      // First-contact room learned from server/FCM pull: join its
-      // live channels and announce my bundle so the peer can
-      // distribute sender keys to me (native has no dm-hello).
-      unawaited(mqtt?.subscribeRooms([room]) ?? Future.value());
-      unawaited(nostr?.subscribeRooms([room]) ?? Future.value());
-      unawaited(crypto.publishBundle(room));
+    if (knownChat != null && knownChat.left) return false;
+    if (knownChat != null &&
+        const {
+          'waiting',
+          'declined',
+          'banned',
+          'removed',
+          'full',
+        }.contains(knownChat.joinState)) {
+      return false;
     }
-    final existingChat = await db.chat(room);
-    if (existingChat != null && existingChat.left) return false;
-    // Blocked sender: drop silently (no row, no unread, no
-    // notification, no receipt) in DMs and groups alike.
+    // Blocked sender: drop silently, create nothing.
     if (!message.mine &&
         await db.isBlocked(
           pubkey: message.senderPubkey,
@@ -1413,25 +1568,69 @@ class SyncEngine {
         )) {
       return false;
     }
-    // Moderation event-apply: banned/removed/announcement/
-    // slow/@all/automod are enforced on receipt, not just in
-    // the sender's UI. Held messages go to the approve queue
-    // (never rendered/notified) instead of the chat.
-    if (Rooms.isGroup(room) && !message.locked) {
+    // Receiver membership/moderation (locked placeholders too:
+    // banned/unapproved/spoofed senders are not even filed).
+    if (Rooms.isGroup(room)) {
       final verdict = await groups.evaluateInbound(room, message);
       if (verdict.verdict == AutomodVerdict.block) return false;
       if (verdict.verdict == AutomodVerdict.hold) {
+        await db.insertChatIfAbsent(
+          Chat(
+            id: room,
+            kind: ChatKind.group,
+            title: 'Group',
+            lastAt: message.createdAt,
+          ),
+        );
         await db.holdMessage(message, verdict.reason);
-        if (message.senderId != null) {
-          await db.noteMemberSeen(
-            room,
-            memberId: message.senderId!,
-            name: message.sender,
-            pubkey: message.senderPubkey,
-            atMs: message.createdAt,
-          );
-        }
         return true;
+      }
+    }
+    await db.insertChatIfAbsent(
+      Chat(
+        id: room,
+        kind: Rooms.isDm(room) ? ChatKind.dm : ChatKind.group,
+        title: Rooms.isDm(room) ? message.sender : 'Group',
+        peerPubkey: Rooms.isDm(room) ? message.senderPubkey : null,
+        lastAt: message.createdAt,
+      ),
+    );
+    if (knownChat == null && Rooms.isValid(room)) {
+      unawaited(mqtt?.subscribeRooms([room]) ?? Future.value());
+      unawaited(nostr?.subscribeRooms([room]) ?? Future.value());
+      unawaited(crypto.publishBundle(room));
+    }
+    // Orphan DM peer backfill: first-contact chat created
+    // without a peer learns it from the envelope author.
+    if (Rooms.isDm(room) && message.senderPubkey != null) {
+      final chatNow = await db.chat(room);
+      if (chatNow != null && chatNow.peerPubkey == null) {
+        await db.upsertChat(
+          Chat(
+            id: chatNow.id,
+            kind: chatNow.kind,
+            title: chatNow.title == 'Someone' || chatNow.title == 'Group'
+                ? message.sender
+                : chatNow.title,
+            username: chatNow.username,
+            code: chatNow.code,
+            peerPubkey: message.senderPubkey,
+            lastMessage: chatNow.lastMessage,
+            lastAt: chatNow.lastAt,
+            unread: chatNow.unread,
+            muted: chatNow.muted,
+            createdAt: chatNow.createdAt,
+            disappearMs: chatNow.disappearMs,
+            favorite: chatNow.favorite,
+            mediaVisibility: chatNow.mediaVisibility,
+            autoDownload: chatNow.autoDownload,
+            left: chatNow.left,
+            joinState: chatNow.joinState,
+            lockedChat: chatNow.lockedChat,
+            blocked: chatNow.blocked,
+          ),
+        );
+        unawaited(sendDmHello(message.senderPubkey!));
       }
     }
     final isOpen = openChatId?.call() == room;
@@ -1455,6 +1654,8 @@ class SyncEngine {
         country: inbound.senderCountry,
         pubkey: message.senderPubkey,
         atMs: message.createdAt,
+        // Envelope/signed author key is a trusted pin source.
+        pubkeyTrusted: message.senderPubkey != null,
       );
     }
     await groups.applyPendingDelete(room, message.id);
@@ -1580,12 +1781,20 @@ class SyncEngine {
     if (now - _lastProfileAt < 60000) return;
     _lastProfileAt = now;
     final p = profile();
+    final photo = p.photo;
     await publishChannelBoth(room, 'profile', {
       'id': _deviceId,
       'name': p.displayName,
       'code': p.code ?? '',
       if (p.username != null) 'username': p.username,
       if (_pubkey.isNotEmpty) 'pub': _pubkey,
+      // Profile photo capped at the web 30k-char shape.
+      if (photo != null &&
+          photo.length <= 30000 &&
+          RegExp(
+            r'^data:image/(jpeg|png|gif|webp);base64,[A-Za-z0-9+/=]+$',
+          ).hasMatch(photo))
+        'photo': photo,
       'ts': now,
     });
   }
@@ -1595,16 +1804,16 @@ class SyncEngine {
     if (id is! String || id.isEmpty || id == _deviceId || id.length > 128) {
       return;
     }
-    final pub = o['pub'];
+    // Unsigned profile: claimed pubkey/photo never pinned or
+    // trusted; oversized photo dropped entirely.
+    final photo = o['photo'];
+    if (photo is String && photo.length > 30000) return;
     await db.noteMemberSeen(
       room,
       memberId: id,
       name: ((o['name'] as String?) ?? '').trim(),
       username: o['username'] as String?,
       code: o['code'] as String?,
-      pubkey: pub is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(pub)
-          ? pub
-          : null,
     );
     onChanged?.call();
   }
@@ -1663,7 +1872,7 @@ class SyncEngine {
         wire = envelope;
       } else {
         final meta = await db.groupMetaJson(room);
-        if (meta?['e2ee'] == true) {
+        if (meta?['e2ee'] == true || Rooms.isDm(room)) {
           await db.failSideEvent(row['id'] as String, now);
           continue;
         }
@@ -1680,10 +1889,14 @@ class SyncEngine {
   Future<void> _ingestSideEvent(
     String room,
     String channel,
-    Map<String, dynamic> object,
-  ) async {
+    Map<String, dynamic> object, {
+    String? authorPubkey,
+  }) async {
     var inner = object;
+    String? envelopeFrom;
     if (object['v'] == 2 && object['enc'] == 1) {
+      envelopeFrom = object['from'] as String?;
+      if (authorPubkey != null && envelopeFrom != authorPubkey) return;
       final decrypted = await crypto.decryptEnvelope(room, object);
       if (decrypted == null) {
         final from = object['from'];
@@ -1707,12 +1920,66 @@ class SyncEngine {
       }.contains(channel)) {
         return;
       }
-      // Plaintext side event: only in non-E2EE rooms (legacy PWA).
+      // Plaintext side event: only in non-E2EE groups (legacy
+      // PWA). DMs are always E2EE — no plaintext fallback.
+      if (Rooms.isDm(room)) return;
       final meta = await db.groupMetaJson(room);
       if (meta?['e2ee'] == true) return;
     }
-    await _applySideEvent(room, channel, inner, mine: false);
+    await _applySideEvent(
+      room,
+      channel,
+      inner,
+      mine: false,
+      authorPub: envelopeFrom,
+    );
     onChanged?.call();
+  }
+
+  /// Actor binding: envelope author -> byId must match the pin.
+  /// First sighting TOFU-pins only for non-privileged actors;
+  /// claiming a privileged/admin byId requires an existing pin.
+  Future<bool> _actorBound(
+    String room,
+    String byId,
+    String? authorPub, {
+    String? targetSenderId,
+  }) async {
+    if (authorPub == null) return true; // legacy plaintext group
+    if (authorPub == _pubkey) return byId == _deviceId;
+    final boundDevice = await db.boundDeviceId(room, authorPub);
+    if (boundDevice != null) return boundDevice == byId;
+    final boundPub = await db.boundPubkey(room, byId);
+    if (boundPub != null) return boundPub == authorPub;
+    if (targetSenderId != null && targetSenderId == byId) {
+      // Author acting on own message: pin it.
+      if (Rooms.isGroup(room)) {
+        await db.noteMemberSeen(
+          room,
+          memberId: byId,
+          pubkey: authorPub,
+          pubkeyTrusted: true,
+        );
+      }
+      return true;
+    }
+    if (Rooms.isGroup(room)) {
+      final meta = await db.groupMetaJson(room);
+      if (meta != null && GroupRoles.roleOf(meta, byId).isPrivileged) {
+        return false; // privileged claim needs a prior pin
+      }
+      final safety = GroupSafety.fromMeta(meta?['safety']);
+      if (safety.bannedAt(byId) > 0 || safety.removedAt(byId) > 0) {
+        return false;
+      }
+      await db.noteMemberSeen(
+        room,
+        memberId: byId,
+        pubkey: authorPub,
+        pubkeyTrusted: true,
+      );
+    }
+    return true;
   }
 
   Future<void> _applySideEvent(
@@ -1720,9 +1987,33 @@ class SyncEngine {
     String channel,
     Map<String, dynamic> e, {
     required bool mine,
+    String? authorPub,
   }) async {
+    final byIdRaw = e['byId'];
+    if (!mine && byIdRaw is String && byIdRaw.isNotEmpty) {
+      final targetIdRaw = e['targetId'] ?? e['pollId'] ?? e['eventId'];
+      final target = targetIdRaw is String
+          ? await db.messageById(targetIdRaw)
+          : null;
+      if (!await _actorBound(
+        room,
+        byIdRaw,
+        authorPub,
+        targetSenderId: target?.senderId,
+      )) {
+        return;
+      }
+      // Banned/removed actors' side events never apply.
+      if (Rooms.isGroup(room)) {
+        final meta = await db.groupMetaJson(room);
+        final safety = GroupSafety.fromMeta(meta?['safety']);
+        if (safety.bannedAt(byIdRaw) > 0 || safety.removedAt(byIdRaw) > 0) {
+          return;
+        }
+      }
+    }
     if (channel == 'votes') {
-      await _applyVote(room, e, mine: mine);
+      await _applyVote(room, e, mine: mine, authorPub: authorPub);
       return;
     }
     if (channel == 'receipts') {
@@ -1734,7 +2025,13 @@ class SyncEngine {
       return;
     }
     if (const {'status', 'privacy', 'reports'}.contains(channel)) {
-      await _applyPrivacyEvent(room, channel, e, mine: mine);
+      await _applyPrivacyEvent(
+        room,
+        channel,
+        e,
+        mine: mine,
+        authorPub: authorPub,
+      );
       return;
     }
     final targetId = e['targetId'];
@@ -1750,6 +2047,14 @@ class SyncEngine {
     switch (channel) {
       case 'reactions':
         if (target?.deleted ?? false) return;
+        if (Rooms.isGroup(room) && !mine) {
+          final meta = await db.groupMetaJson(room);
+          final safety = GroupSafety.fromMeta(meta?['safety']);
+          if (safety.raw['reactionsOff'] == true &&
+              !GroupRoles.roleOf(meta ?? {}, byId).isPrivileged) {
+            return;
+          }
+        }
         final emoji = e['emoji'];
         await db.applyReaction(
           emoji is String && emoji.isNotEmpty
@@ -1817,6 +2122,14 @@ class SyncEngine {
       case 'pins':
         final kind = e['kind'];
         if (kind != 'pin' && kind != 'unpin') return;
+        if (target == null || target.deleted || target.viewOnce) return;
+        if (Rooms.isGroup(room) && !mine) {
+          final meta = await db.groupMetaJson(room);
+          if (meta != null &&
+              !GroupRoles.can(meta, byId, GroupPerm.pinMessages)) {
+            return;
+          }
+        }
         await db.applyPin(targetId, kind == 'pin', ts);
       case 'checklists':
         // Any member may tick a task; body must stay a checklist
@@ -2062,6 +2375,7 @@ class SyncEngine {
     String channel,
     Map<String, dynamic> e, {
     required bool mine,
+    String? authorPub,
   }) async {
     final byId = e['byId'];
     if (byId is! String || byId.isEmpty || byId.length > 128) return;
@@ -2092,6 +2406,7 @@ class SyncEngine {
           final statusId = e['statusId'];
           final viewerPub = e['viewerPub'];
           if (statusId is! String || viewerPub is! String) return;
+          if (authorPub != null && viewerPub != authorPub) return;
           final own = await db.statusById(statusId);
           if (own == null || !own.mine) return;
           await db.recordStatusView(
@@ -2106,13 +2421,17 @@ class SyncEngine {
         }
         if (mine || e['kind'] != 'status') return;
         final statusId = e['statusId'];
-        final authorPub = e['authorPub'];
+        final statusAuthorPub = e['authorPub'] ?? e['statusAuthorPub'];
         if (statusId is! String || statusId.isEmpty || statusId.length > 128) {
           return;
         }
-        if (authorPub is! String ||
-            !RegExp(r'^[0-9a-f]{64}$').hasMatch(authorPub) ||
-            authorPub == _pubkey) {
+        if (statusAuthorPub is! String ||
+            !RegExp(r'^[0-9a-f]{64}$').hasMatch(statusAuthorPub) ||
+            statusAuthorPub == _pubkey) {
+          return;
+        }
+        // Envelope author must be the claimed status author.
+        if (!mine && statusAuthorPub != authorPub) {
           return;
         }
         final expiresAt = e['expiresAt'] is num
@@ -2123,7 +2442,7 @@ class SyncEngine {
             expiresAt > ts + StatusUpdate.lifetimeMs + 3600000) {
           return;
         }
-        if (await db.isBlocked(pubkey: authorPub, deviceId: byId)) return;
+        if (await db.isBlocked(pubkey: statusAuthorPub, deviceId: byId)) return;
         if (await db.statusById(statusId) != null) return; // dedupe
         final kind = const {'image', 'video', 'audio'}.contains(e['statusKind'])
             ? e['statusKind'] as String
@@ -2156,7 +2475,7 @@ class SyncEngine {
         }
         var status = StatusUpdate(
           id: statusId,
-          authorPubkey: authorPub,
+          authorPubkey: statusAuthorPub,
           authorId: byId,
           authorName: ((e['byName'] as String?) ?? 'X Group user'),
           kind: kind,
@@ -2226,6 +2545,11 @@ class SyncEngine {
         if (ts <= lastTs) return;
         final chat = await db.chat(room);
         if (chat == null || chat.kind != ChatKind.dm) return;
+        if (authorPub != null &&
+            chat.peerPubkey != null &&
+            authorPub != chat.peerPubkey) {
+          return;
+        }
         await db.setSetting('disappear_ts:$room', '$ts');
         await db.upsertChat(chat.copyWith(disappearMs: ms));
       case 'reports':
@@ -2269,14 +2593,19 @@ class SyncEngine {
     String room,
     Map<String, dynamic> e, {
     required bool mine,
+    String? authorPub,
   }) async {
     final pollId = e['pollId'];
     final byId = e['byId'];
     if (pollId is! String || pollId.isEmpty || pollId.length > 128) return;
     if (byId is! String || byId.isEmpty || byId.length > 128) return;
-    final ts = e['ts'] is num
-        ? (e['ts'] as num).toInt()
-        : DateTime.now().millisecondsSinceEpoch;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    // Receipt-time clamp: future/backdated vote stamps cannot
+    // beat a poll end or overwrite a newer ballot.
+    final ts = (e['ts'] is num ? (e['ts'] as num).toInt() : nowMs).clamp(
+      nowMs - 30 * 24 * 3600 * 1000,
+      nowMs + 5 * 60 * 1000,
+    );
     final target = await db.messageById(pollId);
     if (e['kind'] == 'poll-end') {
       if (target == null || !target.isPoll || target.deleted) return;
@@ -2304,8 +2633,11 @@ class SyncEngine {
       }
       if (target.poll!.endAt > 0 && ts > target.poll!.endAt) return;
     }
-    final voterPub = e['_voterPub'] is String ? e['_voterPub'] as String : null;
+    // Voter pubkey comes from the envelope author, never a
+    // self-claimed inner field.
+    final voterPub = authorPub ?? (mine ? _pubkey : null);
     final existing = await db.pollVote(room, pollId, byId);
+    if (existing != null && ts < existing.ts) return; // stale ballot
     if (existing?.voterPub != null &&
         voterPub != null &&
         existing!.voterPub != voterPub) {
@@ -2500,7 +2832,10 @@ extension SyncMedia on SyncEngine {
           return false;
         }
         final chunk = manifest.chunks[i];
-        final cipher = await blossom.download(chunk.url!);
+        final cipher = await blossom.download(
+          chunk.url!,
+          maxBytes: chunk.size + 1024,
+        );
         if (cipher == null) {
           await persist('failed', i);
           return false;
@@ -2549,6 +2884,11 @@ extension SyncMedia on SyncEngine {
 
   Future<void> _makeThumbnail(Message message) async {
     if (!message.isImage || message.mediaPath == null) return;
+    // No thumbnail for view-once / disappearing / GIF / quarantine.
+    if (message.viewOnce || message.expiresAt != null || message.isGif) {
+      return;
+    }
+    if ((message.mediaName ?? '').endsWith('.quarantine')) return;
     final thumb = await mediaStore.thumbnailFor(
       chatId: message.chatId,
       messageId: message.id,
@@ -2557,44 +2897,102 @@ extension SyncMedia on SyncEngine {
     if (thumb != null) await db.setThumbPath(message.id, thumb.path);
   }
 
-  /// Received media lands on THIS phone's storage; the delivery
-  /// copy (inline data / hosted URL) is then cleared from SQLite.
+  /// Gallery eligibility: view-once, disappearing, locked-chat
+  /// and quarantined media NEVER reach the gallery.
+  Future<bool> _galleryAllowed(
+    Message message, {
+    bool quarantine = false,
+  }) async {
+    if (message.viewOnce || message.expiresAt != null || quarantine) {
+      return false;
+    }
+    final chat = await db.chat(message.chatId);
+    if (chat?.lockedChat ?? false) return false;
+    return switch (chat?.mediaVisibility) {
+      'hide' => false,
+      'show' => true,
+      _ => deviceFirst.saveToGallery,
+    };
+  }
+
+  /// Received media lands on THIS phone's storage via ONE save
+  /// path; the delivery copy is then cleared and the server
+  /// relay copy ACK-purged ONLY after the file is stored.
+  /// Failure/reject never ACKs.
   Future<void> _saveInboundMedia(Message message) async {
+    if (!_transfersInFlight.add(message.id)) return; // in-flight lock
     try {
       if (message.mediaChunks != null) {
         final ok = await _downloadChunked(message);
-        if (!ok && !_pausedTransfers.contains(message.id)) {
-          onDownloadFailed?.call(
-            message,
-            'Download paused or failed — tap Retry to resume.',
-          );
+        if (!ok) {
+          if (!_pausedTransfers.contains(message.id)) {
+            onDownloadFailed?.call(
+              message,
+              'Download paused or failed — tap Retry to resume.',
+            );
+          }
+          return; // no ACK on failure
         }
+        final stored = await db.messageById(message.id);
+        if (stored?.mediaPath == null) return;
+        // Chunked verdict + gallery + ACK tail.
+        final file = File(stored!.mediaPath!);
+        final head = await file
+            .openRead(0, 16)
+            .fold<List<int>>([], (a, b) => [...a, ...b]);
+        final verdict = mediaVerdict(
+          head: head,
+          declaredMime: stored.mediaType,
+          sizeBytes: await file.length(),
+        );
+        if (verdict.verdict == MediaVerdict.reject) {
+          await AppDatabase.purgeFiles([stored.mediaPath, stored.thumbPath]);
+          await db.updateMessageMedia(
+            stored.copyWith(mediaPath: null, thumbPath: null),
+          );
+          onDownloadFailed?.call(message, 'That file was rejected.');
+          return; // no ACK
+        }
+        final quarantine = verdict.verdict == MediaVerdict.quarantine;
+        var finalMsg = stored;
+        if (quarantine) {
+          final renamed = await file.rename('${file.path}.quarantine');
+          finalMsg = stored.copyWith(mediaPath: renamed.path);
+          await db.updateMessageMedia(finalMsg);
+        }
+        if (await _galleryAllowed(finalMsg, quarantine: quarantine)) {
+          try {
+            await mediaStore.saveReceived(
+              chatId: finalMsg.chatId,
+              messageId: finalMsg.id,
+              fileName: finalMsg.mediaName ?? 'file',
+              bytes: await File(finalMsg.mediaPath!).readAsBytes(),
+              mimeType: finalMsg.mediaType,
+              saveToGallery: true,
+            );
+          } catch (_) {}
+        }
+        await _makeThumbnail(finalMsg);
+        onChanged?.call();
+        await _ackStored(finalMsg); // stored: purge relay copy
         return;
       }
       File? saved;
+      var rejected = false;
+      List<int>? plainBytes;
       if (message.mediaData != null) {
         final comma = message.mediaData!.indexOf(',');
         if (comma > 0 && message.mediaData!.length < 2 * 1024 * 1024) {
-          final bytes = base64Decode(message.mediaData!.substring(comma + 1));
-          final verdict = mediaVerdict(
-            head: bytes.take(16).toList(),
-            declaredMime: message.mediaType,
-            sizeBytes: bytes.length,
-          );
-          if (verdict.verdict != MediaVerdict.reject) {
-            saved = await _saveReceivedBytes(
-              message,
-              bytes,
-              quarantine: verdict.verdict == MediaVerdict.quarantine,
-            );
-          }
+          plainBytes = base64Decode(message.mediaData!.substring(comma + 1));
         }
       } else if (message.mediaUrl != null) {
-        var bytes = await blossom.download(message.mediaUrl!);
+        var bytes = await blossom.download(
+          message.mediaUrl!,
+          maxBytes: message.mediaSize > 0
+              ? message.mediaSize + 1024 * 1024
+              : 512 * 1024 * 1024,
+        );
         if (bytes != null && message.mediaKey != null) {
-          // Hosted ciphertext: verify hash + AES-GCM decrypt on
-          // this phone. Tamper/wrong key throws -> delivery copy
-          // kept, nothing corrupt saved.
           bytes = await MediaCrypto.decrypt(
             bytes,
             keyB64: message.mediaKey!,
@@ -2602,37 +3000,22 @@ extension SyncMedia on SyncEngine {
             hashHex: message.mediaHash,
           );
         }
-        if (bytes != null) {
-          final verdict = mediaVerdict(
-            head: bytes.take(16).toList(),
-            declaredMime: message.mediaType,
-            sizeBytes: bytes.length,
+        plainBytes = bytes;
+      }
+      if (plainBytes != null) {
+        final verdict = mediaVerdict(
+          head: plainBytes.take(16).toList(),
+          declaredMime: message.mediaType,
+          sizeBytes: plainBytes.length,
+        );
+        if (verdict.verdict == MediaVerdict.reject) {
+          rejected = true;
+        } else {
+          saved = await _saveReceivedBytes(
+            message,
+            plainBytes,
+            quarantine: verdict.verdict == MediaVerdict.quarantine,
           );
-          if (verdict.verdict != MediaVerdict.reject) {
-            saved = await _saveReceivedBytes(
-              message,
-              bytes,
-              quarantine: verdict.verdict == MediaVerdict.quarantine,
-            );
-          }
-          // Per-chat override (media visibility): hide = private
-          // app storage only, show = gallery, default = global
-          // Save-to-Gallery setting (ON by default).
-          final chat = await db.chat(message.chatId);
-          final gallery = switch (chat?.mediaVisibility) {
-            'hide' => false,
-            'show' => true,
-            _ => deviceFirst.saveToGallery,
-          };
-          final result = await mediaStore.saveReceived(
-            chatId: message.chatId,
-            messageId: message.id,
-            fileName: message.mediaName ?? 'file',
-            bytes: bytes,
-            mimeType: message.mediaType,
-            saveToGallery: gallery,
-          );
-          saved = result.file;
         }
       }
       if (saved != null) {
@@ -2641,15 +3024,16 @@ extension SyncMedia on SyncEngine {
         );
         await _makeThumbnail(message.copyWith(mediaPath: saved.path));
         onChanged?.call();
+        await _ackStored(message); // only after stored
       } else if (message.hasMedia) {
         onDownloadFailed?.call(
           message,
-          'Could not download ${message.mediaName ?? 'media'}. '
-          'Check connection and retry.',
+          rejected
+              ? 'That file was rejected.'
+              : 'Could not download ${message.mediaName ?? 'media'}. '
+                    'Check connection and retry.',
         );
-        // Stored on device (private + gallery per setting):
-        // purge the server relay copy.
-        await _ackStored(message);
+        // NEVER ack a failure/reject: relay copy is the retry.
       }
     } catch (_) {
       onDownloadFailed?.call(
@@ -2657,26 +3041,19 @@ extension SyncMedia on SyncEngine {
         'Could not download ${message.mediaName ?? 'media'}. '
         'Check connection and retry.',
       );
+    } finally {
+      _transfersInFlight.remove(message.id);
     }
   }
 
-  /// Private app storage always; gallery copy only when the
-  /// per-chat visibility / global Save-to-Gallery allows and the
-  /// media is neither view-once nor quarantined.
+  /// The single received-bytes save path: private storage
+  /// always, gallery only when [_galleryAllowed].
   Future<File> _saveReceivedBytes(
     Message message,
     List<int> bytes, {
     bool quarantine = false,
   }) async {
-    final chat = await db.chat(message.chatId);
-    final gallery =
-        !message.viewOnce &&
-        !quarantine &&
-        switch (chat?.mediaVisibility) {
-          'hide' => false,
-          'show' => true,
-          _ => deviceFirst.saveToGallery,
-        };
+    final gallery = await _galleryAllowed(message, quarantine: quarantine);
     final result = await mediaStore.saveReceived(
       chatId: message.chatId,
       messageId: message.id,

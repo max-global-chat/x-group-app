@@ -8,7 +8,10 @@ import 'package:libsignal/libsignal.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../database.dart';
+import '../group_meta.dart';
+import '../group_roles.dart';
 import '../identity_service.dart';
+import '../privacy/privacy_database.dart';
 import '../transport/nostr_event.dart';
 import 'signal_stores.dart';
 
@@ -238,6 +241,7 @@ class SignalCrypto implements CryptoService {
 
   Future<bool> _publishBundle(String room) async {
     if (!_ready || !Rooms.isValid(room)) return false;
+    if (!await _ownEligible(room)) return false; // waiting/banned: no bundle
     final publish = publishChannel;
     if (publish == null) return false;
     try {
@@ -261,6 +265,115 @@ class SignalCrypto implements CryptoService {
     if (peerPub == _myPub || !_hex64.hasMatch(peerPub)) return false;
     return Rooms.dmParty(room, peerPub);
   }
+
+  /// Membership gate for ALL key material (bundle/keyreq/
+  /// archive/fanout): waiting/banned/removed/full outsiders get
+  /// NO keys, and I publish/ask for none while waiting/banned.
+  Future<bool> _ownEligible(String room) async {
+    if (Rooms.isDm(room)) return true;
+    final chat = await db.chat(room);
+    if (chat == null) return true; // no local join state yet
+    if (chat.left) return false;
+    return chat.joinState == 'joined';
+  }
+
+  Future<bool> _peerEligible(
+    String room,
+    String peerPub, {
+    String? deviceId,
+  }) async {
+    if (!_dmEligible(room, peerPub)) return false;
+    if (await db.isBlocked(pubkey: peerPub, deviceId: deviceId)) {
+      return false;
+    }
+    if (Rooms.isDm(room)) return true;
+    if (!await _ownEligible(room)) return false;
+    final meta = await db.groupMetaJson(room);
+    if (meta == null) return true; // no meta yet: open group
+    final safety = GroupSafety.fromMeta(meta['safety']);
+    final memberCount = (meta['memberCount'] as num?)?.toInt() ?? 0;
+    final needsCheck =
+        safety.approveJoin ||
+        safety.banned.isNotEmpty ||
+        safety.removed.isNotEmpty ||
+        memberCount >= GroupCap.maxMembers;
+    if (!needsCheck) return true;
+    var id = deviceId;
+    id ??= await db.boundDeviceId(room, peerPub);
+    if (id == null || id.isEmpty) {
+      // Unknown device: only an approval entry naming this
+      // pubkey makes them a member of an approval group; a
+      // ban/removal entry naming it excludes them anywhere.
+      bool listed(List<List<dynamic>> list) =>
+          list.any((e) => e.length > 2 && e[2] == peerPub);
+      if (listed(safety.banned) || listed(safety.removed)) return false;
+      if (safety.approveJoin) return listed(safety.approved);
+      return memberCount < GroupCap.maxMembers ||
+          (await knownMembers(room)).contains(peerPub);
+    }
+    if (GroupRoles.roleOf(meta, id).isPrivileged) {
+      return safety.bannedAt(id) == 0;
+    }
+    var joinedAfter = 0;
+    for (final row in await db.membersSeen(room)) {
+      if (row['member_id'] == id) {
+        joinedAfter = (row['joined_at'] as int?) ?? 0;
+      }
+    }
+    final state = safety.stateFor(id, joinedAfterMs: joinedAfter);
+    if (state == 'banned' || state == 'removed' || state == 'declined') {
+      return false;
+    }
+    if (safety.approveJoin && state != 'approved') return false;
+    if (memberCount >= GroupCap.maxMembers &&
+        state != 'approved' &&
+        !(await knownMembers(room)).contains(peerPub)) {
+      return false; // full: outsiders get no keys
+    }
+    return true;
+  }
+
+  @override
+  Future<void> purgeRoomMember(
+    String room, {
+    String? pubkey,
+    String? deviceId,
+  }) => _serialized(() async {
+    final pubs = <String>{if (pubkey != null && pubkey.isNotEmpty) pubkey};
+    if (deviceId != null && deviceId.isNotEmpty) {
+      final bound = await db.boundPubkey(room, deviceId);
+      if (bound != null) pubs.add(bound);
+      try {
+        final rows = await _raw.query(
+          'signal_bundles',
+          columns: ['pubkey'],
+          where: 'device_id = ?',
+          whereArgs: [deviceId],
+        );
+        pubs.addAll(rows.map((r) => r['pubkey']! as String));
+      } catch (_) {}
+    }
+    for (final pub in pubs) {
+      await _raw.delete(
+        'signal_room_members',
+        where: 'room = ? AND pubkey = ?',
+        whereArgs: [room, pub],
+      );
+      await _raw.delete(
+        'signal_dist_sent',
+        where: 'room = ? AND pubkey = ?',
+        whereArgs: [room, pub],
+      );
+      await _raw.delete(
+        'signal_known',
+        where: 'room = ? AND pubkey = ?',
+        whereArgs: [room, pub],
+      );
+    }
+    // Rotate so the purged member's copy of my old sender key
+    // cannot read anything sent from now on.
+    await _rotate(room);
+  });
 
   @override
   Future<String> ingestBundle(String room, Map<String, dynamic> event) =>
@@ -291,6 +404,33 @@ class SignalCrypto implements CryptoService {
     if (pub == _myPub) return 'self';
     if (!_validBundleShape(bundle)) return 'bad-bundle';
     if (!_dmEligible(room, pub)) return 'dm-third-party';
+    final bundleDevice = bundle['deviceId'];
+    if (bundleDevice is! String ||
+        bundleDevice.isEmpty ||
+        bundleDevice.length > 128) {
+      return 'bad-bundle';
+    }
+    if (!await _peerEligible(room, pub, deviceId: bundleDevice)) {
+      return 'not-member';
+    }
+    // deviceId<->pubkey binding (TOFU pin from the signed
+    // bundle): any conflict with an existing pin rejects.
+    final pinnedPub = await db.boundPubkey(room, bundleDevice);
+    if (pinnedPub != null && pinnedPub != pub) return 'binding-conflict';
+    final pinnedDevice = await db.boundDeviceId(room, pub);
+    if (pinnedDevice != null && pinnedDevice != bundleDevice) {
+      return 'binding-conflict';
+    }
+    try {
+      final clash = await _raw.query(
+        'signal_bundles',
+        columns: ['pubkey'],
+        where: 'device_id = ? AND pubkey != ?',
+        whereArgs: [bundleDevice, pub],
+        limit: 1,
+      );
+      if (clash.isNotEmpty) return 'binding-conflict';
+    } catch (_) {}
 
     final prevRows = await _raw.query(
       'signal_bundles',
@@ -322,6 +462,14 @@ class SignalCrypto implements CryptoService {
       'pubkey': pub,
       'last_seen': DateTime.now().millisecondsSinceEpoch,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    if (Rooms.isGroup(room)) {
+      await db.noteMemberSeen(
+        room,
+        memberId: bundleDevice,
+        pubkey: pub,
+        pubkeyTrusted: true,
+      );
+    }
 
     if (identityChanged) {
       onIdentityChanged?.call(pub);
@@ -690,6 +838,25 @@ class SignalCrypto implements CryptoService {
         prevTs: DateTime.now().millisecondsSinceEpoch,
       );
       await _createDistribution(room);
+      for (final pub in await knownMembers(room)) {
+        if (!await _peerEligible(room, pub)) {
+          await _raw.delete(
+            'signal_room_members',
+            where: 'room = ? AND pubkey = ?',
+            whereArgs: [room, pub],
+          );
+          await _raw.delete(
+            'signal_dist_sent',
+            where: 'room = ? AND pubkey = ?',
+            whereArgs: [room, pub],
+          );
+          await _raw.delete(
+            'signal_known',
+            where: 'room = ? AND pubkey = ?',
+            whereArgs: [room, pub],
+          );
+        }
+      }
       for (final pub in fanoutTargets(await knownMembers(room))) {
         if (_dmEligible(room, pub)) {
           await _sendDistributionTo(room, pub);
@@ -767,7 +934,7 @@ class SignalCrypto implements CryptoService {
     String dist,
     Uint8List bytes,
   ) async {
-    if (!_dmEligible(room, peerPub)) return false;
+    if (!await _peerEligible(room, peerPub)) return false;
     final publish = publishChannel;
     if (publish == null) return false;
     try {
@@ -814,7 +981,7 @@ class SignalCrypto implements CryptoService {
   }
 
   Future<bool> _sendArchiveTo(String room, String peerPub) async {
-    if (!_dmEligible(room, peerPub)) return false;
+    if (!await _peerEligible(room, peerPub)) return false;
     final st = await _roomKey(room);
     final rows = await _raw.query(
       'signal_archive',
@@ -873,6 +1040,7 @@ class SignalCrypto implements CryptoService {
       return 'room-mismatch';
     }
     if (!_dmEligible(room, from)) return 'dm-third-party';
+    if (!await _peerEligible(room, from)) return 'not-member';
     final dedupeKey =
         '$room|$from|${object['dist']}|${object['type']}|${object['body']}';
     if (_seenKeyDist.contains(dedupeKey)) return 'duplicate';
@@ -959,6 +1127,7 @@ class SignalCrypto implements CryptoService {
       return false;
     }
     if (!_dmEligible(room, senderPub)) return false;
+    if (!await _ownEligible(room)) return false;
     final publish = publishChannel;
     if (publish == null) return false;
     final key = '$room:$senderPub:${dist ?? ''}';
@@ -1014,6 +1183,7 @@ class SignalCrypto implements CryptoService {
     }
     if (req['room'] != null && req['room'] != room) return 'room-mismatch';
     if (!_dmEligible(room, from)) return 'dm-third-party';
+    if (!await _peerEligible(room, from)) return 'not-member';
     final ts = req['ts'];
     if (ts is! num ||
         (DateTime.now().millisecondsSinceEpoch - ts.toInt()).abs() >
@@ -1076,6 +1246,7 @@ class SignalCrypto implements CryptoService {
     Map<String, dynamic> object,
   ) async {
     if (!_ready || !Rooms.isValid(room)) return null;
+    if (!await _ownEligible(room)) return null;
     try {
       var st = await _roomKey(room);
       if (st.dist != null &&
@@ -1141,7 +1312,7 @@ class SignalCrypto implements CryptoService {
       return null;
     }
     if (from == _myPub) return null; // own echo; local copy exists
-    if (!_dmEligible(room, from)) return null;
+    if (!await _peerEligible(room, from)) return null;
     try {
       final bytes = base64Decode(skm);
       // Embedded distribution id is authoritative (PWA store lookup

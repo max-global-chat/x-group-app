@@ -210,6 +210,72 @@ String? sniffMime(List<int> head) {
   return null;
 }
 
+/// Header-only image dimensions (PNG/GIF/JPEG/WebP) so a crafted
+/// decompression bomb is rejected BEFORE a full decode allocates
+/// width*height pixels. Null = unknown format (caller caps bytes).
+({int width, int height})? imageDimensions(List<int> b) {
+  int be32(int o) => o + 4 <= b.length
+      ? (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]
+      : 0;
+  int be16(int o) => o + 2 <= b.length ? (b[o] << 8) | b[o + 1] : 0;
+  int le16(int o) => o + 2 <= b.length ? b[o] | (b[o + 1] << 8) : 0;
+  int le24(int o) =>
+      o + 3 <= b.length ? b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) : 0;
+  if (b.length >= 24 && b[0] == 0x89 && b[1] == 0x50) {
+    return (width: be32(16), height: be32(20)); // PNG IHDR
+  }
+  if (b.length >= 10 && b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) {
+    return (width: le16(6), height: le16(8)); // GIF
+  }
+  if (b.length >= 30 &&
+      String.fromCharCodes(b.take(4)) == 'RIFF' &&
+      String.fromCharCodes(b.skip(8).take(4)) == 'WEBP') {
+    final kind = String.fromCharCodes(b.skip(12).take(4));
+    if (kind == 'VP8X') {
+      return (width: le24(24) + 1, height: le24(27) + 1);
+    }
+    if (kind == 'VP8L' && b.length >= 25) {
+      final v = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24);
+      return (width: (v & 0x3FFF) + 1, height: ((v >> 14) & 0x3FFF) + 1);
+    }
+    if (kind == 'VP8 ' && b.length >= 30) {
+      return (width: le16(26) & 0x3FFF, height: le16(28) & 0x3FFF);
+    }
+    return null;
+  }
+  if (b.length >= 4 && b[0] == 0xFF && b[1] == 0xD8) {
+    var o = 2; // JPEG: walk segments to a Start-Of-Frame
+    while (o + 9 < b.length) {
+      if (b[o] != 0xFF) return null;
+      final marker = b[o + 1];
+      if (marker >= 0xC0 &&
+          marker <= 0xCF &&
+          marker != 0xC4 &&
+          marker != 0xC8) {
+        return (width: be16(o + 7), height: be16(o + 5));
+      }
+      final len = be16(o + 2);
+      if (len < 2) return null;
+      o += 2 + len;
+    }
+  }
+  return null;
+}
+
+bool imageDimensionsSafe(
+  List<int> head, {
+  int maxSide = 8192,
+  int maxPixels = 40000000,
+}) {
+  final d = imageDimensions(head);
+  if (d == null) return true;
+  return d.width > 0 &&
+      d.height > 0 &&
+      d.width <= maxSide &&
+      d.height <= maxSide &&
+      d.width * d.height <= maxPixels;
+}
+
 enum MediaVerdict { ok, quarantine, reject }
 
 /// Upload/download quarantine decision. Executables/scripts are
@@ -269,10 +335,20 @@ bool mediaUrlAllowed(String? url) {
     return false;
   }
   if (host.endsWith('.local') || host.endsWith('.internal')) return false;
-  // IP literals (v4/v6) are never legitimate Blossom/CDN hosts here.
-  if (RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(host)) return false;
-  if (host.contains(':')) return false;
-  return host.contains('.');
+  // Non-canonical IP spellings (0x7f000001, 2130706433, 0177.0.0.1,
+  // 127.1, trailing-dot / percent / underscore hosts) are SSRF
+  // spellings, never legitimate Blossom/CDN hosts here.
+  if (host.endsWith('.') || host.contains('%') || host.contains('_')) {
+    return false;
+  }
+  if (host.contains(':')) return false; // IPv6 literal
+  final labels = host.split('.');
+  if (labels.length < 2 || labels.any((l) => l.isEmpty)) return false;
+  bool numericLabel(String l) =>
+      RegExp(r'^(0[xX][0-9a-fA-F]+|\d+)$').hasMatch(l);
+  if (labels.every(numericLabel)) return false; // any IP spelling
+  if (numericLabel(labels.last)) return false;
+  return true;
 }
 
 /// Constant-shape checksum check: expected sha256 hex (64) vs
@@ -439,6 +515,9 @@ String? toggleChecklistItem(String body, int index) {
   if (m.deleted) return (allowed: false, reason: 'Message was deleted.');
   if (m.locked) {
     return (allowed: false, reason: 'Locked messages cannot be forwarded.');
+  }
+  if (m.viewOnce) {
+    return (allowed: false, reason: 'View-once messages cannot be forwarded.');
   }
   if (m.expiresAt != null) {
     return (
@@ -656,7 +735,7 @@ SmartQuery parseSmartQuery(String raw) {
 }
 
 bool smartMatches(Message m, SmartQuery q) {
-  if (m.deleted || m.locked) return false;
+  if (m.deleted || m.locked || m.viewOnce || m.expiresAt != null) return false;
   if (q.from != null && m.sender.toLowerCase() != q.from) return false;
   if (q.hasMedia && !m.hasMedia) return false;
   if (q.hasPoll && !m.isPoll) return false;

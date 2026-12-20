@@ -141,7 +141,7 @@ bool messageMatchesSearch(
   required String query,
   MessageSearchKind kind = MessageSearchKind.all,
 }) {
-  if (m.deleted || m.locked) return false;
+  if (m.deleted || m.locked || m.viewOnce || m.expiresAt != null) return false;
   final q = query.trim().toLowerCase();
   if (q.isNotEmpty &&
       !m.body.toLowerCase().contains(q) &&
@@ -182,12 +182,14 @@ const reminderPresets = <(String, Duration)>[
 /// Forwardable = readable content we can re-send through the
 /// normal encrypted path. Locked/deleted/poll messages are not
 /// forwarded (a poll's votes belong to its original chat).
-bool isForwardable(Message m) => !m.deleted && !m.locked && !m.isPoll;
+bool isForwardable(Message m) =>
+    !m.deleted && !m.locked && !m.isPoll && !m.viewOnce && m.expiresAt == null;
 
 /// Text to forward when the original media file is not on this
 /// phone: caption if any, else an honest placeholder naming the
 /// file (never a dead server link — media keys stay in-chat).
 String forwardFallbackText(Message m) {
+  if (m.viewOnce || m.expiresAt != null || m.locked || m.deleted) return '';
   if (m.body.trim().isNotEmpty) return m.body.trim();
   if (m.hasMedia) return '📎 ${m.mediaName ?? 'File'} (forwarded)';
   return '';

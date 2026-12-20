@@ -13,6 +13,23 @@ enum NetworkKind { wifi, mobile, roaming, offline, unknown }
 
 enum MediaKind { photo, audio, video, document }
 
+/// Map platform connectivity names (connectivity_plus style) to a
+/// kind, for app_state to wire when/if it observes them. Unknown
+/// names stay unknown — never guessed as Wi-Fi.
+NetworkKind networkKindFromNames(Iterable<String> names) {
+  final set = names.map((n) => n.toLowerCase()).toSet();
+  if (set.contains('wifi') || set.contains('ethernet')) {
+    return NetworkKind.wifi;
+  }
+  if (set.contains('mobile') || set.contains('cellular')) {
+    return NetworkKind.mobile;
+  }
+  if (set.contains('none') || set.contains('offline')) {
+    return NetworkKind.offline;
+  }
+  return NetworkKind.unknown;
+}
+
 MediaKind mediaKindOf({String? mimeType, String? fileName}) {
   final mime = (mimeType ?? '').toLowerCase();
   if (mime.startsWith('image/')) return MediaKind.photo;
@@ -63,8 +80,9 @@ class DeviceFirstSettings {
 
   bool shouldAutoDownload(MediaKind kind, NetworkKind network) {
     // Roaming never auto-downloads (surprise-bill guard); the
-    // user can still tap to download. Offline/unknown: photos
-    // and audio follow the mobile rule once a link returns.
+    // user can still tap to download. No connectivity plugin is
+    // bundled, so unknown is honest: it follows the MOBILE rule
+    // (never the Wi-Fi rule) until app_state wires a real kind.
     return switch (network) {
       NetworkKind.wifi => wifi[kind] ?? false,
       NetworkKind.mobile || NetworkKind.unknown => mobile[kind] ?? false,

@@ -85,7 +85,17 @@ class _ChatGalleryScreenState extends State<ChatGalleryScreen> {
   @override
   Widget build(BuildContext context) {
     final failures = widget.state.downloadFailures[widget.chat.id] ?? const [];
-    final visible = _media.where(_matches).toList();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final visible = _media
+        .where(
+          (m) =>
+              !m.viewOnce &&
+              !m.locked &&
+              !m.deleted &&
+              (m.expiresAt == null || m.expiresAt! > now),
+        )
+        .where(_matches)
+        .toList();
     return Scaffold(
       appBar: AppBar(title: Text('${_chat.title} · Media')),
       body: Column(
@@ -174,7 +184,10 @@ class _ChatGalleryScreenState extends State<ChatGalleryScreen> {
                     itemCount: visible.length,
                     itemBuilder: (context, i) {
                       final m = visible[i];
-                      if (m.isImage && m.mediaOnDevice && m.thumbPath == null) {
+                      if (m.isImage &&
+                          !m.isGif &&
+                          m.mediaOnDevice &&
+                          m.thumbPath == null) {
                         WidgetsBinding.instance.addPostFrameCallback(
                           (_) => widget.state.ensureThumbnail(m),
                         );

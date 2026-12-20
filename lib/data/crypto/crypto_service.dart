@@ -69,4 +69,8 @@ abstract interface class CryptoService {
 
   /// Room members (pubkeys) whose bundles we hold for [room].
   Future<List<String>> knownMembers(String room);
+
+  /// Ban/remove: purge the member from the room key roster and
+  /// rotate my sender key so they cannot read future messages.
+  Future<void> purgeRoomMember(String room, {String? pubkey, String? deviceId});
 }

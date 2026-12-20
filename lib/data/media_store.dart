@@ -6,6 +6,7 @@ import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 
 import 'gallery_saver.dart';
+import 'hardening.dart';
 
 /// On-device media store — the WhatsApp model the user asked for:
 /// chats and media live on the USER'S phone storage, not ours.
@@ -27,11 +28,14 @@ class MediaStore {
   }
 
   static String safeName(String name) {
-    final cleaned = name.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_');
-    final trimmed = cleaned.trim();
-    return trimmed.isEmpty
-        ? 'file'
-        : trimmed.substring(0, trimmed.length.clamp(0, 120));
+    var cleaned = name.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_');
+    cleaned = cleaned.trim();
+    // Dot-names ('.', '..', '...', '.hidden') are path tricks /
+    // hidden files, never legitimate media names.
+    cleaned = cleaned.replaceFirst(RegExp(r'^\.+'), '');
+    cleaned = cleaned.replaceFirst(RegExp(r'[. ]+$'), '');
+    if (cleaned.isEmpty) return 'file';
+    return cleaned.substring(0, cleaned.length.clamp(0, 120));
   }
 
   /// Copy a picked file into this chat's on-device folder.
@@ -195,7 +199,18 @@ extension MediaStoreThumbs on MediaStore {
     );
     if (await dest.exists() && await dest.length() > 0) return dest;
     try {
-      final bytes = await File(sourcePath).readAsBytes();
+      final source = File(sourcePath);
+      // GIFs keep their animation: never flatten to a JPEG thumb.
+      if (sourcePath.toLowerCase().endsWith('.gif')) return null;
+      if (await source.length() > 32 * 1024 * 1024) return null;
+      final bytes = await source.readAsBytes();
+      if (bytes.length >= 4 &&
+          bytes[0] == 0x47 &&
+          bytes[1] == 0x49 &&
+          bytes[2] == 0x46) {
+        return null;
+      }
+      if (!imageDimensionsSafe(bytes)) return null;
       final decoded = img.decodeImage(bytes);
       if (decoded == null) return null;
       final oriented = img.bakeOrientation(decoded);

@@ -371,6 +371,7 @@ void main() {
       memberId: peer.deviceId!,
       name: 'Bala',
       pubkey: peer.publicKeyHex,
+      pubkeyTrusted: true,
     );
     final timerMeta = baseMeta(
       name: 'Family',

@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../core/ids.dart';
 import 'database.dart';
+import 'hardening.dart';
 import 'models.dart';
 
 /// Sticker creation, on-device only (no cloud AI / background
@@ -25,6 +26,12 @@ abstract final class StickerMaker {
   /// alpha dilation for transparent sources, a rounded white
   /// frame for opaque photos.
   static Uint8List? make(List<int> input, {bool outline = true}) {
+    // Dimension precheck before decode (decompression bomb) +
+    // input byte cap.
+    if (input.length > 16 * 1024 * 1024) return null;
+    if (!imageDimensionsSafe(input, maxSide: 4096, maxPixels: 16000000)) {
+      return null;
+    }
     final decoded = img.decodeImage(Uint8List.fromList(input));
     if (decoded == null) return null;
     var image = img.bakeOrientation(decoded);
@@ -237,9 +244,20 @@ abstract final class StickerZip {
         bytes = Uint8List.fromList(comp);
       } else if (method == 8) {
         try {
-          bytes = Uint8List.fromList(
-            ZLibCodec(raw: true).decoder.convert(comp),
-          );
+          // Streaming inflate with a hard cap: a lying header
+          // must not expand unbounded in memory (zip bomb).
+          final out = <int>[];
+          final sink = ZLibCodec(
+            raw: true,
+          ).decoder.startChunkedConversion(_CappedSink(out, maxEntryBytes));
+          const step = 64 * 1024;
+          for (var i = 0; i < comp.length; i += step) {
+            sink.add(comp.sublist(i, math.min(i + step, comp.length)));
+          }
+          sink.close();
+          bytes = Uint8List.fromList(out);
+        } on FormatException {
+          rethrow;
         } catch (_) {
           throw const FormatException('That zip file is damaged.');
         }
@@ -249,11 +267,11 @@ abstract final class StickerZip {
           'Re-zip it with standard compression.',
         );
       }
-      if (bytes.length != rawSize && rawSize != 0) {
-        // Declared size lied (zip bomb guard): trust actual bytes.
-        if (bytes.length > maxEntryBytes) {
-          throw const FormatException('A sticker in the pack is too large.');
-        }
+      if (bytes.length > maxEntryBytes) {
+        throw const FormatException('A sticker in the pack is too large.');
+      }
+      if (!imageDimensionsSafe(bytes, maxSide: 4096, maxPixels: 16000000)) {
+        throw const FormatException('A sticker image is too large.');
       }
       out.add((p.basename(name), bytes));
     }
@@ -360,6 +378,11 @@ class StickerService {
   /// Favourite a received sticker message: copy its on-device
   /// image (or inline data) into the library.
   Future<Sticker> favouriteReceived(Message message) async {
+    if (message.viewOnce || message.expiresAt != null || message.locked) {
+      throw const FormatException(
+        'View-once and disappearing media cannot be saved.',
+      );
+    }
     List<int>? bytes;
     if (message.mediaPath != null) {
       final f = File(message.mediaPath!);
@@ -397,4 +420,20 @@ class StickerService {
       await File(sticker.path).delete();
     } catch (_) {}
   }
+}
+
+class _CappedSink implements Sink<List<int>> {
+  _CappedSink(this.out, this.cap);
+  final List<int> out;
+  final int cap;
+  @override
+  void add(List<int> chunk) {
+    if (out.length + chunk.length > cap) {
+      throw const FormatException('A sticker in the pack is too large.');
+    }
+    out.addAll(chunk);
+  }
+
+  @override
+  void close() {}
 }

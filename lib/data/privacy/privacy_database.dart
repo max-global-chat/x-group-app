@@ -153,6 +153,9 @@ extension AppDatabasePrivacy on AppDatabase {
   }) async {
     final msg = await messageById(messageId);
     if (msg == null) return null;
+    // Scrub thumb + chunk manifest + files too: a surviving
+    // thumbnail is the view-once image, just smaller.
+    await AppDatabase.purgeFiles([msg.thumbPath]);
     await _db.update(
       'messages',
       {
@@ -167,9 +170,17 @@ extension AppDatabasePrivacy on AppDatabase {
         'media_iv': null,
         'media_tag': null,
         'media_hash': null,
+        'media_chunks': null,
+        'thumb_path': null,
+        'reply_to_snippet': null,
         'view_once_opened': markOpened ? 1 : 0,
       },
       where: 'id = ?',
+      whereArgs: [messageId],
+    );
+    await _db.delete(
+      'media_transfers',
+      where: 'message_id = ?',
       whereArgs: [messageId],
     );
     return msg.mediaPath;
@@ -309,8 +320,10 @@ extension AppDatabasePrivacy on AppDatabase {
   // ---- search tabs (messages / media / links / docs) ----
   // Locked chats are excluded: their content must not surface in
   // search while the folder is locked. View-once bodies too.
-  static const _searchBase =
-      'm.deleted = 0 AND m.locked = 0 AND c.locked_chat = 0';
+  static String get _searchBase =>
+      'm.deleted = 0 AND m.locked = 0 AND c.locked_chat = 0 '
+      'AND (m.expires_at IS NULL OR m.expires_at > '
+      '${DateTime.now().millisecondsSinceEpoch})';
 
   /// Unified message search: plain text (body/media name/sender,
   /// LIKE-escaped) + optional [kind] filter. Locked chats and

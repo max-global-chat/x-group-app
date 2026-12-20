@@ -125,6 +125,10 @@ class GroupService {
   )?
   publishChannel;
 
+  /// Ban/remove hook wired by SyncEngine to crypto purge+rotate.
+  Future<void> Function(String room, String memberId, String? pubkey)?
+  onMemberRemoved;
+
   Future<bool> _publish(
     String room,
     Map<String, dynamic> object, {
@@ -274,6 +278,45 @@ class GroupService {
   /// visible changed. Gated fields follow the PWA rules exactly:
   /// admins bootstrap-or-admin+proof, timer admin+proof once
   /// admins exist, safety admin+proof always.
+  /// Info edits (name/logo/description): bound member only.
+  /// With privileged roles present an unsigned/unbound edit is
+  /// rejected (outsider defacement); infoLocked groups also
+  /// need manageGroup. Bootstrap groups (no roles/admins yet)
+  /// accept the creator's first meta.
+  Future<bool> _infoEditAllowed(
+    String roomId,
+    Map<String, dynamic> meta,
+    Map<String, dynamic> data,
+    String byId,
+  ) async {
+    final roles = rolesOf(meta);
+    final safety = GroupSafety.fromMeta(meta['safety']);
+    if (roles.isEmpty && adminsOf(meta).isEmpty) return true;
+    if (byId.isEmpty) return false;
+    if (safety.stateFor(byId) == 'banned' ||
+        safety.stateFor(byId) == 'removed') {
+      return false;
+    }
+    if (safety.approveJoin &&
+        safety.stateFor(byId) == 'waiting' &&
+        !GroupRoles.roleOf(meta, byId).isPrivileged) {
+      return false;
+    }
+    if (safety.infoLocked &&
+        !GroupRoles.can(meta, byId, GroupPerm.manageGroup)) {
+      return false;
+    }
+    final bound = await _boundDeviceIds(roomId);
+    return GroupMetaProtocol.verifyActorBound(
+      data,
+      actorId: byId,
+      roomId: roomId,
+      boundDeviceId: (pub) => bound[pub] ?? '',
+      myPubkey: myPubkey,
+      myDeviceId: myId,
+    );
+  }
+
   Future<bool> applyMeta(String roomId, Map<String, dynamic> data) async {
     if (!Rooms.isGroup(roomId)) return false;
     if (data['name'] is! String) return false;
@@ -287,7 +330,14 @@ class GroupService {
 
     // Name / logo / description: open to everyone, own clocks.
     final nameTs = GroupMetaProtocol.clock(data['nameTs'], gts, nowMs: now);
-    if (nameTs >= storedClock('nameTs')) {
+    if (nameTs >= storedClock('nameTs') &&
+        (GroupMetaProtocol.cleanName(data['name']) == meta['name'] ||
+            await _infoEditAllowed(
+              roomId,
+              meta,
+              data,
+              GroupMetaProtocol.cleanCtl(data['nameBy'], 128),
+            ))) {
       final name = GroupMetaProtocol.cleanName(data['name']);
       if (name.isNotEmpty && name != meta['name']) {
         meta['name'] = name;
@@ -296,7 +346,14 @@ class GroupService {
       if (nameTs > storedClock('nameTs')) meta['nameTs'] = nameTs;
     }
     final logoTs = GroupMetaProtocol.clock(data['logoTs'], gts, nowMs: now);
-    if (logoTs >= storedClock('logoTs')) {
+    if (logoTs >= storedClock('logoTs') &&
+        (GroupMetaProtocol.validLogo(data['logo']) == (meta['logo'] ?? '') ||
+            await _infoEditAllowed(
+              roomId,
+              meta,
+              data,
+              GroupMetaProtocol.cleanCtl(data['logoBy'], 128),
+            ))) {
       final logo = GroupMetaProtocol.validLogo(data['logo']);
       if (logo != null && logo != (meta['logo'] ?? '')) {
         meta['logo'] = logo;
@@ -312,8 +369,16 @@ class GroupService {
         gts,
         nowMs: now,
       );
-      if (descTs >= storedClock('descriptionTs')) {
-        final next = GroupMetaProtocol.cleanDescription(data['description']);
+      final nextDesc = GroupMetaProtocol.cleanDescription(data['description']);
+      if (descTs >= storedClock('descriptionTs') &&
+          (jsonEncode(nextDesc?.toJson()) ==
+                  jsonEncode(
+                    GroupMetaProtocol.cleanDescription(
+                      meta['description'],
+                    )?.toJson(),
+                  ) ||
+              await _infoEditAllowed(roomId, meta, data, nextDesc?.by ?? ''))) {
+        final next = nextDesc;
         final current = GroupMetaProtocol.cleanDescription(meta['description']);
         if (jsonEncode(next?.toJson()) != jsonEncode(current?.toJson())) {
           meta['description'] = next?.toJson();
@@ -336,24 +401,40 @@ class GroupService {
           jsonEncode(next.map((a) => a.toJson()).toList()) ==
           jsonEncode(adminsBefore.map((a) => a.toJson()).toList());
       if (!sameList) {
-        final ok = adminsBefore.isNotEmpty
-            ? by.isNotEmpty &&
-                  adminsBefore.any((a) => a.id == by) &&
-                  await _verify(
-                    data,
-                    roomId: roomId,
-                    actorId: by,
-                    clockField: 'adminsTs',
-                    requireBound: true,
-                  )
-            : by.isNotEmpty &&
-                  await _verify(
-                    data,
-                    roomId: roomId,
-                    actorId: by,
-                    clockField: 'adminsTs',
-                    requireBound: false,
-                  );
+        final rolesExist = rolesOf(meta).isNotEmpty;
+        final mirrorOk =
+            !rolesExist ||
+            jsonEncode(next.map((a) => a.toJson()).toList()) ==
+                jsonEncode(
+                  GroupRoles.adminsMirror(
+                    rolesOf(meta),
+                  ).map((a) => a.toJson()).toList(),
+                );
+        final ok =
+            mirrorOk &&
+            validateAdminTransition(
+              before: adminsBefore,
+              after: next,
+              actorId: by,
+            ) &&
+            (adminsBefore.isNotEmpty
+                ? by.isNotEmpty &&
+                      adminsBefore.any((a) => a.id == by) &&
+                      await _verify(
+                        data,
+                        roomId: roomId,
+                        actorId: by,
+                        clockField: 'adminsTs',
+                        requireBound: true,
+                      )
+                : by.isNotEmpty &&
+                      await _verify(
+                        data,
+                        roomId: roomId,
+                        actorId: by,
+                        clockField: 'adminsTs',
+                        requireBound: false,
+                      ));
         if (ok) {
           meta['admins'] = next.map((a) => a.toJson()).toList();
           meta['adminsTs'] = adminsTs;
@@ -381,7 +462,19 @@ class GroupService {
           jsonEncode(next.map((r) => r.toJson()).toList()) ==
           jsonEncode(rolesBefore.map((r) => r.toJson()).toList());
       if (!sameRoles && by.isNotEmpty) {
+        // Bootstrap owner claim only at creation: a stranger
+        // claiming owner of a long-existing ownerless group
+        // (my chat is old, claim is not mine) is a takeover.
+        var bootstrapOk = true;
+        if (rolesBefore.isEmpty && by != myId) {
+          final chat = await db.chat(roomId);
+          final created = chat?.createdAt ?? 0;
+          if (created > 0 && now - created > 60 * 60 * 1000) {
+            bootstrapOk = false;
+          }
+        }
         final ok =
+            bootstrapOk &&
             validateRoleTransition(
               before: rolesBefore,
               after: next,
@@ -536,8 +629,11 @@ class GroupService {
         await _applyOtherFields(roomId, meta, data, gts, now, adminsNow) ||
         changed;
 
-    // Member count: monotonic; an increase above what this device
-    // has itself seen needs a bound proof (poisoning guard).
+    // Member count: admin/server only. Increases AND decrease
+    // corrections need a privileged actor with a bound proof
+    // (an ordinary member inflating the count full-locks the
+    // group; deflating it bypasses the 5,000 cap). Bootstrap
+    // (no roles/admins yet) accepts the creator's signed count.
     final memberCountTs = GroupMetaProtocol.clock(
       data['memberCountTs'],
       gts,
@@ -547,26 +643,36 @@ class GroupService {
         memberCountTs >= storedClock('memberCountTs')) {
       final count = GroupCap.clampCount(data['memberCount'] as num);
       final current = (meta['memberCount'] as num?)?.toInt() ?? 0;
-      if (count > current) {
+      final by = GroupMetaProtocol.cleanCtl(data['memberCountBy'], 128);
+      if (count != current) {
+        final bootstrap = rolesOf(meta).isEmpty && adminsOf(meta).isEmpty;
+        final privileged =
+            bootstrap ||
+            GroupRoles.roleOf(meta, by).isAdminTier ||
+            adminsOf(meta).any((a) => a.id == by);
         final seen = (await db.membersSeen(roomId)).length;
-        final by = GroupMetaProtocol.cleanCtl(data['memberCountBy'], 128);
+        // A decrease may not drop below members this device has
+        // itself seen (cap bypass via fake correction).
+        final floorOk = count >= current || count >= seen;
         final allowed =
-            count <= seen ||
-            (by.isNotEmpty &&
-                await _verify(
-                  data,
-                  roomId: roomId,
-                  actorId: by,
-                  clockField: 'memberCountTs',
-                  requireBound: true,
-                ));
+            privileged &&
+            floorOk &&
+            by.isNotEmpty &&
+            await _verify(
+              data,
+              roomId: roomId,
+              actorId: by,
+              clockField: 'memberCountTs',
+              requireBound: !bootstrap,
+            );
         if (allowed) {
           meta['memberCount'] = count;
           meta['memberCountTs'] = memberCountTs;
           meta['memberCountBy'] = by;
           changed = true;
         }
-      } else if (memberCountTs > storedClock('memberCountTs')) {
+      } else if (memberCountTs > storedClock('memberCountTs') &&
+          by == meta['memberCountBy']) {
         meta['memberCountTs'] = memberCountTs;
       }
     }
@@ -715,8 +821,64 @@ class GroupService {
             jsonEncode(incoming.raw['automod'])) {
       needed.add(GroupPerm.manageAutomod);
     }
+    // Allowlist: unknown safety sub-fields may only be changed
+    // by the owner (a moderator smuggling a new field that a
+    // future build honours must not pass).
+    const knownKeys = {
+      'slowSec',
+      'slowSince',
+      'announcement',
+      'announcementSince',
+      'newMemberHold',
+      'holdSince',
+      'keywords',
+      'anonQ',
+      'anonWindows',
+      'grandfathered',
+      'grandfatherSince',
+      'approveJoin',
+      'approveSince',
+      'approved',
+      'declined',
+      'reactionsOff',
+      'removed',
+      'banned',
+      'automod',
+      'tombstones',
+      'infoLocked',
+      'editInfo',
+    };
+    final incomingKeys = incoming.raw.keys.toSet();
+    final unknownChanged = incomingKeys
+        .difference(knownKeys)
+        .any((k) => jsonEncode(incoming.raw[k]) != jsonEncode(current.raw[k]));
+    if (unknownChanged && actor.role != GroupRole.owner) return false;
+    // Rank: nobody bans/removes/declines an equal/higher rank.
+    Set<String> addedIds(
+      List<List<dynamic>> before,
+      List<List<dynamic>> after,
+    ) {
+      final beforeIds = before.map((e) => e[0] as String).toSet();
+      return after
+          .map((e) => e[0] as String)
+          .where((id) => !beforeIds.contains(id))
+          .toSet();
+    }
+
+    final targets = {
+      ...addedIds(current.banned, incoming.banned),
+      ...addedIds(current.removed, incoming.removed),
+      ...addedIds(current.declined, incoming.declined),
+    };
+    for (final id in targets) {
+      final targetRole = GroupRoles.roleOf(meta, id);
+      if (targetRole == GroupRole.owner) return false;
+      if (actor.role != GroupRole.owner && targetRole.rank >= actor.role.rank) {
+        return false;
+      }
+    }
     if (needed.isEmpty) {
-      // Unknown sub-field change: admin tier only.
+      // No recognised change: admin tier only.
       return actor.role.isAdminTier;
     }
     // Removal also rides along with a ban (setBanned records
@@ -830,7 +992,7 @@ class GroupService {
     if (chat == null || chat.left) return;
     final safety = GroupSafety.fromMeta(meta['safety']);
     final privileged = GroupRoles.roleOf(meta, myId).isPrivileged;
-    final safetyState = safety.stateFor(myId);
+    final safetyState = safety.stateFor(myId, joinedAfterMs: chat.createdAt);
     final String state;
     if (safetyState == 'banned' || safetyState == 'removed') {
       state = privileged ? 'joined' : safetyState;
@@ -856,6 +1018,34 @@ class GroupService {
     if (resolved == 'waiting') {
       unawaited(publishJoinRequest(roomId));
     }
+  }
+
+  /// Fail-closed join resolution for the join screen: when
+  /// approveJoin is on and I have no approval/grandfather epoch,
+  /// I am waiting — even if a stale chat row says joined. When
+  /// meta has not loaded yet the caller must keep checking
+  /// (metaLoaded false => waiting), never assume joined.
+  Future<String> resolveJoinState(
+    String roomId, {
+    required bool metaLoaded,
+  }) async {
+    final chat = await db.chat(roomId);
+    if (chat == null) return 'waiting';
+    if (chat.left) return 'left';
+    if (!metaLoaded) {
+      return chat.joinState == 'joined' ? 'checking' : chat.joinState;
+    }
+    final meta = await metaFor(roomId);
+    final safety = GroupSafety.fromMeta(meta['safety']);
+    if (GroupRoles.roleOf(meta, myId).isPrivileged &&
+        safety.bannedAt(myId) == 0) {
+      return 'joined';
+    }
+    final state = safety.stateFor(myId, joinedAfterMs: chat.createdAt);
+    if (state == 'approved') {
+      return isFullMeta(meta) && chat.joinState != 'joined' ? 'full' : 'joined';
+    }
+    return state; // waiting | declined | removed | banned
   }
 
   // ---- publish / mutate ----
@@ -941,10 +1131,13 @@ class GroupService {
       meta['auditTs'] = now;
       meta['auditBy'] = myId;
     }
-    // Member count only ever grows (PWA monotonic rule).
+    // Member count is admin/server-owned: ordinary members do
+    // not republish a count others would (rightly) reject.
     final derived = GroupCap.clampCount((await members(roomId)).length);
     final declared = GroupCap.clampCount(meta['memberCount'] as num?);
-    if (derived > declared) {
+    final mayCount =
+        rolesOf(meta).isEmpty || GroupRoles.roleOf(meta, myId).isAdminTier;
+    if (mayCount && derived != declared) {
       meta['memberCount'] = derived.clamp(0, GroupRoles.maxMembers);
       meta['memberCountTs'] = now;
       meta['memberCountBy'] = myId;
@@ -954,12 +1147,24 @@ class GroupService {
     return meta;
   }
 
+  Future<void> _requireInfoEdit(String roomId) async {
+    final meta = await metaFor(roomId);
+    final safety = GroupSafety.fromMeta(meta['safety']);
+    final chat = await db.chat(roomId);
+    if (chat != null && chat.joinState != 'joined') {
+      throw StateError('Join the group before editing its info.');
+    }
+    if (safety.infoLocked) _requirePerm(meta, GroupPerm.manageGroup);
+  }
+
   Future<void> setName(String roomId, String name) async {
     final clean = GroupMetaProtocol.cleanName(name);
     if (clean.isEmpty) throw ArgumentError('Group name cannot be empty.');
+    await _requireInfoEdit(roomId);
     await _mutate(roomId, (meta, now) {
       meta['name'] = clean;
       meta['nameTs'] = now;
+      meta['nameBy'] = myId;
     });
   }
 
@@ -969,13 +1174,16 @@ class GroupService {
     if (logo == null) {
       throw ArgumentError('That photo is too large or not an image.');
     }
+    await _requireInfoEdit(roomId);
     await _mutate(roomId, (meta, now) {
       meta['logo'] = logo;
       meta['logoTs'] = now;
+      meta['logoBy'] = myId;
     });
   }
 
   Future<void> setDescription(String roomId, String text) async {
+    await _requireInfoEdit(roomId);
     final clean = text.trim();
     await _mutate(roomId, (meta, now) {
       meta['description'] = clean.isEmpty
@@ -1006,17 +1214,22 @@ class GroupService {
     });
   }
 
+  List<GroupMember> _approveGrandfatherRoster = const [];
+
   Future<void> setApproveJoin(String roomId, bool value) async {
     final meta = await metaFor(roomId);
     _requirePerm(meta, GroupPerm.approveMembers);
+    _approveGrandfatherRoster = value ? await members(roomId) : const [];
     await _mutate(roomId, (m, now) {
       final safety = GroupSafety.fromMeta(m['safety'])
         ..setApproveJoin(value, now);
       // Grandfather everyone already seen, like the PWA, so
       // switching approval on does not lock out current members.
       if (value) {
-        for (final member
-            in _lastKnownMembers[roomId] ?? const <GroupMember>[]) {
+        // Epoch + explicit grandfather list from the LIVE roster
+        // (lastKnown may be empty on a fresh open).
+        safety.raw['grandfatherSince'] = now;
+        for (final member in _approveGrandfatherRoster) {
           if (member.id != myId) {
             safety.decide(
               member.id,
@@ -1133,6 +1346,27 @@ class GroupService {
             ? 'You can only claim ownership for yourself.'
             : 'Your role cannot make that change.',
       );
+    }
+    if (roles.isEmpty && member.id == myId) {
+      // Bootstrap owner only at creation: no other members seen
+      // and the chat was just created here.
+      final chat = await db.chat(roomId);
+      final others = (await db.membersSeen(
+        roomId,
+      )).where((r) => r['member_id'] != myId).length;
+      final created = chat?.createdAt ?? 0;
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (others > 0 || (created > 0 && nowMs - created > 60 * 60 * 1000)) {
+        throw StateError(
+          'This group already exists — its owner must grant roles.',
+        );
+      }
+    }
+    if (perms != null &&
+        !perms
+            .where(GroupPerm.all.contains)
+            .every(actor.effectivePerms.contains)) {
+      throw StateError('You cannot grant permissions you do not hold.');
     }
     if (perms != null &&
         nextRole != GroupRole.coAdmin &&
@@ -1252,7 +1486,7 @@ class GroupService {
           safety.setRemoved(member.id, now);
         }
         // A removed/banned member loses any approval too.
-        safety.clearApproved(member.id);
+        safety.clearApproved(member.id, nowMs: now);
         m['safety'] = safety.toJson();
         m['safetyTs'] = now;
         m['safetyBy'] = myId;
@@ -1282,6 +1516,8 @@ class GroupService {
         at: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    // Purge from key roster + rotate sender key (SyncEngine).
+    await onMemberRemoved?.call(roomId, member.id, member.pubkey);
     onChanged?.call();
   }
 
@@ -1292,7 +1528,7 @@ class GroupService {
       roomId,
       (m, now) {
         final safety = GroupSafety.fromMeta(m['safety'])
-          ..clearBanned(member.id);
+          ..clearBanned(member.id, nowMs: now);
         m['safety'] = safety.toJson();
         m['safetyTs'] = now;
         m['safetyBy'] = myId;
@@ -1668,6 +1904,7 @@ class GroupService {
       country: request.country,
       pubkey: from,
       atMs: ts,
+      pubkeyTrusted: true, // signed join request
     );
     onChanged?.call();
     return true;
@@ -1727,7 +1964,7 @@ class GroupService {
             pub: request.pubkey,
             nowMs: now,
           );
-        if (approve) safety.clearRemoved(request.memberId);
+        if (approve) safety.clearRemoved(request.memberId, nowMs: now);
         m['safety'] = safety.toJson();
         m['safetyTs'] = now;
         m['safetyBy'] = myId;
@@ -1764,7 +2001,8 @@ class GroupService {
   Future<void> ingestPresence(String roomId, Map<String, dynamic> data) async {
     final id = GroupMetaProtocol.cleanCtl(data['id'], 128);
     if (id.isEmpty || id == myId) return;
-    final pub = data['pub'];
+    // Unsigned presence: its claimed pubkey is NEVER pinned
+    // (spoofed presence must not overwrite a bundle pin).
     final known = (await db.membersSeen(
       roomId,
     )).any((r) => r['member_id'] == id);
@@ -1779,9 +2017,6 @@ class GroupService {
           : null,
       code: data['code'] is String ? data['code'] as String : null,
       country: GroupMetaProtocol.cleanCtl(data['country'], 2).toUpperCase(),
-      pubkey: pub is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(pub)
-          ? pub
-          : null,
     );
     // Silent join: above 100 members, joins are not announced
     // (no member-change entry / system noise).
@@ -1876,13 +2111,13 @@ class GroupService {
       final envelope = await encrypt(roomId, event);
       if (envelope != null) {
         wire = envelope;
-      } else if (meta['e2ee'] == true) {
+      } else if (meta['e2ee'] == true || roomId.startsWith('dm-')) {
         throw StateError(
           'Encryption unavailable — delete applied on this phone '
           'only, not sent as plaintext.',
         );
       }
-    } else if (meta['e2ee'] == true) {
+    } else if (meta['e2ee'] == true || roomId.startsWith('dm-')) {
       throw StateError(
         'Encryption unavailable — delete applied on this phone '
         'only, not sent as plaintext.',
@@ -1898,6 +2133,7 @@ class GroupService {
     String roomId,
     Map<String, dynamic> data, {
     bool decrypted = false,
+    String? envelopeAuthorPub,
   }) async {
     if (data['kind'] != 'delete') return false;
     final targetId = data['targetId'];
@@ -1908,30 +2144,47 @@ class GroupService {
       return false;
     }
     final meta = await metaFor(roomId);
-    // E2EE room: plaintext side events are rejected (PWA
-    // tagPlainSide/actorVerified); only decrypted v2 inners apply.
-    if (meta['e2ee'] == true && !decrypted) return false;
+    final isDm = roomId.startsWith('dm-');
+    // E2EE room / DM: plaintext side events are rejected; only
+    // decrypted v2 inners apply.
+    if ((meta['e2ee'] == true || isDm) && !decrypted) return false;
     final message = await db.messageById(targetId);
     if (message == null || message.chatId != roomId) {
       await _storePendingDelete(roomId, {
         ...data,
         if (decrypted) '_decrypted': true,
+        '_envelopeAuthor': ?envelopeAuthorPub,
       });
       return false;
     }
     if (message.deleted) return false;
     final isAuthor = message.senderId != null && byId == message.senderId;
     final byAdmin =
-        !isAuthor && GroupRoles.can(meta, byId, GroupPerm.deleteMessages);
+        !isDm &&
+        !isAuthor &&
+        GroupRoles.can(meta, byId, GroupPerm.deleteMessages);
     if (!isAuthor && !byAdmin) return false;
     if (ts - message.createdAt > GroupMetaProtocol.deleteWindowMs) {
       return false;
     }
-    // Proof: required when the room is E2EE-flagged or a proof is
-    // present; bound to the author's/admin's known pubkey.
+    // Proof: a present proof must verify+bind. Web deletes may
+    // carry NO proof — accept those when the v2 envelope author
+    // itself is bound to byId (pin, or the message author's key
+    // for an author delete). Plaintext non-E2EE legacy deletes
+    // keep the old author/admin gate only.
     final proof = NostrEvent.tryParse(data['proof']);
-    if (proof != null || meta['e2ee'] == true) {
-      if (proof == null || !await proof.verify()) return false;
+    if (proof == null && decrypted) {
+      final author = envelopeAuthorPub;
+      if (author == null || author.isEmpty) return false;
+      final bound = await _boundDeviceIds(roomId);
+      final envelopeBound =
+          bound[author] == byId ||
+          (isAuthor && message.senderPubkey == author) ||
+          (byId == myId && author == myPubkey);
+      if (!envelopeBound) return false;
+    }
+    if (proof != null) {
+      if (!await proof.verify()) return false;
       Object? decoded;
       try {
         decoded = jsonDecode(proof.content);
@@ -1996,6 +2249,7 @@ class GroupService {
           roomId,
           entry,
           decrypted: entry['_decrypted'] == true,
+          envelopeAuthorPub: entry['_envelopeAuthor'] as String?,
         );
       }
     }
@@ -2120,60 +2374,124 @@ class GroupService {
   /// held); banned/removed senders are dropped for messages
   /// sent after the ban/removal.
   Future<AutomodResult> evaluateInbound(String roomId, Message message) async {
-    final senderId = message.senderId ?? '';
-    if (senderId.isEmpty || senderId == myId || message.locked) {
-      return const AutomodResult(AutomodVerdict.allow);
+    var senderId = message.senderId ?? '';
+    // Resolve a missing fromId from the pinned author key; an
+    // unidentifiable group sender is not filed (spoofing).
+    if (senderId.isEmpty && message.senderPubkey != null) {
+      senderId = await db.boundDeviceId(roomId, message.senderPubkey!) ?? '';
     }
+    if (senderId == myId) return const AutomodResult(AutomodVerdict.allow);
     final meta = await metaFor(roomId);
+    if (senderId.isEmpty) {
+      // Unidentifiable sender: approval groups fail closed;
+      // open groups file a locked placeholder for key heal
+      // (content rules re-run at unlock in retryLocked).
+      final sf = GroupSafety.fromMeta(meta['safety']);
+      if (sf.approveJoin) {
+        return const AutomodResult(AutomodVerdict.block, 'Unknown sender');
+      }
+      return message.locked
+          ? const AutomodResult(AutomodVerdict.allow)
+          : const AutomodResult(AutomodVerdict.block, 'Unknown sender');
+    }
     final safety = GroupSafety.fromMeta(meta['safety']);
     final role = GroupRoles.roleOf(meta, senderId);
-    if (!role.isPrivileged) {
-      final bannedAt = safety.bannedAt(senderId);
-      if (bannedAt > 0 && message.createdAt >= bannedAt) {
-        return const AutomodResult(AutomodVerdict.block, 'Banned member');
+    // Spoofed fromId: pinned binding must match the author key.
+    if (message.senderPubkey != null) {
+      final boundPub = await db.boundPubkey(roomId, senderId);
+      if (boundPub != null && boundPub != message.senderPubkey) {
+        return const AutomodResult(AutomodVerdict.block, 'Sender mismatch');
       }
-      final removedAt = safety.removedAt(senderId);
-      if (removedAt > 0 && message.createdAt >= removedAt) {
-        return const AutomodResult(AutomodVerdict.block, 'Removed member');
+      final boundDevice = await db.boundDeviceId(roomId, message.senderPubkey!);
+      if (boundDevice != null && boundDevice != senderId) {
+        return const AutomodResult(AutomodVerdict.block, 'Sender mismatch');
       }
     }
     final now = DateTime.now().millisecondsSinceEpoch;
-    final live = message.createdAt >= now - 24 * 60 * 60 * 1000;
-    if (!live || role.isPrivileged) {
+    // Backdate clamp for moderation timing: a stamp far in the
+    // past/future cannot evade slow/new-member/ban windows.
+    final effectiveTs = message.createdAt.clamp(
+      now - 15 * 60 * 1000,
+      now + 5 * 60 * 1000,
+    );
+    var joinedAfter = 0;
+    for (final row in await db.membersSeen(roomId)) {
+      if (row['member_id'] == senderId) {
+        joinedAfter = (row['joined_at'] as int?) ?? 0;
+      }
+    }
+    if (!role.isPrivileged) {
+      // Membership gate on receipt: unapproved / declined /
+      // removed / banned senders are not filed. Genuine pre-ban
+      // history (stamp before the decision AND not backdated
+      // into the live window) still files.
+      final state = safety.stateFor(senderId, joinedAfterMs: joinedAfter);
+      final bannedAt = safety.bannedAt(senderId);
+      final removedAt = safety.removedAt(senderId);
+      final decisionAt = bannedAt > removedAt ? bannedAt : removedAt;
+      final preDecisionHistory =
+          decisionAt > 0 &&
+          message.createdAt < decisionAt &&
+          message.createdAt < now - 24 * 60 * 60 * 1000;
+      if ((state == 'banned' || state == 'removed') && !preDecisionHistory) {
+        return AutomodResult(AutomodVerdict.block, 'Not a member ($state)');
+      }
+      if (safety.approveJoin && (state == 'waiting' || state == 'declined')) {
+        return const AutomodResult(
+          AutomodVerdict.block,
+          'Not an approved member',
+        );
+      }
+    }
+    // Full-payload text: caption + filename + poll/contact/event
+    // fields all count for keyword/@all checks.
+    final payloadText = [
+      if (!message.locked) message.body,
+      message.mediaName ?? '',
+      message.poll?.question ?? '',
+      ...?message.poll?.options,
+      message.contact?.fallbackText ?? '',
+      message.event?.title ?? '',
+      message.event?.description ?? '',
+    ].join(' ');
+    if (role.isPrivileged) {
       return const AutomodResult(AutomodVerdict.allow);
     }
-    if (safety.announcementOnly &&
-        message.createdAt >= safety.announcementSince) {
+    if (safety.announcementOnly && effectiveTs >= safety.announcementSince) {
       return const AutomodResult(
         AutomodVerdict.block,
         'Announcement-only group',
       );
     }
-    if ((Automod.mentionsAll(message.body) ||
-            Automod.mentionsAdmin(message.body)) &&
+    if ((Automod.mentionsAll(payloadText) ||
+            Automod.mentionsAdmin(payloadText)) &&
         !GroupRoles.can(meta, senderId, GroupPerm.mentionAll)) {
       return const AutomodResult(
         AutomodVerdict.block,
         '@all/@admin is admin-only here',
       );
     }
-    if (safety.slowSec > 0 && message.createdAt >= safety.slowSince) {
+    final live = message.createdAt >= now - 24 * 60 * 60 * 1000;
+    if (live && safety.slowSec > 0 && effectiveTs >= safety.slowSince) {
       final times = await db.senderMessageTimes(roomId, senderId);
       final previous = times
-          .where((t) => t < message.createdAt)
+          .where((t) => t < effectiveTs && t != message.createdAt)
           .fold<int>(0, (a, b) => b > a ? b : a);
       if (previous > 0 &&
+          effectiveTs - previous < safety.slowSec * 1000 &&
           message.createdAt - previous < safety.slowSec * 1000) {
         return const AutomodResult(AutomodVerdict.block, 'Slow mode');
       }
     }
+    // Keyword rule applies to backfill too; rate/new-member
+    // rules use the clamped effective time for live traffic.
     return _automodFor(
       roomId,
       meta,
       senderId: senderId,
       role: role,
-      text: message.body,
-      messageAtMs: message.createdAt,
+      text: payloadText,
+      messageAtMs: live ? effectiveTs : message.createdAt,
     );
   }
 
@@ -2183,18 +2501,19 @@ class GroupService {
     final meta = await metaFor(roomId);
     _requirePerm(meta, GroupPerm.approveHeld);
     await db.insertIncoming(
-      Message(
-        id: held.id,
-        chatId: roomId,
-        sender: held.sender,
-        senderId: held.senderId,
-        senderPubkey: held.senderPubkey,
-        body: held.body,
-        createdAt: held.createdAt,
-        mine: false,
-        status: MessageStatus.sent,
-        mediaName: held.mediaName,
-      ),
+      held.fullMessage ??
+          Message(
+            id: held.id,
+            chatId: roomId,
+            sender: held.sender,
+            senderId: held.senderId,
+            senderPubkey: held.senderPubkey,
+            body: held.body,
+            createdAt: held.createdAt,
+            mine: false,
+            status: MessageStatus.sent,
+            mediaName: held.mediaName,
+          ),
       countUnread: false,
     );
     await db.deleteHeldMessage(held.id);

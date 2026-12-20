@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
@@ -20,6 +21,27 @@ class AppDatabase {
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
   Database get raw => _db;
+
+  /// Home-list snippet that never leaks view-once/disappearing/
+  /// locked content (captions and filenames included).
+  static String safeSnippet(Message m) {
+    if (m.deleted) return 'This message was deleted';
+    if (m.locked) return 'Locked message';
+    if (m.viewOnce) return m.isImage ? 'View-once photo' : 'View-once video';
+    if (m.expiresAt != null) return 'Disappearing message';
+    return m.body;
+  }
+
+  static Future<void> purgeFiles(Iterable<String?> paths) async {
+    for (final path in paths) {
+      if (path == null || path.isEmpty) continue;
+      for (final candidate in [path, '$path.part']) {
+        try {
+          await File(candidate).delete();
+        } catch (_) {}
+      }
+    }
+  }
 
   static Future<AppDatabase> open({
     String? path,
@@ -133,6 +155,7 @@ class AppDatabase {
         await _createMediaSyncTables(db);
         await _createCardTables(db);
         await _createHeldTable(db);
+        await addColumn('held_messages', 'payload_json TEXT');
         await createPrivacyTables(db);
         await _createFeatureGapTables(db);
         // Obsolete duplicate stores from pre-integration branches:
@@ -360,10 +383,12 @@ class AppDatabase {
           (a, b) => a.createdAt >= b.createdAt ? a : b,
         );
         await txn.rawUpdate(
-          'UPDATE chats SET last_message = ?, last_at = MAX(last_at, ?), '
-          'unread = unread + ? WHERE id = ?',
+          'UPDATE chats SET '
+          'last_message = CASE WHEN ? >= last_at THEN ? ELSE last_message END, '
+          'last_at = MAX(last_at, ?), unread = unread + ? WHERE id = ?',
           [
-            newest.locked ? 'Locked message' : newest.body,
+            newest.createdAt,
+            safeSnippet(newest),
             newest.createdAt,
             countUnread ? entry.value.length : 0,
             entry.key,
@@ -389,11 +414,14 @@ class AppDatabase {
   /// Recent messages across chats for on-device smart search.
   /// Bounded; text never leaves the phone.
   Future<List<Message>> recentMessages({int limit = 2000}) async {
-    final rows = await _db.query(
-      'messages',
-      where: 'deleted = 0 AND locked = 0',
-      orderBy: 'created_at DESC',
-      limit: limit,
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rows = await _db.rawQuery(
+      'SELECT m.* FROM messages m JOIN chats c ON c.id = m.chat_id '
+      'WHERE m.deleted = 0 AND m.locked = 0 AND m.view_once = 0 '
+      'AND c.locked_chat = 0 '
+      'AND (m.expires_at IS NULL OR m.expires_at > ?) '
+      'ORDER BY m.created_at DESC LIMIT ?',
+      [now, limit],
     );
     return rows.map(Message.fromMap).toList();
   }
@@ -456,15 +484,24 @@ class AppDatabase {
     await _db.transaction((txn) async {
       final rows = await txn.query(
         'messages',
-        columns: ['id', 'media_path'],
+        columns: ['id', 'chat_id', 'media_path', 'thumb_path'],
         where: 'expires_at IS NOT NULL AND expires_at <= ?',
         whereArgs: [now],
       );
+      final chatIds = <String>{};
       for (final row in rows) {
-        final path = row['media_path'];
-        if (path is String && path.isNotEmpty) paths.add(path);
+        for (final key in ['media_path', 'thumb_path']) {
+          final path = row[key];
+          if (path is String && path.isNotEmpty) paths.add(path);
+        }
+        if (row['chat_id'] is String) chatIds.add(row['chat_id']! as String);
         await txn.delete(
           'outbox',
+          where: 'message_id = ?',
+          whereArgs: [row['id']],
+        );
+        await txn.delete(
+          'media_transfers',
           where: 'message_id = ?',
           whereArgs: [row['id']],
         );
@@ -474,6 +511,27 @@ class AppDatabase {
         where: 'expires_at IS NOT NULL AND expires_at <= ?',
         whereArgs: [now],
       );
+      // Home snippet must not keep showing expired content.
+      for (final chatId in chatIds) {
+        final latest = await txn.query(
+          'messages',
+          where: 'chat_id = ?',
+          whereArgs: [chatId],
+          orderBy: 'created_at DESC, id DESC',
+          limit: 1,
+        );
+        await txn.update(
+          'chats',
+          {
+            'last_message': latest.isEmpty
+                ? ''
+                : safeSnippet(Message.fromMap(latest.first)),
+            if (latest.isNotEmpty) 'last_at': latest.first['created_at'] as int,
+          },
+          where: 'id = ?',
+          whereArgs: [chatId],
+        );
+      }
     });
     return paths;
   }
@@ -492,11 +550,16 @@ class AppDatabase {
         'attempts': 0,
         'next_retry': 0,
       }, conflictAlgorithm: ConflictAlgorithm.ignore);
-      await txn.update(
-        'chats',
-        {'last_message': message.body, 'last_at': message.createdAt},
-        where: 'id = ?',
-        whereArgs: [message.chatId],
+      await txn.rawUpdate(
+        'UPDATE chats SET last_message = CASE WHEN ? >= last_at '
+        'THEN ? ELSE last_message END, last_at = MAX(last_at, ?) '
+        'WHERE id = ?',
+        [
+          message.createdAt,
+          safeSnippet(message),
+          message.createdAt,
+          message.chatId,
+        ],
       );
     });
   }
@@ -519,10 +582,12 @@ class AppDatabase {
       inserted = rowId != 0;
       if (!inserted) return;
       await txn.rawUpdate(
-        'UPDATE chats SET last_message = ?, last_at = MAX(last_at, ?), '
-        'unread = unread + ? WHERE id = ?',
+        'UPDATE chats SET '
+        'last_message = CASE WHEN ? >= last_at THEN ? ELSE last_message END, '
+        'last_at = MAX(last_at, ?), unread = unread + ? WHERE id = ?',
         [
-          message.locked ? 'Locked message' : message.body,
+          message.createdAt,
+          safeSnippet(message),
           message.createdAt,
           countUnread ? 1 : 0,
           message.chatId,
@@ -616,9 +681,11 @@ class AppDatabase {
     }
   }
 
+  /// Badge count: muted and locked chats never badge.
   Future<int> totalUnread() async {
     final rows = await _db.rawQuery(
-      'SELECT COALESCE(SUM(unread),0) AS n FROM chats',
+      'SELECT COALESCE(SUM(unread),0) AS n FROM chats '
+      'WHERE muted = 0 AND locked_chat = 0 AND left_group = 0',
     );
     return (rows.first['n'] as int?) ?? 0;
   }
@@ -682,6 +749,10 @@ class AppDatabase {
   /// Record a sighting of a member (message sender, presence,
   /// join request, admin list). Newer sightings win; empty fields
   /// never blank known ones.
+  /// [pubkeyTrusted] = the pubkey arrived in a SIGNED bundle /
+  /// join request / envelope-author binding. Unsigned presence/
+  /// profile sightings may never set or overwrite the pinned
+  /// pubkey (impersonation via a spoofed presence object).
   Future<void> noteMemberSeen(
     String chatId, {
     required String memberId,
@@ -691,6 +762,7 @@ class AppDatabase {
     String country = '',
     String? pubkey,
     int? atMs,
+    bool pubkeyTrusted = false,
   }) async {
     if (memberId.isEmpty) return;
     final at = atMs ?? DateTime.now().millisecondsSinceEpoch;
@@ -714,6 +786,24 @@ class AppDatabase {
     String keep(String? next, Object? prev) =>
         (next != null && next.isNotEmpty) ? next : (prev as String? ?? '');
     final prevJoinedAt = (old?['joined_at'] as int?) ?? 0;
+    // TOFU pin: first trusted pubkey wins; a conflicting trusted
+    // pubkey for the same device id is rejected (kept old), and
+    // a pubkey already pinned to ANOTHER device id in this chat
+    // cannot be re-pinned here.
+    var effectivePub = (old?['pubkey'] as String?) ?? '';
+    if (pubkeyTrusted && pubkey != null && pubkey.isNotEmpty) {
+      if (effectivePub.isEmpty) {
+        final clash = await _db.query(
+          'members_seen',
+          columns: ['member_id'],
+          where: 'chat_id = ? AND pubkey = ? AND member_id != ?',
+          whereArgs: [chatId, pubkey, memberId],
+          limit: 1,
+        );
+        if (clash.isEmpty) effectivePub = pubkey;
+      }
+      // else: conflict or same — pinned value stands either way.
+    }
     await _db.insert('members_seen', {
       'chat_id': chatId,
       'member_id': memberId,
@@ -725,9 +815,7 @@ class AppDatabase {
           ? null
           : keep(code, old?['code']),
       'country': keep(country, old?['country']),
-      'pubkey': keep(pubkey, old?['pubkey']).isEmpty
-          ? null
-          : keep(pubkey, old?['pubkey']),
+      'pubkey': effectivePub.isEmpty ? null : effectivePub,
       'last_seen': at > ((old?['last_seen'] as int?) ?? 0)
           ? at
           : old?['last_seen'],
@@ -737,6 +825,44 @@ class AppDatabase {
 
   Future<List<Map<String, Object?>>> membersSeen(String chatId) =>
       _db.query('members_seen', where: 'chat_id = ?', whereArgs: [chatId]);
+
+  /// Pinned device id for [pubkey] in [chatId] (members_seen pin,
+  /// else the signed-bundle store), or null when unpinned.
+  Future<String?> boundDeviceId(String chatId, String pubkey) async {
+    final rows = await _db.query(
+      'members_seen',
+      columns: ['member_id'],
+      where: 'chat_id = ? AND pubkey = ?',
+      whereArgs: [chatId, pubkey],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) return rows.first['member_id'] as String?;
+    try {
+      final bundles = await _db.query(
+        'signal_bundles',
+        columns: ['device_id'],
+        where: 'pubkey = ?',
+        whereArgs: [pubkey],
+        limit: 1,
+      );
+      final id = bundles.isEmpty ? null : bundles.first['device_id'];
+      return id is String && id.isNotEmpty ? id : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> boundPubkey(String chatId, String memberId) async {
+    final rows = await _db.query(
+      'members_seen',
+      columns: ['pubkey'],
+      where: 'chat_id = ? AND member_id = ?',
+      whereArgs: [chatId, memberId],
+      limit: 1,
+    );
+    final pub = rows.isEmpty ? null : rows.first['pubkey'];
+    return pub is String && pub.isNotEmpty ? pub : null;
+  }
 
   /// Lazy roster page: SQL LIMIT/OFFSET + optional name/@user/code
   /// search, most-recently-seen first. Never loads 5,000 rows to
@@ -879,38 +1005,46 @@ class AppDatabase {
 
   /// Tombstone a message deleted for everyone: content scrubbed,
   /// placeholder kept (PWA scrubToTombstone).
-  Future<void> tombstoneMessage(String messageId, String deletedBy) =>
-      _db.update(
-        'messages',
-        {
-          'deleted': 1,
-          'deleted_by': deletedBy,
-          'body': '',
-          'media_path': null,
-          'media_name': null,
-          'media_type': null,
-          'media_size': 0,
-          'media_url': null,
-          'media_data': null,
-          'media_key': null,
-          'media_iv': null,
-          'media_tag': null,
-          'media_hash': null,
-          'media_chunks': null,
-          'thumb_path': null,
-          'pinned': 0,
-          'starred': 0,
-          'sticker': 0,
-          'contact_json': null,
-          'event_json': null,
-          'poll_json': null,
-          'view_once_opened': 1,
-        },
-        where: 'id = ?',
-        whereArgs: [messageId],
-      );
+  Future<void> tombstoneMessage(String messageId, String deletedBy) async {
+    final existing = await messageById(messageId);
+    await purgeFiles([existing?.mediaPath, existing?.thumbPath]);
+    await _db.update(
+      'messages',
+      {
+        'deleted': 1,
+        'deleted_by': deletedBy,
+        'body': '',
+        'media_path': null,
+        'media_name': null,
+        'media_type': null,
+        'media_size': 0,
+        'media_url': null,
+        'media_data': null,
+        'media_key': null,
+        'media_iv': null,
+        'media_tag': null,
+        'media_hash': null,
+        'media_chunks': null,
+        'thumb_path': null,
+        'pinned': 0,
+        'starred': 0,
+        'sticker': 0,
+        'contact_json': null,
+        'event_json': null,
+        'poll_json': null,
+        'view_once_opened': 1,
+        'reply_to_snippet': null,
+        'envelope_skm': null,
+        'envelope_dist': null,
+      },
+      where: 'id = ?',
+      whereArgs: [messageId],
+    );
+  }
 
   Future<void> deleteMessageLocal(String messageId) async {
+    final existing = await messageById(messageId);
+    await purgeFiles([existing?.mediaPath, existing?.thumbPath]);
     await _db.transaction((txn) async {
       await txn.delete('messages', where: 'id = ?', whereArgs: [messageId]);
       await txn.delete(
@@ -923,6 +1057,18 @@ class AppDatabase {
 
   /// Clear chat history on this device only.
   Future<void> clearChatMessages(String chatId) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['media_path', 'thumb_path'],
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+    );
+    await purgeFiles([
+      for (final r in rows) ...[
+        r['media_path'] as String?,
+        r['thumb_path'] as String?,
+      ],
+    ]);
     await _db.transaction((txn) async {
       await txn.delete('messages', where: 'chat_id = ?', whereArgs: [chatId]);
       await txn.delete('outbox', where: 'chat_id = ?', whereArgs: [chatId]);
@@ -938,6 +1084,18 @@ class AppDatabase {
   /// Delete a group locally (after leaving, or admin delete):
   /// chat, messages, meta, members, requests, changes, cursors.
   Future<void> deleteChatLocal(String chatId) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['media_path', 'thumb_path'],
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+    );
+    await purgeFiles([
+      for (final r in rows) ...[
+        r['media_path'] as String?,
+        r['thumb_path'] as String?,
+      ],
+    ]);
     await _db.transaction((txn) async {
       for (final table in [
         'messages',
@@ -959,6 +1117,33 @@ class AppDatabase {
       ]) {
         await txn.delete(table, where: 'chat_id = ?', whereArgs: [chatId]);
       }
+      try {
+        await txn.delete(
+          'signal_room_members',
+          where: 'room = ?',
+          whereArgs: [chatId],
+        );
+        await txn.delete(
+          'signal_room_keys',
+          where: 'room = ?',
+          whereArgs: [chatId],
+        );
+        await txn.delete(
+          'signal_archive',
+          where: 'room = ?',
+          whereArgs: [chatId],
+        );
+        await txn.delete(
+          'signal_dist_sent',
+          where: 'room = ?',
+          whereArgs: [chatId],
+        );
+        await txn.delete(
+          'signal_known',
+          where: 'room = ?',
+          whereArgs: [chatId],
+        );
+      } catch (_) {}
       await txn.delete('chats', where: 'id = ?', whereArgs: [chatId]);
       await txn.delete(
         'settings',
@@ -971,8 +1156,11 @@ class AppDatabase {
   Future<List<Message>> mediaMessages(String chatId) async {
     final rows = await _db.query(
       'messages',
-      where: 'chat_id = ? AND media_name IS NOT NULL AND deleted = 0',
-      whereArgs: [chatId],
+      where:
+          'chat_id = ? AND media_name IS NOT NULL AND deleted = 0 '
+          'AND view_once = 0 AND locked = 0 '
+          'AND (expires_at IS NULL OR expires_at > ?)',
+      whereArgs: [chatId, DateTime.now().millisecondsSinceEpoch],
       orderBy: 'created_at DESC',
     );
     return rows.map(Message.fromMap).toList();
@@ -1050,7 +1238,10 @@ class AppDatabase {
   Future<List<Message>> starredMessages() async {
     final rows = await _db.query(
       'messages',
-      where: 'starred = 1 AND deleted = 0',
+      where:
+          'starred = 1 AND deleted = 0 AND view_once = 0 AND locked = 0 '
+          'AND (expires_at IS NULL OR expires_at > ?)',
+      whereArgs: [DateTime.now().millisecondsSinceEpoch],
       orderBy: 'created_at DESC',
       limit: 200,
     );
@@ -1060,22 +1251,46 @@ class AppDatabase {
   Future<List<Message>> pinnedMessages(String chatId) async {
     final rows = await _db.query(
       'messages',
-      where: 'chat_id=? AND pinned=1 AND deleted=0',
-      whereArgs: [chatId],
+      where:
+          'chat_id=? AND pinned=1 AND deleted=0 AND view_once=0 '
+          'AND (expires_at IS NULL OR expires_at > ?)',
+      whereArgs: [chatId, DateTime.now().millisecondsSinceEpoch],
       orderBy: 'pinned_ts ASC',
     );
     return rows.map(Message.fromMap).toList();
   }
 
+  static const maxPinned = 3;
+
   Future<bool> applyPin(String id, bool pinned, int ts) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final clamped = ts > now + 5 * 60 * 1000 ? now + 5 * 60 * 1000 : ts;
     final rows = await _db.query(
       'messages',
-      columns: ['pinned_ts', 'deleted'],
+      columns: [
+        'pinned_ts',
+        'deleted',
+        'chat_id',
+        'pinned',
+        'view_once',
+        'expires_at',
+      ],
       where: 'id=?',
       whereArgs: [id],
     );
     if (rows.isEmpty || rows.first['deleted'] == 1) return false;
-    if (ts < ((rows.first['pinned_ts'] as int?) ?? 0)) return false;
+    if (rows.first['view_once'] == 1) return false;
+    final exp = rows.first['expires_at'];
+    if (exp is int && exp <= now) return false;
+    if (clamped < ((rows.first['pinned_ts'] as int?) ?? 0)) return false;
+    if (pinned && rows.first['pinned'] != 1) {
+      final count = await _db.rawQuery(
+        'SELECT COUNT(*) AS n FROM messages WHERE chat_id=? AND pinned=1 AND deleted=0',
+        [rows.first['chat_id']],
+      );
+      if (((count.first['n'] as int?) ?? 0) >= maxPinned) return false;
+    }
+    ts = clamped;
     await _db.update(
       'messages',
       {'pinned': pinned ? 1 : 0, 'pinned_ts': ts},
@@ -1381,7 +1596,7 @@ class AppDatabase {
       sender_pubkey TEXT, body TEXT NOT NULL DEFAULT '',
       media_name TEXT, reason TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL DEFAULT 0,
-      held_at INTEGER NOT NULL DEFAULT 0)''');
+      held_at INTEGER NOT NULL DEFAULT 0, payload_json TEXT)''');
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_held_chat '
       'ON held_messages(chat_id, held_at DESC)',
@@ -1403,6 +1618,9 @@ class AppDatabase {
       'reason': reason,
       'created_at': message.createdAt,
       'held_at': DateTime.now().millisecondsSinceEpoch,
+      // Full payload: approving must restore media/poll/card/
+      // expiry exactly, not a text-only shadow.
+      'payload_json': jsonEncode(message.toMap()),
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
     await _db.rawDelete(
       'DELETE FROM held_messages WHERE chat_id = ? AND id NOT IN '
@@ -1511,6 +1729,31 @@ class AppDatabase {
   Future<void> deleteScheduled(String id) =>
       _db.delete('scheduled_messages', where: 'id = ?', whereArgs: [id]);
 
+  /// Atomically claim due scheduled messages (select+delete in
+  /// one transaction): two flush loops / restarts can never
+  /// send the same scheduled message twice. Callers must use
+  /// this instead of dueScheduled()+deleteScheduled().
+  Future<List<ScheduledMessage>> claimDueScheduled(int nowMs) async {
+    final claimed = <ScheduledMessage>[];
+    await _db.transaction((txn) async {
+      final rows = await txn.query(
+        'scheduled_messages',
+        where: 'send_at <= ?',
+        whereArgs: [nowMs],
+        orderBy: 'send_at ASC',
+      );
+      for (final row in rows) {
+        final deleted = await txn.delete(
+          'scheduled_messages',
+          where: 'id = ?',
+          whereArgs: [row['id']],
+        );
+        if (deleted == 1) claimed.add(ScheduledMessage.fromMap(row));
+      }
+    });
+    return claimed;
+  }
+
   Future<void> insertReminder(MessageReminder item) => _db.insert(
     'reminders',
     item.toMap(),
@@ -1556,6 +1799,7 @@ class HeldMessage {
     required this.reason,
     required this.createdAt,
     required this.heldAt,
+    this.payloadJson,
   });
   final String id;
   final String chatId;
@@ -1567,6 +1811,22 @@ class HeldMessage {
   final String reason;
   final int createdAt;
   final int heldAt;
+  final String? payloadJson;
+
+  /// Full original message when the payload was stored.
+  Message? get fullMessage {
+    final raw = payloadJson;
+    if (raw == null) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return Message.fromMap(
+          decoded.map((k, v) => MapEntry('$k', v as Object?)),
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
 
   factory HeldMessage.fromMap(Map<String, Object?> m) => HeldMessage(
     id: m['id']! as String,
@@ -1579,6 +1839,7 @@ class HeldMessage {
     reason: (m['reason'] as String?) ?? '',
     createdAt: (m['created_at'] as int?) ?? 0,
     heldAt: (m['held_at'] as int?) ?? 0,
+    payloadJson: m['payload_json'] as String?,
   );
 }
 
@@ -1593,6 +1854,8 @@ extension AppDatabaseStorage on AppDatabase {
       'media_iv': m.mediaIv,
       'media_tag': m.mediaTag,
       'media_hash': m.mediaHash,
+      'media_chunks': m.mediaChunks,
+      'thumb_path': m.thumbPath,
     },
     where: 'id = ?',
     whereArgs: [m.id],
@@ -1616,12 +1879,39 @@ extension AppDatabaseStorage on AppDatabase {
         .toList();
   }
 
-  Future<void> clearChatMedia(String chatId) => _db.update(
-    'messages',
-    {'media_path': null},
-    where: 'chat_id = ?',
-    whereArgs: [chatId],
-  );
+  /// Storage clear: scrub EVERY media reference (path, thumb,
+  /// delivery URL/data, keys, chunk manifest) so cleared media
+  /// cannot silently re-download or leak via a stale thumb.
+  Future<void> clearChatMedia(String chatId) async {
+    final rows = await _db.query(
+      'messages',
+      columns: ['media_path', 'thumb_path'],
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+    );
+    await AppDatabase.purgeFiles([
+      for (final r in rows) ...[
+        r['media_path'] as String?,
+        r['thumb_path'] as String?,
+      ],
+    ]);
+    await _db.update(
+      'messages',
+      {
+        'media_path': null,
+        'thumb_path': null,
+        'media_url': null,
+        'media_data': null,
+        'media_key': null,
+        'media_iv': null,
+        'media_tag': null,
+        'media_hash': null,
+        'media_chunks': null,
+      },
+      where: 'chat_id = ?',
+      whereArgs: [chatId],
+    );
+  }
 }
 
 /// Signal (E2EE) tables. Records are the serialized libsignal
@@ -1673,7 +1963,12 @@ extension AppDatabaseE2ee on AppDatabase {
         'messages',
         {
           'sender': message.sender,
+          'sender_id': message.senderId,
+          'sender_pubkey': message.senderPubkey,
           'body': message.body,
+          'expires_at': message.expiresAt,
+          'media_chunks': message.mediaChunks,
+          'thumb_path': null,
           'locked': 0,
           'envelope_skm': null,
           'envelope_dist': null,
@@ -1708,7 +2003,7 @@ extension AppDatabaseE2ee on AppDatabase {
       );
       await txn.rawUpdate(
         'UPDATE chats SET last_message = ? WHERE id = ? AND last_at <= ?',
-        [message.body, message.chatId, message.createdAt],
+        [AppDatabase.safeSnippet(message), message.chatId, message.createdAt],
       );
     });
   }
@@ -1952,11 +2247,14 @@ extension AppDatabaseMediaSync on AppDatabase {
   /// section (budgeted by caller). Locked placeholders and
   /// inline media bytes are excluded by the caller.
   Future<List<Message>> recentMessages({int limit = 400}) async {
-    final rows = await _db.query(
-      'messages',
-      where: 'locked = 0 AND deleted = 0',
-      orderBy: 'created_at DESC, id DESC',
-      limit: limit,
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rows = await _db.rawQuery(
+      'SELECT m.* FROM messages m JOIN chats c ON c.id = m.chat_id '
+      'WHERE m.locked = 0 AND m.deleted = 0 AND m.view_once = 0 '
+      'AND c.locked_chat = 0 '
+      'AND (m.expires_at IS NULL OR m.expires_at > ?) '
+      'ORDER BY m.created_at DESC, m.id DESC LIMIT ?',
+      [now, limit],
     );
     return rows.map(Message.fromMap).toList();
   }

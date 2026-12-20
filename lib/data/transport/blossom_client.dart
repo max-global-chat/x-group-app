@@ -78,30 +78,56 @@ class BlossomClient {
   }
 
   /// Download with URL guard (https, no IP-literal/private host),
-  /// size cap, and optional sha256 verification. A checksum
-  /// mismatch returns null — bytes are never handed to the
-  /// decryptor/gallery unverified (quarantine by refusal).
+  /// STREAMED size cap (abort mid-body, never buffer an unbounded
+  /// response), redirect re-validation per hop, and optional
+  /// sha256 verification.
   Future<List<int>?> download(
     String url, {
     String? expectedSha256Hex,
     int maxBytes = 512 * 1024 * 1024,
   }) async {
-    if (!mediaUrlAllowed(url)) return null;
-    try {
-      final uri = Uri.parse(url);
-      final res = await _client.get(uri).timeout(const Duration(seconds: 120));
-      if (res.statusCode != 200) return null;
-      if (res.bodyBytes.length > maxBytes) return null;
-      if (expectedSha256Hex != null) {
-        final hash = await Sha256().hash(res.bodyBytes);
-        final hex = hash.bytes
-            .map((b) => b.toRadixString(16).padLeft(2, '0'))
-            .join();
-        if (!checksumMatches(expectedSha256Hex, hex)) return null;
+    var current = url;
+    for (var hop = 0; hop <= 3; hop++) {
+      if (!mediaUrlAllowed(current)) return null;
+      try {
+        final request = http.Request('GET', Uri.parse(current))
+          ..followRedirects = false;
+        final res = await _client
+            .send(request)
+            .timeout(const Duration(seconds: 120));
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          final location = res.headers['location'];
+          await res.stream.drain<void>().catchError((_) {});
+          if (location == null || hop == 3) return null;
+          current = Uri.parse(current).resolve(location).toString();
+          continue; // revalidated at loop top
+        }
+        if (res.statusCode != 200) {
+          await res.stream.drain<void>().catchError((_) {});
+          return null;
+        }
+        final declared = res.contentLength;
+        if (declared != null && declared > maxBytes) {
+          await res.stream.drain<void>().catchError((_) {});
+          return null;
+        }
+        final bytes = <int>[];
+        await for (final chunk in res.stream) {
+          bytes.addAll(chunk);
+          if (bytes.length > maxBytes) return null; // streamed cap
+        }
+        if (expectedSha256Hex != null) {
+          final hash = await Sha256().hash(bytes);
+          final hex = hash.bytes
+              .map((b) => b.toRadixString(16).padLeft(2, '0'))
+              .join();
+          if (!checksumMatches(expectedSha256Hex, hex)) return null;
+        }
+        return bytes;
+      } catch (_) {
+        return null;
       }
-      return res.bodyBytes;
-    } catch (_) {
-      return null;
     }
+    return null;
   }
 }

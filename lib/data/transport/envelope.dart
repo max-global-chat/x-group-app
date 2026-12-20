@@ -38,11 +38,27 @@ abstract final class Envelope {
       ? v
       : null;
 
-  /// Inline media data URL, bounded. Stickers mirror the web cap
-  /// (data URL <=120k chars); other inline media <=700k.
+  /// Inline media data URL, bounded to the WEB caps so a native
+  /// inline send is never dropped by web receivers: stickers
+  /// <=120k chars, other inline media ~180KB (~240k data-url
+  /// chars). Larger media must ride hosted/chunked, not inline.
+  static const inlineMediaMaxChars = 245760;
+  static const inlineMediaMaxBytes = 180 * 1024;
   static String? _cleanMediaData(Object? v, {required bool sticker}) {
     if (v is! String || !v.startsWith('data:')) return null;
-    if (v.length > (sticker ? 130000 : 700000)) return null;
+    if (v.length > (sticker ? 130000 : inlineMediaMaxChars)) return null;
+    return v;
+  }
+
+  /// Sender clock clamp: far-future stamps would pin a message
+  /// atop the chat / evade slow-mode ordering forever; absurd
+  /// past stamps are junk. Genuine old backfill is untouched.
+  static int _clampTs(Object? ts) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (ts is! num || !ts.isFinite) return now;
+    final v = ts.toInt();
+    if (v > now + 5 * 60 * 1000) return now;
+    if (v < 946684800000) return now; // before 2000: junk clock
     return v;
   }
 
@@ -121,7 +137,9 @@ abstract final class Envelope {
         : message.isImage
         ? 'image'
         : (message.mediaType?.startsWith('video/') ?? false)
-        ? 'video'
+        // Web shape: hosted (URL) video is 'hosted-video';
+        // inline data-url video stays 'video'.
+        ? (url != null ? 'hosted-video' : 'video')
         : 'file',
     'text': message.body,
     'fromId': fromId,
@@ -303,9 +321,7 @@ abstract final class Envelope {
           chatId: room,
           sender: 'X Group user',
           body: '🔒 Locked message',
-          createdAt: ts is num
-              ? ts.toInt()
-              : DateTime.now().millisecondsSinceEpoch,
+          createdAt: _clampTs(ts),
           mine: from == myPubkey,
           status: MessageStatus.sent,
           locked: true,
@@ -321,6 +337,9 @@ abstract final class Envelope {
 
     final type = raw['type'];
     if (type is! String || type.isEmpty) return null;
+    // Live-location ticks / p2p signalling are transport noise,
+    // never chat history: filing them spams the chat + unread.
+    if (type == 'location-update' || type == 'p2p-signal') return null;
     // Only text is rendered natively in this slice; other v1 types
     // (media, polls…) file as a labelled placeholder so history
     // and unread stay truthful instead of silently vanishing.
@@ -339,9 +358,56 @@ abstract final class Envelope {
     }.contains(type);
     final contact = ContactCard.fromWire(raw['contact']);
     final event = type == 'event' ? EventData.fromWire(raw) : null;
+    String clean(Object? v, int max) {
+      final s = v is String ? v.trim() : '';
+      return s.length > max ? s.substring(0, max) : s;
+    }
+
     final body = switch (type) {
       'text' => contact?.fallbackText ?? text,
       'sticker' => '🧩 Sticker',
+      // Web card types native has no card model for yet: file a
+      // readable, bounded summary instead of generic 'Message'.
+      'checklist' => () {
+        final items = raw['items'];
+        if (text.isNotEmpty) return text;
+        if (items is List) {
+          final lines = [
+            for (final i in items.take(50))
+              if (i is Map)
+                '- [${i['done'] == true ? 'x' : ' '}] ${clean(i['text'] ?? i['title'], 200)}'
+              else if (i is String)
+                '- [ ] ${clean(i, 200)}',
+          ].where((l) => l.trim().length > 6).toList();
+          if (lines.isNotEmpty) return lines.join('\n');
+        }
+        return '☑️ Checklist';
+      }(),
+      'location' => () {
+        final label = clean(raw['label'] ?? raw['name'] ?? text, 120);
+        final lat = raw['lat'] is num ? (raw['lat'] as num).toDouble() : null;
+        final lng = raw['lng'] is num
+            ? (raw['lng'] as num).toDouble()
+            : raw['lon'] is num
+            ? (raw['lon'] as num).toDouble()
+            : null;
+        final coords =
+            lat != null && lng != null && lat.abs() <= 90 && lng.abs() <= 180
+            ? ' (${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)})'
+            : '';
+        return '📍 ${label.isEmpty ? 'Location' : label}$coords';
+      }(),
+      'expense' => () {
+        final title = clean(raw['title'] ?? text, 120);
+        final amount = raw['amount'] is num
+            ? (raw['amount'] as num).toString()
+            : clean(raw['amount'], 32);
+        final currency = clean(raw['currency'], 8);
+        final money = amount.isEmpty
+            ? ''
+            : ' — ${currency.isEmpty ? '' : '$currency '}$amount';
+        return '💸 ${title.isEmpty ? 'Expense' : title}$money';
+      }(),
       'event' =>
         event == null
             ? (text.isNotEmpty ? text : '📅 Event')
@@ -359,18 +425,20 @@ abstract final class Envelope {
     if (type == 'text' && body.isEmpty) return null;
     if (type == 'poll' && PollData.fromWire(raw) == null) return null;
     if (type == 'event' && event == null && text.isEmpty) return null;
+    // Mine is NEVER decided by the unauthenticated fromId: an
+    // impersonator copying my device id must not file as me (or
+    // suppress unread/notify as an own echo). Only the signed /
+    // envelope author key counts. Decrypted inners pass the
+    // envelope `from` as authorPubkey (SyncEngine).
     final own =
-        (authorPubkey != null && authorPubkey == myPubkey) ||
-        (fromId.isNotEmpty && fromId == myDeviceId);
+        authorPubkey != null && myPubkey.isNotEmpty && authorPubkey == myPubkey;
     return Inbound(
       message: Message(
         id: id,
         chatId: room,
         sender: (name != null && name.isNotEmpty) ? name : 'X Group user',
         body: body,
-        createdAt: ts is num
-            ? ts.toInt()
-            : DateTime.now().millisecondsSinceEpoch,
+        createdAt: _clampTs(ts),
         mine: own,
         status: MessageStatus.sent,
         senderPubkey: authorPubkey,
@@ -384,9 +452,15 @@ abstract final class Envelope {
                   (type == 'sticker' ? 'image/webp' : null))
             : null,
         mediaSize: isMedia && raw['fileSize'] is num
-            ? (raw['fileSize'] as num).toInt()
+            ? (raw['fileSize'] as num).toInt().clamp(0, 2 * 1024 * 1024 * 1024)
             : 0,
-        mediaUrl: isMedia ? raw['url'] as String? : null,
+        mediaUrl:
+            isMedia &&
+                raw['url'] is String &&
+                (raw['url'] as String).startsWith('https://') &&
+                (raw['url'] as String).length <= 2048
+            ? raw['url'] as String
+            : null,
         mediaData: isMedia
             ? _cleanMediaData(raw['data'], sticker: type == 'sticker')
             : null,
@@ -410,7 +484,7 @@ abstract final class Envelope {
         replyToSender: _replyField(raw, 'sender'),
         replyToSnippet: _replyField(raw, 'snippet'),
         expiresAt: _validExpiresAt(raw['expiresAt'], ts),
-        viewOnce: raw['viewOnce'] == 1 && isMedia,
+        viewOnce: (raw['viewOnce'] == 1 || raw['viewOnce'] == true) && isMedia,
         poll: type == 'poll' ? PollData.fromWire(raw) : null,
         isSticker: type == 'sticker',
         contact: contact,
@@ -432,7 +506,7 @@ abstract final class Envelope {
         'group-note',
         'notice',
       }.contains(type),
-      viewOnce: raw['viewOnce'] == true,
+      viewOnce: (raw['viewOnce'] == 1 || raw['viewOnce'] == true) && isMedia,
     );
   }
 
