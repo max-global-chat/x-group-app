@@ -677,16 +677,31 @@ void main() {
       });
       await tester.pumpWidget(MaterialApp(home: SettingsScreen(state: state)));
       await tester.pump();
-      expect(find.text('Privacy'), findsWidgets);
-      expect(find.text('Chats'), findsWidgets);
-      expect(find.text('Notifications'), findsWidgets);
-      expect(find.text('Appearance'), findsWidgets);
+      // Settings is a lazy ListView: lower sections may not be
+      // built yet on a short/CI surface (profile/account tiles
+      // wrap differently), so scroll each into view instead of
+      // assuming one pump builds the whole list.
+      for (final label in ['Privacy', 'Chats', 'Notifications', 'Appearance']) {
+        await tester.scrollUntilVisible(
+          find.text(label).first,
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(find.text(label), findsWidgets, reason: label);
+      }
       await tester.pumpWidget(
         MaterialApp(home: PrivacySettingsScreen(state: state)),
       );
       await tester.pump();
       expect(find.text('Privacy checkup'), findsOneWidget);
       expect(find.text('App lock'), findsWidgets);
+      await tester.scrollUntilVisible(
+        find.text('Findable in people search'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('Findable in people search'), findsOneWidget);
+      expect(find.text('Always on'), findsOneWidget);
       await tester.runAsync(() => db.close());
     });
   });
