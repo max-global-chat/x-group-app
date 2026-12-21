@@ -7,15 +7,102 @@ import '../../data/account_service.dart';
 import '../../data/api_client.dart';
 import '../../data/auth/auth_models.dart';
 import '../../data/auth/google_auth.dart';
+import '../../data/voice_help.dart';
 import 'onboarding_screen.dart';
+import 'voice_guidance.dart';
+
+/// Voice-guide steps for account creation, in field order.
+/// Recovery and verify follow creation; guidance moves to
+/// them automatically when those screens appear. The
+/// recovery *code itself* is never spoken.
+const signInGuideSteps = <VoiceGuideStep>[
+  VoiceGuideStep(
+    id: 'username',
+    titleEn: 'Choose a username',
+    titleHi: 'यूज़रनेम चुनें',
+    bodyEn:
+        'Pick a unique username, 3 to 20 characters: small '
+        'letters, numbers, dots or underscores. People will '
+        'always be able to find you by searching this username '
+        'or your name.',
+    bodyHi:
+        'एक अनोखा यूज़रनेम चुनें, 3 से 20 अक्षर: छोटे अक्षर, '
+        'नंबर, बिंदु या अंडरस्कोर। लोग इस यूज़रनेम या आपके '
+        'नाम को खोजकर आपको हमेशा पा सकेंगे।',
+  ),
+  VoiceGuideStep(
+    id: 'email',
+    titleEn: 'Your email',
+    titleHi: 'आपका ईमेल',
+    bodyEn:
+        'Your email is only for verification and password '
+        'reset. It is never shown to other users.',
+    bodyHi:
+        'आपका ईमेल सिर्फ सत्यापन और पासवर्ड रीसेट के लिए है। '
+        'यह दूसरे उपयोगकर्ताओं को कभी नहीं दिखता।',
+  ),
+  VoiceGuideStep(
+    id: 'password',
+    titleEn: 'Create a password',
+    titleHi: 'पासवर्ड बनाएँ',
+    bodyEn:
+        'Use at least 8 characters. This password opens your '
+        'encrypted backup. We cannot see it, so keep it safe '
+        'and never share it.',
+    bodyHi:
+        'कम से कम 8 अक्षर रखें। यह पासवर्ड आपका एन्क्रिप्टेड '
+        'बैकअप खोलता है। हम इसे देख नहीं सकते, इसलिए इसे '
+        'सुरक्षित रखें और किसी के साथ साझा न करें।',
+  ),
+  VoiceGuideStep(
+    id: 'disclaimer',
+    titleEn: 'Please understand first',
+    titleHi: 'शुरू करने से पहले समझें',
+    bodyEn: disclaimerEn,
+    bodyHi: disclaimerHi,
+  ),
+  VoiceGuideStep(
+    id: 'recovery',
+    titleEn: 'Your recovery code',
+    titleHi: 'आपका रिकवरी कोड',
+    bodyEn:
+        'After creating your account you will see a recovery '
+        'code once. Save it somewhere safe and never share '
+        'it. It opens your encrypted backup if you forget '
+        'your password. We will never ask for it, and it is '
+        'never read aloud.',
+    bodyHi:
+        'खाता बनाने के बाद आपको एक बार रिकवरी कोड दिखेगा। '
+        'उसे सुरक्षित जगह पर रखें और किसी के साथ साझा न '
+        'करें। पासवर्ड भूलने पर वही आपका एन्क्रिप्टेड बैकअप '
+        'खोलता है। हम उसे कभी नहीं माँगेंगे, और वह कभी '
+        'बोलकर नहीं सुनाया जाता।',
+  ),
+  VoiceGuideStep(
+    id: 'verify',
+    titleEn: 'Verify your email',
+    titleHi: 'ईमेल सत्यापित करें',
+    bodyEn:
+        'We emailed a 6-digit code. Enter it here within 15 '
+        'minutes. Check your Spam folder if it does not '
+        'arrive, or tap Resend code after the wait.',
+    bodyHi:
+        'हमने ईमेल पर 6 अंकों का कोड भेजा है। उसे 15 मिनट '
+        'के अंदर यहाँ लिखें। न आए तो स्पैम फ़ोल्डर देखें, या '
+        'इंतज़ार के बाद कोड फिर भेजें दबाएँ।',
+  ),
+];
 
 /// Auth phase 2: Google first, then username/email + password.
 /// Account stays optional; no phone number is ever asked for.
 /// Modes: signin | create | forgot (email code / recovery code) |
 /// forgotUsername | verify (email OTP after signup).
 class SignInScreen extends StatefulWidget {
-  const SignInScreen({super.key, required this.state});
+  const SignInScreen({super.key, required this.state, this.tts});
   final AppState state;
+
+  /// Injectable for tests; defaults to offline system TTS.
+  final VoiceHelpTts? tts;
 
   @override
   State<SignInScreen> createState() => _SignInScreenState();
@@ -33,6 +120,24 @@ class _SignInScreenState extends State<SignInScreen> {
   String? _info;
   String _mode = 'signin';
   bool _forgotByEmail = true;
+
+  /// Voice guidance for create mode (+ verify/recovery).
+  /// Language is chosen before any create field is shown.
+  late final VoiceGuideController _guide = VoiceGuideController(
+    steps: signInGuideSteps,
+    tts: widget.tts,
+  );
+  final _usernameFocus = FocusNode();
+  final _emailFocus = FocusNode();
+  final _passwordFocus = FocusNode();
+
+  /// Disclaimer acknowledgement: required to create an
+  /// account by form and to continue with Google (Google may
+  /// create the account). Plain password sign-in is not gated.
+  bool _disclaimerAck = false;
+
+  String get _guideLanguage =>
+      _guide.language ?? (widget.state.language == 'hi' ? 'hi' : 'en');
 
   // Realtime availability (create mode).
   Timer? _debounce;
@@ -52,7 +157,12 @@ class _SignInScreenState extends State<SignInScreen> {
         widget.state.accountUsername ?? widget.state.effectiveUsername ?? '';
     _identifier.text = known;
     _username.text = known;
+    _disclaimerAck = widget.state.discoverabilityDisclaimerAcked;
     _password.addListener(() => setState(() {}));
+    // Guidance follows the field being filled (create mode).
+    _usernameFocus.addListener(() => _guideField('username', _usernameFocus));
+    _emailFocus.addListener(() => _guideField('email', _emailFocus));
+    _passwordFocus.addListener(() => _guideField('password', _passwordFocus));
     unawaited(
       widget.state.loadLockout().then((lockout) {
         if (mounted) {
@@ -67,6 +177,10 @@ class _SignInScreenState extends State<SignInScreen> {
   void dispose() {
     _debounce?.cancel();
     _tick?.cancel();
+    _guide.dispose();
+    _usernameFocus.dispose();
+    _emailFocus.dispose();
+    _passwordFocus.dispose();
     for (final c in [_identifier, _username, _email, _password, _code]) {
       c.dispose();
     }
@@ -80,6 +194,35 @@ class _SignInScreenState extends State<SignInScreen> {
       setState(() {});
       if (!_lockout.isLocked() && _resend.canResend()) _tick?.cancel();
     });
+  }
+
+  void _guideField(String stepId, FocusNode node) {
+    if (!node.hasFocus || _mode != 'create' || _guide.language == null) {
+      return;
+    }
+    unawaited(_guide.goTo(stepId));
+  }
+
+  Future<void> _chooseGuideLanguage(String language) async {
+    try {
+      await widget.state.setLanguage(language);
+    } catch (_) {
+      // Guidance language still applies on this screen even if
+      // persisting the app language fails.
+    }
+    if (!mounted) return;
+    // Rebuild so fields replace the language cards; the
+    // controller alone only rebuilds the guidance panel.
+    setState(() {});
+    await _guide.chooseLanguage(language);
+    if (mounted) setState(() {});
+  }
+
+  void _onDisclaimerAck(bool value) {
+    setState(() => _disclaimerAck = value);
+    if (_mode == 'create' && _guide.language != null) {
+      unawaited(_guide.goTo('disclaimer'));
+    }
   }
 
   void _onUsernameChanged(String value) {
@@ -114,7 +257,7 @@ class _SignInScreenState extends State<SignInScreen> {
   }
 
   Future<void> _google() async {
-    if (_busy) return;
+    if (_busy || !_disclaimerAck) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -123,6 +266,7 @@ class _SignInScreenState extends State<SignInScreen> {
       final outcome = await widget.state.signInWithGoogle(
         username: _username.text.trim().isEmpty ? null : _username.text.trim(),
       );
+      await widget.state.acknowledgeDiscoverabilityDisclaimer();
       if (!mounted) return;
       _snack(outcome);
       await _maybeOnboard();
@@ -166,6 +310,15 @@ class _SignInScreenState extends State<SignInScreen> {
   Future<void> _submit() async {
     // Lockout gates sign-in only — create/forgot/verify stay open.
     if (_busy || (_mode == 'signin' && _lockout.isLocked())) return;
+    if (_mode == 'create' && !_disclaimerAck) {
+      setState(
+        () => _error = _guideLanguage == 'hi'
+            ? 'आगे बढ़ने के लिए कृपया समझकर सहमति दें।'
+            : 'Please tick "I understand and agree" to continue.',
+      );
+      unawaited(_guide.goTo('disclaimer'));
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -255,29 +408,89 @@ class _SignInScreenState extends State<SignInScreen> {
     );
     _password.clear();
     if (!mounted) return;
+    // Speak the recovery guidance (never the code itself);
+    // the same words are written in the dialog.
+    unawaited(_guide.goTo('recovery'));
+    final hindi = _guideLanguage == 'hi';
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('Your recovery code'),
-        content: SelectableText(
-          '${result.recoveryCode}\n\nSave it somewhere safe. It is '
-          'shown once. Email reset alone cannot open your '
-          'encrypted backup — this code (or Google recovery, if '
-          'you turn it on) can.',
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('I saved it'),
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(hindi ? 'आपका रिकवरी कोड' : 'Your recovery code'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectableText(result.recoveryCode),
+                const SizedBox(height: 12),
+                Text(
+                  hindi
+                      ? 'इसे सुरक्षित जगह पर रखें। यह सिर्फ एक बार '
+                            'दिखता है और कभी बोलकर नहीं सुनाया जाता। '
+                            'सिर्फ ईमेल रीसेट से आपका एन्क्रिप्टेड '
+                            'बैकअप नहीं खुलता — यह कोड (या Google '
+                            'रिकवरी, अगर चालू करें) खोल सकता है। '
+                            'किसी के साथ साझा न करें।'
+                      : 'Save it somewhere safe. It is shown once '
+                            'and is never read aloud. Email reset '
+                            'alone cannot open your encrypted '
+                            'backup — this code (or Google '
+                            'recovery, if you turn it on) can. '
+                            'Never share it.',
+                ),
+                if (_guide.voiceUnavailable) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    hindi
+                        ? 'इस फ़ोन पर हिंदी आवाज़ उपलब्ध नहीं है — '
+                              'ऊपर लिखा पढ़ सकते हैं।'
+                        : 'No English voice on this phone — '
+                              'you can read the text above.',
+                    key: const Key('signin-voice-unavailable'),
+                  ),
+                ],
+              ],
+            ),
           ),
-        ],
+          actions: [
+            TextButton.icon(
+              key: const Key('signin-recovery-replay'),
+              onPressed: () => unawaited(_guide.replay()),
+              icon: const Icon(Icons.replay),
+              label: Text(hindi ? 'फिर सुनें' : 'Replay'),
+            ),
+            TextButton.icon(
+              key: const Key('signin-recovery-mute'),
+              onPressed: () async {
+                await _guide.toggleMute();
+                setDialogState(() {});
+              },
+              icon: Icon(
+                _guide.muted
+                    ? Icons.volume_up_outlined
+                    : Icons.volume_off_outlined,
+              ),
+              label: Text(
+                _guide.muted
+                    ? (hindi ? 'आवाज़ चालू करें' : 'Unmute')
+                    : (hindi ? 'आवाज़ बंद करें' : 'Mute'),
+              ),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(hindi ? 'मैंने सहेज लिया' : 'I saved it'),
+            ),
+          ],
+        ),
       ),
     );
     if (!mounted) return;
     if (result.verificationSent) {
       _resend.markSent();
       _startTick();
+      unawaited(_guide.goTo('verify'));
       setState(() {
         _mode = 'verify';
         _info =
@@ -408,7 +621,9 @@ class _SignInScreenState extends State<SignInScreen> {
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       TextField(
+        key: const Key('signin-password'),
         controller: _password,
+        focusNode: _passwordFocus,
         obscureText: !_showPassword,
         autofillHints: [
           _mode == 'signin'
@@ -435,7 +650,25 @@ class _SignInScreenState extends State<SignInScreen> {
   @override
   Widget build(BuildContext context) {
     final locked = _mode == 'signin' && _lockout.isLocked();
+    // Create mode is language-first: no fields, no Google,
+    // until Hindi/English is chosen.
+    final createNeedsLanguage = _mode == 'create' && _guide.language == null;
     return Scaffold(
+      // Guidance stays pinned at the bottom: step text and
+      // Replay/Mute/Skip are always visible while filling
+      // fields, never scrolled away.
+      bottomNavigationBar:
+          (_mode == 'create' || _mode == 'verify') && _guide.language != null
+          ? SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                child: VoiceGuidancePanel(
+                  controller: _guide,
+                  keyPrefix: 'signin',
+                ),
+              ),
+            )
+          : null,
       appBar: AppBar(
         title: Text(switch (_mode) {
           'create' => 'Create account',
@@ -456,13 +689,37 @@ class _SignInScreenState extends State<SignInScreen> {
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 20),
-          if (_mode == 'signin' || _mode == 'create') ...[
+          if (createNeedsLanguage) ...[
+            VoiceLanguageCards(
+              keyPrefix: 'signin',
+              onChoose: (language) => unawaited(_chooseGuideLanguage(language)),
+            ),
+            const SizedBox(height: 16),
+          ],
+          if ((_mode == 'signin' || _mode == 'create') &&
+              !createNeedsLanguage) ...[
             FilledButton.icon(
               key: const Key('google-sign-in'),
-              onPressed: _busy || !GoogleAuthConfig.configured ? null : _google,
+              onPressed:
+                  _busy || !_disclaimerAck || !GoogleAuthConfig.configured
+                  ? null
+                  : _google,
               icon: const Icon(Icons.login),
               label: const Text('Continue with Google'),
             ),
+            if (_mode == 'signin') ...[
+              const SizedBox(height: 12),
+              DisclaimerAck(
+                compact: true,
+                language: _guideLanguage,
+                value: _disclaimerAck,
+                onChanged: _onDisclaimerAck,
+                checkboxKey: const Key('signin-disclaimer-ack'),
+                helperText: _guideLanguage == 'hi'
+                    ? 'सिर्फ Google के लिए ज़रूरी है।'
+                    : 'Needed for Google only.',
+              ),
+            ],
             if (!GoogleAuthConfig.configured)
               const Padding(
                 padding: EdgeInsets.only(top: 6),
@@ -485,9 +742,11 @@ class _SignInScreenState extends State<SignInScreen> {
               ),
             ),
           ],
-          if (_mode == 'create') ...[
+          if (_mode == 'create' && !createNeedsLanguage) ...[
             TextField(
+              key: const Key('signin-username'),
               controller: _username,
+              focusNode: _usernameFocus,
               autocorrect: false,
               autofillHints: const [AutofillHints.username],
               onChanged: _onUsernameChanged,
@@ -525,7 +784,9 @@ class _SignInScreenState extends State<SignInScreen> {
               ),
             const SizedBox(height: 12),
             TextField(
+              key: const Key('signin-email'),
               controller: _email,
+              focusNode: _emailFocus,
               keyboardType: TextInputType.emailAddress,
               autocorrect: false,
               autofillHints: const [AutofillHints.email],
@@ -543,6 +804,16 @@ class _SignInScreenState extends State<SignInScreen> {
             ),
             const SizedBox(height: 12),
             _passwordField('Create password (8+ characters)'),
+            const SizedBox(height: 16),
+            DisclaimerAck(
+              language: _guideLanguage,
+              value: _disclaimerAck,
+              onChanged: _onDisclaimerAck,
+              checkboxKey: const Key('signin-disclaimer-ack'),
+            ),
+          ] else if (createNeedsLanguage) ...[
+            // Language cards above are the whole form until a
+            // language is chosen; mode toggles below stay.
           ] else if (_mode == 'verify') ...[
             TextField(
               controller: _code,
@@ -664,23 +935,28 @@ class _SignInScreenState extends State<SignInScreen> {
               ),
             ),
           const SizedBox(height: 16),
-          FilledButton(
-            onPressed: _busy || locked ? null : _submit,
-            child: Text(
-              _busy
-                  ? 'Please wait…'
-                  : switch (_mode) {
-                      'create' => 'Create account',
-                      'verify' => 'Verify',
-                      'forgot' =>
-                        _forgotByEmail && _code.text.trim().isEmpty
-                            ? 'Email me a reset code'
-                            : 'Reset password',
-                      'forgotUsername' => 'Email my username',
-                      _ => 'Sign in',
-                    },
+          if (!createNeedsLanguage)
+            FilledButton(
+              key: const Key('auth-submit'),
+              onPressed:
+                  _busy || locked || (_mode == 'create' && !_disclaimerAck)
+                  ? null
+                  : _submit,
+              child: Text(
+                _busy
+                    ? 'Please wait…'
+                    : switch (_mode) {
+                        'create' => 'Create account',
+                        'verify' => 'Verify',
+                        'forgot' =>
+                          _forgotByEmail && _code.text.trim().isEmpty
+                              ? 'Email me a reset code'
+                              : 'Reset password',
+                        'forgotUsername' => 'Email my username',
+                        _ => 'Sign in',
+                      },
+              ),
             ),
-          ),
           TextButton(
             onPressed: _busy
                 ? null

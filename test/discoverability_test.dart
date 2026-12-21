@@ -300,14 +300,19 @@ void main() {
         ),
       );
       await tester.pump();
+      // Language first (voice guidance), then the form.
+      await tester.tap(find.byKey(const Key('setupid-lang-en')));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 300)),
+      );
+      await tester.pump();
       expect(find.byType(SwitchListTile), findsNothing);
       expect(find.byType(Switch), findsNothing);
-      expect(find.text(DiscoverabilityDisclaimer.titleEn), findsOneWidget);
       FilledButton create() =>
           tester.widget(find.widgetWithText(FilledButton, 'Create my ID'));
       expect(create().onPressed, isNull);
-      await tester.ensureVisible(find.byKey(const Key('discoverability-ack')));
-      await tester.tap(find.byKey(const Key('discoverability-ack')));
+      await tester.ensureVisible(find.byKey(const Key('setupid-disclaimer-ack')));
+      await tester.tap(find.byKey(const Key('setupid-disclaimer-ack')));
       await tester.pump();
       expect(create().onPressed, isNotNull);
     });

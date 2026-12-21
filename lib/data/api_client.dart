@@ -404,7 +404,11 @@ class ApiClient {
   /// GET /api/people/search?q= — name/@username/code, public fields only.
   Future<List<Person>> searchPeople(String query) async {
     final q = query.trim();
-    if (q.length < 2) return const [];
+    // Search-only discovery: minimum 3 chars (after @),
+    // never a browsable list; server caps at 10 too.
+    if (q.replaceFirst(RegExp(r'^@'), '').length < 3) {
+      return const [];
+    }
     final body = await _json(
       _client.get(
         Uri.parse('$baseUrl/people/search').replace(queryParameters: {'q': q}),
@@ -417,6 +421,7 @@ class ApiClient {
         .whereType<Map<String, dynamic>>()
         .map(Person.fromJson)
         .where((p) => p.pubkey.isNotEmpty)
+        .take(10)
         .toList();
   }
 
