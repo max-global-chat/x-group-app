@@ -836,7 +836,6 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  @override
   bool _disposed = false;
 
   @override
@@ -844,6 +843,7 @@ class AppState extends ChangeNotifier {
     if (!_disposed) super.notifyListeners();
   }
 
+  @override
   void dispose() {
     _disposed = true;
     _backupTimer?.cancel();
