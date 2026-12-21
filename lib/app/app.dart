@@ -9,6 +9,7 @@ import '../data/notification_service.dart';
 import '../data/group_meta.dart';
 import '../data/models.dart';
 import '../features/auth/onboarding_screen.dart';
+import '../features/auth/sign_in_screen.dart';
 import '../features/explore/explore_screen.dart';
 import '../features/group/join_screen.dart';
 import '../features/home/home_screen.dart';
@@ -398,6 +399,92 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
                 FilledButton(
                   onPressed: () => widget.state.bootstrap(),
                   child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+    if (widget.state.identityRestoreRequired) {
+      final hindi = widget.state.effectiveLanguage == 'hi';
+      return Scaffold(
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Image.asset('assets/logo.png', width: 96, height: 96),
+                const SizedBox(height: 20),
+                Text(
+                  hindi
+                      ? 'अपनी पुरानी ID वापस लाएँ'
+                      : 'Restore your existing ID',
+                  style: Theme.of(context).textTheme.headlineSmall,
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  hindi
+                      ? 'इस फ़ोन पर पुराने चैट/अकाउंट के संकेत मिले, लेकिन आपकी ID की कुंजी नहीं मिली। नई ID नहीं बनाई गई है। साइन इन करके अपनी पुरानी ID वापस लाएँ।'
+                      : 'This phone has signs of your existing chats/account, but your ID key was not found. No new ID has been created. Sign in to restore your existing ID.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 24),
+                FilledButton(
+                  key: const Key('identity-restore-signin'),
+                  onPressed: () async {
+                    await Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => SignInScreen(state: widget.state),
+                      ),
+                    );
+                    await widget.state.resumeAfterIdentityRestore();
+                    if (mounted) setState(() {});
+                  },
+                  child: Text(
+                    hindi ? 'साइन इन करके वापस लाएँ' : 'Sign in to restore',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextButton(
+                  key: const Key('identity-create-new'),
+                  onPressed: () async {
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        title: Text(
+                          hindi ? 'नई ID बनाएँ?' : 'Create a new ID?',
+                        ),
+                        content: Text(
+                          hindi
+                              ? 'पुरानी ID और उससे जुड़े चैट इस नई ID में नहीं आएँगे।'
+                              : 'Your old ID and chats tied to it will not move to this new ID.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, false),
+                            child: Text(hindi ? 'रद्द करें' : 'Cancel'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: Text(
+                              hindi ? 'नई ID बनाएँ' : 'Create new ID',
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed == true) {
+                      await widget.state
+                          .createFreshIdentityAfterRestorePrompt();
+                      if (mounted) setState(() {});
+                    }
+                  },
+                  child: Text(
+                    hindi ? 'नई ID बनाएँ' : 'Create a new ID instead',
+                  ),
                 ),
               ],
             ),

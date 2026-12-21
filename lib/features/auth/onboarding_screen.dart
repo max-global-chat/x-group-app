@@ -11,6 +11,7 @@ import '../../data/auth/profile_photo.dart';
 import '../../data/voice_help.dart';
 import '../privacy/discoverability_disclaimer.dart';
 import 'handle_card.dart';
+import 'sign_in_screen.dart';
 import 'voice_guidance.dart';
 
 /// Voice-guide steps for first-open ID setup, in field order.
@@ -545,6 +546,35 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
                 ),
               ],
               const SizedBox(height: 20),
+              if (_available == false ||
+                  widget.state.usernameStatus == 'taken') ...[
+                Text(
+                  _guideLanguage == 'hi'
+                      ? 'अगर यह यूज़रनेम आपका है, तो नई ID न बनाएँ — साइन इन करके अपनी पुरानी ID वापस लाएँ।'
+                      : 'If this username is yours, do not create a new ID — sign in to restore your existing ID.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 8),
+              ],
+              OutlinedButton(
+                key: const Key('setupid-restore'),
+                onPressed: _busy
+                    ? null
+                    : () async {
+                        final restored = await Navigator.of(context).push<bool>(
+                          MaterialPageRoute<bool>(
+                            builder: (_) => SignInScreen(state: widget.state),
+                          ),
+                        );
+                        if (restored == true && mounted) widget.onDone();
+                      },
+                child: Text(
+                  _guideLanguage == 'hi'
+                      ? 'मेरा अकाउंट पहले से है — ID वापस लाएँ'
+                      : 'I already have an account — restore my ID',
+                ),
+              ),
+              const SizedBox(height: 12),
               FilledButton(
                 key: const Key('setupid-create'),
                 onPressed: _busy || !_disclaimerAck ? null : _create,

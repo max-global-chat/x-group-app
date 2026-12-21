@@ -288,6 +288,49 @@ class AppState extends ChangeNotifier {
   String? bootstrapError;
   Future<void>? _bootstrapping;
 
+  /// Existing chats/account/profile traces exist but no identity
+  /// key could be found. Root must offer sign-in/restore first;
+  /// a new identity is created only after explicit confirmation.
+  bool identityRestoreRequired = false;
+  bool _explicitFreshIdentity = false;
+
+  Future<void> createFreshIdentityAfterRestorePrompt() async {
+    _explicitFreshIdentity = true;
+    identityRestoreRequired = false;
+    await bootstrap();
+  }
+
+  Future<void> resumeAfterIdentityRestore() async {
+    if (await identity.hasStoredIdentity()) {
+      identityRestoreRequired = false;
+      await bootstrap();
+    }
+  }
+
+  Future<void> _persistProfileSnapshot() async {
+    if (profile.displayName == 'You' &&
+        profile.username == null &&
+        usernamePending == null &&
+        profile.code == null &&
+        accountUsername == null) {
+      return;
+    }
+    try {
+      await identity.writeProfileSnapshot({
+        'displayName': profile.displayName,
+        'username': profile.username,
+        'usernamePending': usernamePending,
+        'usernameStatus': usernameStatus,
+        'code': profile.code,
+        'photo': profile.photo,
+        'bio': profile.bio,
+        'accountUsername': accountUsername,
+      });
+    } catch (_) {
+      // SQLite remains primary; mirror failure must not break use.
+    }
+  }
+
   /// True when the saved backup could not be opened: auto-backup
   /// and password/recovery changes are refused so the backup is
   /// never overwritten by a state that cannot read it.
@@ -435,7 +478,43 @@ class AppState extends ChangeNotifier {
     notifications.onAction = (actionId, chatId, input) {
       unawaited(handleNotificationActionForeground(actionId, chatId, input));
     };
-    await identity.ensureIdentity();
+    // Identity preservation gate: if this phone shows evidence
+    // of an existing user (profile/account/chats) but the key is
+    // missing, STOP and offer restore. Never silently generate
+    // a replacement ID on update/partial-clear.
+    final traceSettings = await Future.wait([
+      db.setting('display_name'),
+      db.setting('username'),
+      db.setting('username_pending'),
+      db.setting('code'),
+      db.setting('account_username'),
+      db.setting('identity_setup_done'),
+      db.setting('language'),
+    ]);
+    final existingChats = await db.chats();
+    final hasExistingTraces =
+        (traceSettings[0] != null &&
+            traceSettings[0]!.isNotEmpty &&
+            traceSettings[0] != 'You') ||
+        traceSettings[1] != null ||
+        traceSettings[2] != null ||
+        traceSettings[3] != null ||
+        traceSettings[4] != null ||
+        traceSettings[5] == '1' ||
+        existingChats.any((c) => c.kind != ChatKind.saved);
+    language = traceSettings[6] ?? language;
+    if (hasExistingTraces &&
+        !_explicitFreshIdentity &&
+        !await identity.hasStoredIdentity()) {
+      identityRestoreRequired = true;
+      ready = false;
+      notifyListeners();
+      return;
+    }
+    identityRestoreRequired = false;
+    await identity.ensureIdentity(
+      allowCreate: !hasExistingTraces || _explicitFreshIdentity,
+    );
     profile = Profile(
       displayName: await db.setting('display_name') ?? 'You',
       username: await db.setting('username'),
@@ -451,6 +530,53 @@ class AppState extends ChangeNotifier {
             : usernamePending != null
             ? 'pending'
             : 'none');
+    // Repair a profile lost from SQLite from the secure mirror
+    // beside the identity. Real DB values always win.
+    final snapshot = await identity.readProfileSnapshot();
+    if (snapshot != null) {
+      String? snap(String key) {
+        final v = snapshot[key];
+        return v is String && v.isNotEmpty ? v : null;
+      }
+
+      final repairedName =
+          profile.displayName == 'You' && snap('displayName') != null
+          ? snap('displayName')!
+          : profile.displayName;
+      final repairedUsername = profile.username ?? snap('username');
+      usernamePending ??= snap('usernamePending');
+      if (profile.username == null && repairedUsername != null) {
+        usernameStatus = snap('usernameStatus') ?? 'saved';
+      } else if (usernamePending != null && usernameStatus == 'none') {
+        usernameStatus = snap('usernameStatus') ?? 'pending';
+      }
+      profile = Profile(
+        displayName: repairedName,
+        username: repairedUsername,
+        code: profile.code ?? snap('code'),
+        photo: profile.photo ?? snap('photo'),
+        bio: profile.bio ?? snap('bio'),
+      );
+      accountUsername ??= snap('accountUsername');
+      if (repairedName != 'You') {
+        await db.setSetting('display_name', repairedName);
+      }
+      if (profile.username != null) {
+        await db.setSetting('username', profile.username);
+      }
+      if (usernamePending != null) {
+        await db.setSetting('username_pending', usernamePending);
+      }
+      await db.setSetting('username_status', usernameStatus);
+      if (profile.code != null) await db.setSetting('code', profile.code);
+      if (profile.photo != null) {
+        await db.setSetting('profile_photo', profile.photo);
+      }
+      if (profile.bio != null) await db.setSetting('profile_bio', profile.bio);
+      if (accountUsername != null) {
+        await db.setSetting('account_username', accountUsername);
+      }
+    }
     themeMode = await db.setting('theme_mode') ?? 'system';
     chatWallpaper = await db.setting('chat_wallpaper') ?? 'doodle';
     language = await db.setting('language') ?? 'en';
@@ -511,6 +637,7 @@ class AppState extends ChangeNotifier {
       );
       await db.setSetting('code', profile.code);
     }
+    await _persistProfileSnapshot();
     hideOnline = (await db.setting('hide_online')) == '1';
     ghostMode = (await db.setting('ghost_mode')) == '1';
     hideTyping = (await db.setting('hide_typing')) == '1';
@@ -532,7 +659,7 @@ class AppState extends ChangeNotifier {
     mentionsOnlyLargeGroups =
         (await db.setting('mentions_only_large_groups')) != '0';
     lastBackupAt = await db.setting('last_backup_at');
-    accountUsername = await db.setting('account_username');
+    accountUsername ??= await db.setting('account_username');
     lastChatId = await db.setting('last_chat_id');
     showPreview = (await db.setting('show_preview')) != '0';
     smartLargeGroups = (await db.setting('smart_large_groups')) != '0';
@@ -774,6 +901,7 @@ class AppState extends ChangeNotifier {
       bio: profile.bio,
     );
     await db.setSetting('code', code);
+    await _persistProfileSnapshot();
     notifyListeners();
     return code;
   }
@@ -781,6 +909,7 @@ class AppState extends ChangeNotifier {
   Future<void> markIdentitySetupDone() async {
     identitySetupDone = true;
     await db.setSetting('identity_setup_done', '1');
+    await _persistProfileSnapshot();
     notifyListeners();
     _queueDirectoryPublish();
   }
@@ -1581,6 +1710,7 @@ class AppState extends ChangeNotifier {
       bio: profile.bio,
     );
     await db.setSetting('display_name', profile.displayName);
+    await _persistProfileSnapshot();
     notifyListeners();
     // The directory listing carries the display name.
     _queueDirectoryPublish();
@@ -2848,6 +2978,7 @@ class AppState extends ChangeNotifier {
         bio: profile.bio,
       );
       await db.setSetting('profile_photo', dataUrl);
+      await _persistProfileSnapshot();
       scheduleBackupSync();
     } finally {
       pendingAvatars.remove('profile');
@@ -2877,6 +3008,7 @@ class AppState extends ChangeNotifier {
     usernameStatus = status;
     await db.setSetting('username_pending', pending);
     await db.setSetting('username_status', status);
+    await _persistProfileSnapshot();
     notifyListeners();
   }
 
@@ -4213,6 +4345,7 @@ class AppState extends ChangeNotifier {
       await db.setSetting('code', profile.code);
       await db.setSetting('profile_photo', profile.photo);
       await db.setSetting('profile_bio', profile.bio);
+      await _persistProfileSnapshot();
       await _applyBundleSettings(bundle['settings']);
       final now = DateTime.now().millisecondsSinceEpoch;
       if (groupsRaw is List) {
@@ -4680,6 +4813,7 @@ class AppState extends ChangeNotifier {
       bio: clean.isEmpty ? null : clean,
     );
     await db.setSetting('profile_bio', profile.bio);
+    await _persistProfileSnapshot();
     notifyListeners();
   }
 

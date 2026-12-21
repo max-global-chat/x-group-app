@@ -19,7 +19,10 @@ class IdentityService {
     : _storage = storage ?? const FlutterSecureStorage();
 
   static const _secretKey = 'identity_nostr_secret_v1';
+  static const _secretMirrorKey = 'identity_nostr_secret_mirror_v1';
   static const _deviceIdKey = 'identity_device_id_v1';
+  static const _deviceIdMirrorKey = 'identity_device_id_mirror_v1';
+  static const _profileSnapshotKey = 'identity_profile_snapshot_v1';
   final FlutterSecureStorage _storage;
 
   List<int>? _secret;
@@ -49,38 +52,108 @@ class IdentityService {
       'happening, sign in with your account + recovery code to '
       'restore it. Do not clear app data.';
 
-  Future<String> ensureIdentity() async {
-    if (_publicKeyHex != null) return _publicKeyHex!;
-    final existing = await _storage.read(key: _secretKey);
-    List<int>? secret;
-    if (existing != null && existing.isNotEmpty) {
-      try {
-        final decoded = base64Decode(existing);
-        if (Secp256k1.isValidSecret(decoded)) secret = decoded;
-      } catch (_) {
-        secret = null;
-      }
-      if (secret == null) {
-        throw StateError(corruptMessage);
-      }
+  List<int>? _decodeSecret(String? value) {
+    if (value == null || value.isEmpty) return null;
+    try {
+      final decoded = base64Decode(value);
+      return Secp256k1.isValidSecret(decoded) ? decoded : null;
+    } catch (_) {
+      return null;
     }
+  }
+
+  /// True if either the primary or mirrored identity copy is
+  /// present. Callers use this BEFORE generation so an update or
+  /// partial storage loss can never silently mint a new ID over
+  /// evidence of an existing account/chats.
+  Future<bool> hasStoredIdentity() async {
+    if (_publicKeyHex != null) return true;
+    final values = await Future.wait([
+      _storage.read(key: _secretKey),
+      _storage.read(key: _secretMirrorKey),
+    ]);
+    return values.any((v) => v != null && v.isNotEmpty);
+  }
+
+  Future<String> ensureIdentity({bool allowCreate = true}) async {
+    if (_publicKeyHex != null) return _publicKeyHex!;
+    final stored = await Future.wait([
+      _storage.read(key: _secretKey),
+      _storage.read(key: _secretMirrorKey),
+    ]);
+    final primary = _decodeSecret(stored[0]);
+    final mirror = _decodeSecret(stored[1]);
+    final anyStored = stored.any((v) => v != null && v.isNotEmpty);
+    if (anyStored && primary == null && mirror == null) {
+      throw StateError(corruptMessage);
+    }
+    if (primary != null &&
+        mirror != null &&
+        base64Encode(primary) != base64Encode(mirror)) {
+      // Two different valid identities: choosing either silently
+      // could strand chats/@username. Fail closed for recovery.
+      throw StateError(corruptMessage);
+    }
+    var secret = primary ?? mirror;
     if (secret == null) {
+      if (!allowCreate) {
+        throw StateError(
+          'No saved identity was found on this phone. Sign in to '
+          'restore your existing ID, or explicitly create a new one.',
+        );
+      }
       secret = Secp256k1.generateSecret();
-      await _storage.write(key: _secretKey, value: base64Encode(secret));
+    }
+    // Repair whichever copy was missing (partial wipe/update).
+    final encoded = base64Encode(secret);
+    if (stored[0] != encoded) {
+      await _storage.write(key: _secretKey, value: encoded);
+    }
+    if (stored[1] != encoded) {
+      await _storage.write(key: _secretMirrorKey, value: encoded);
     }
     _secret = secret;
     _publicKeyHex = Secp256k1.publicKeyHex(secret);
 
-    _deviceId = await _storage.read(key: _deviceIdKey);
+    final deviceIds = await Future.wait([
+      _storage.read(key: _deviceIdKey),
+      _storage.read(key: _deviceIdMirrorKey),
+    ]);
+    _deviceId = deviceIds.firstWhere(
+      (v) => v != null && v.isNotEmpty,
+      orElse: () => null,
+    );
     if (_deviceId == null || _deviceId!.isEmpty) {
       final rng = Random.secure();
       const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
       _deviceId =
           'u_${List.generate(12, (_) => chars[rng.nextInt(chars.length)]).join()}';
+    }
+    if (deviceIds[0] != _deviceId) {
       await _storage.write(key: _deviceIdKey, value: _deviceId);
+    }
+    if (deviceIds[1] != _deviceId) {
+      await _storage.write(key: _deviceIdMirrorKey, value: _deviceId);
     }
     return _publicKeyHex!;
   }
+
+  /// Non-secret profile snapshot mirrored beside the identity.
+  /// SQLite remains primary; this repairs name/@username/code if
+  /// an update/partial clear loses settings but keeps identity.
+  Future<Map<String, dynamic>?> readProfileSnapshot() async {
+    try {
+      final raw = await _storage.read(key: _profileSnapshotKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> writeProfileSnapshot(Map<String, Object?> snapshot) =>
+      _storage.write(key: _profileSnapshotKey, value: jsonEncode(snapshot));
 
   /// Hex secret for the encrypted recovery bundle ONLY. Caller
   /// must encrypt immediately; never log or persist plaintext.
@@ -99,7 +172,9 @@ class IdentityService {
         int.parse(nostrSkHex.substring(i, i + 2), radix: 16),
     ];
     if (!Secp256k1.isValidSecret(bytes)) return false;
-    await _storage.write(key: _secretKey, value: base64Encode(bytes));
+    final encoded = base64Encode(bytes);
+    await _storage.write(key: _secretKey, value: encoded);
+    await _storage.write(key: _secretMirrorKey, value: encoded);
     _secret = bytes;
     _publicKeyHex = Secp256k1.publicKeyHex(bytes);
     if (deviceId != null &&
@@ -108,6 +183,7 @@ class IdentityService {
         deviceId.length <= 64) {
       _deviceId = deviceId;
       await _storage.write(key: _deviceIdKey, value: deviceId);
+      await _storage.write(key: _deviceIdMirrorKey, value: deviceId);
     }
     return true;
   }
