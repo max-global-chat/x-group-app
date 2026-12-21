@@ -1,5 +1,39 @@
 # Google login — owner setup (exact steps, ~15 min, free)
 
+## Status (21 Dec 2026)
+
+- ✅ Firebase Google provider **enabled** (project
+  `x-group-c57f3`). Web client ID (public):
+  `417257532249-gclrke1hh09vntrsde744j05q13293ee.apps.googleusercontent.com`
+  — compiled into the app as the default
+  `GOOGLE_WEB_CLIENT_ID` (dart-define overrides) and in
+  `server/auth_phase2/config.php.example`.
+- ✅ Stable native **upload keystore** generated (private,
+  never in git; CI reads it from GitHub secrets — below).
+  Release SHA-1: `BD:CB:4F:A9:D5:A1:36:5E:CB:52:47:1F:B9:DF:8A:58:E8:BF:9C:26`
+  SHA-256: `2D:D8:33:C2:11:08:C8:A7:56:55:6E:30:B7:D0:07:8D:E0:12:F9:B7:C8:7B:4F:26:B3:FF:ED:1C:07:F7:F0:61`
+  CI prints the fingerprint each build to catch key changes.
+- ⏳ Still needed: (1) set the four GitHub secrets below so CI
+  signs with this key (until then builds are debug-signed with
+  an unstable SHA-1 and the Google picker fails);
+  (2) create the **Android** OAuth client with the SHA-1
+  above (step 4) and put its ID in server config;
+  (3) server deploy with the web client ID in private
+  `config.php`; (4) publish consent screen before launch.
+
+GitHub repo → Settings → Secrets and variables → Actions:
+
+| Secret | Value |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | base64 of the private upload keystore |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore password (private signing-info) |
+| `ANDROID_KEY_ALIAS` | `xgroup-upload` |
+| `ANDROID_KEY_PASSWORD` | key password (same private file) |
+
+Note: switching from debug-signed test APKs to upload-signed
+means existing installs must uninstall once (signature
+change); identity restores via Google/email account backup.
+
 Server code is ready (`server/auth_phase2/auth.php`,
 `POST /auth/v2/google`). It stays **off** — answering
 `503 google_not_configured` — until the client IDs below are in
@@ -89,16 +123,17 @@ Server — private `public_html/api/config.php` only (template:
 `server/auth_phase2/config.php.example`):
 
 ```php
-'google_web_client_id'     => 'REPLACE-WITH-WEB-CLIENT-ID.apps.googleusercontent.com',
+'google_web_client_id'     => '417257532249-gclrke1hh09vntrsde744j05q13293ee.apps.googleusercontent.com',
 'google_android_client_id' => 'REPLACE-WITH-ANDROID-CLIENT-ID.apps.googleusercontent.com',
 'google_ios_client_id'     => '', // later, with iOS
 ```
 
-App build (client IDs are not secret):
+App build: the web client ID above is the compiled-in
+default, so plain CI builds work. Override only to test a
+different project:
 
 ```sh
 --dart-define=GOOGLE_WEB_CLIENT_ID=….apps.googleusercontent.com
---dart-define=GOOGLE_ANDROID_CLIENT_ID=….apps.googleusercontent.com
 ```
 
 ## 6. Verify

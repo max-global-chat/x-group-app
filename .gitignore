@@ -52,3 +52,9 @@ ios/Runner/GoogleService-Info.plist
 **/fcm-service-account*.json
 
 .tmp/
+
+# Signing keys/passwords: CI secrets + private storage only, never git.
+*.keystore
+*.jks
+key.properties
+signing-info.txt

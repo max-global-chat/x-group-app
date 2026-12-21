@@ -175,8 +175,16 @@ void main() {
   });
 
   group('google oauth helpers', () {
-    test('unconfigured by default, friendly setup message', () async {
-      expect(GoogleAuthConfig.configured, isFalse);
+    test('web client ID configured by default; unconfigured '
+        'gateway still fails friendly', () async {
+      // Public web client ID compiled in (docs/GOOGLE-LOGIN.md);
+      // dart-define can override. The fallback gateway used
+      // when no ID is compiled in must never fake a sign-in.
+      expect(GoogleAuthConfig.configured, isTrue);
+      expect(
+        GoogleAuthConfig.webClientId,
+        endsWith('.apps.googleusercontent.com'),
+      );
       expect(
         const UnconfiguredGoogleGateway().signIn(),
         throwsA(isA<StateError>()),

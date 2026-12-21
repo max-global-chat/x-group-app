@@ -35,7 +35,7 @@
  */
 return array(
     /* e.g. 123456789012-abc123.apps.googleusercontent.com */
-    'google_web_client_id' => 'REPLACE-WITH-WEB-CLIENT-ID.apps.googleusercontent.com',
+    'google_web_client_id' => '417257532249-gclrke1hh09vntrsde744j05q13293ee.apps.googleusercontent.com', /* real ID, public */
     'google_android_client_id' => 'REPLACE-WITH-ANDROID-CLIENT-ID.apps.googleusercontent.com',
     'google_ios_client_id' => 'REPLACE-WITH-IOS-CLIENT-ID.apps.googleusercontent.com',
     'smtp_host' => 'smtp.hostinger.com',

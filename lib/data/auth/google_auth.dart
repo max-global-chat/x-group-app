@@ -7,16 +7,17 @@ import '../account_service.dart';
 
 /// Google sign-in (primary auth path, phase 2).
 ///
-/// Build with the owner's Google Cloud OAuth clients
-/// (docs/AUTH.md):
+/// The owner's Web OAuth client ID is compiled in as the
+/// default (public value, docs/GOOGLE-LOGIN.md); override with
 ///   --dart-define=GOOGLE_WEB_CLIENT_ID=xxxx.apps.googleusercontent.com
 ///   --dart-define=GOOGLE_ANDROID_CLIENT_ID=yyyy.apps.googleusercontent.com
 /// The web client ID is passed to the plugin as `serverClientId`
 /// so the ID token's audience is the web client; the server
 /// verifies it against Google's JWKS and its own configured
 /// audience list (private config.php). No client secret ever
-/// ships in the app. Until configured, the button explains
-/// setup is pending and username/email remains fully usable.
+/// ships in the app. Android additionally needs an Android
+/// OAuth client (package + signing SHA-1) in Google Cloud or
+/// the picker fails; username/email remains fully usable.
 ///
 /// The platform picker (google_sign_in 7.x, one-tap Credential
 /// Manager account picker on Android) lives in
@@ -24,7 +25,17 @@ import '../account_service.dart';
 /// PKCE/state/nonce helpers here are the web/PWA flow and are
 /// unit-tested.
 abstract final class GoogleAuthConfig {
-  static const webClientId = String.fromEnvironment('GOOGLE_WEB_CLIENT_ID');
+  /// Public Web OAuth client ID (Firebase project x-group-c57f3,
+  /// Google provider enabled 21 Dec 2026). Client IDs are not
+  /// secret — they ship in every APK — so the real ID is the
+  /// default and plain CI builds get working Google sign-in;
+  /// --dart-define=GOOGLE_WEB_CLIENT_ID=... still overrides.
+  static const defaultWebClientId =
+      '417257532249-gclrke1hh09vntrsde744j05q13293ee.apps.googleusercontent.com';
+  static const webClientId = String.fromEnvironment(
+    'GOOGLE_WEB_CLIENT_ID',
+    defaultValue: defaultWebClientId,
+  );
   static const androidClientId = String.fromEnvironment(
     'GOOGLE_ANDROID_CLIENT_ID',
   );

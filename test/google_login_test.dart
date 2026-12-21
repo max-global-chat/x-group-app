@@ -64,6 +64,19 @@ void main() {
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
 
+  group('google client config', () {
+    test('web client ID compiled in by default (public value)', () {
+      // Plain CI builds (no --dart-define) must offer Google
+      // sign-in; the ID is public, the secret never ships.
+      expect(GoogleAuthConfig.configured, isTrue);
+      expect(
+        GoogleAuthConfig.webClientId,
+        '417257532249-gclrke1hh09vntrsde744j05q13293ee'
+        '.apps.googleusercontent.com',
+      );
+    });
+  });
+
   group('google username generation', () {
     test('sanitizes display name to [a-z0-9_], 3-20 chars', () {
       expect(

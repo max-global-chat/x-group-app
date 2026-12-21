@@ -55,6 +55,23 @@ jobs:
         run: |
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+      # Stable signing => fixed SHA-1 for the Google Android
+      # OAuth client. Print the (public) fingerprint so a
+      # changed keystore secret is caught in the log; expected
+      # upload SHA-1 BD:CB:4F:A9:D5:A1:36:5E:CB:52:47:1F:B9:DF:
+      # 8A:58:E8:BF:9C:26 (docs/GOOGLE-LOGIN.md). Without the
+      # secret this step is skipped and builds stay debug-signed
+      # with an unstable SHA-1 (Google picker will fail).
+      - name: Verify release signing fingerprint (if secret configured)
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        if: env.ANDROID_KEYSTORE_PATH != ''
+        run: |
+          keytool -list -v -keystore "$ANDROID_KEYSTORE_PATH" \
+            -alias "$ANDROID_KEY_ALIAS" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            | grep -E 'SHA1:|SHA256:'
       # Release AAB+APK always built (debug-signed test build when
       # no secrets; not for store distribution).
       - name: Build release AAB + APK (R8) and size report
