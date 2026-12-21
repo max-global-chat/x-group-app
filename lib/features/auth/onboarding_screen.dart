@@ -8,7 +8,57 @@ import 'dart:async';
 import '../../app/app_state.dart';
 import '../../data/account_service.dart';
 import '../../data/auth/profile_photo.dart';
+import '../../data/voice_help.dart';
 import 'handle_card.dart';
+import 'voice_guidance.dart';
+
+/// Voice-guide steps for first-open ID setup, in field order.
+const setupIdGuideSteps = <VoiceGuideStep>[
+  VoiceGuideStep(
+    id: 'name',
+    titleEn: 'Your name',
+    titleHi: 'आपका नाम',
+    bodyEn:
+        'Type the name friends will see. People can always '
+        'find you by searching this name or your username.',
+    bodyHi:
+        'वह नाम लिखें जो दोस्त देखेंगे। लोग इस नाम या आपके '
+        'यूज़रनेम को खोजकर आपको हमेशा पा सकेंगे।',
+  ),
+  VoiceGuideStep(
+    id: 'username',
+    titleEn: 'Choose a username',
+    titleHi: 'यूज़रनेम चुनें',
+    bodyEn:
+        'Pick a unique username, 3 to 20 characters: small '
+        'letters, numbers, dots or underscores. It saves on '
+        'this phone immediately.',
+    bodyHi:
+        'एक अनोखा यूज़रनेम चुनें, 3 से 20 अक्षर: छोटे अक्षर, '
+        'नंबर, बिंदु या अंडरस्कोर। यह इस फ़ोन पर तुरंत '
+        'सहेजा जाता है।',
+  ),
+  VoiceGuideStep(
+    id: 'code',
+    titleEn: 'Your code',
+    titleHi: 'आपका कोड',
+    bodyEn:
+        'This is your 4-character code. Share it so friends '
+        'can find you. Your name, username and code always '
+        'stay visible when someone searches for you.',
+    bodyHi:
+        'यह आपका 4 अक्षरों का कोड है। दोस्तों को दें ताकि वे '
+        'आपको पा सकें। कोई आपको खोजे तो आपका नाम, यूज़रनेम '
+        'और कोड हमेशा दिखते हैं।',
+  ),
+  VoiceGuideStep(
+    id: 'disclaimer',
+    titleEn: 'Please understand first',
+    titleHi: 'शुरू करने से पहले समझें',
+    bodyEn: disclaimerEn,
+    bodyHi: disclaimerHi,
+  ),
+];
 
 /// Post-signup onboarding: photo or avatar, bio, invite link/QR.
 /// Everything is skippable; nothing here asks for a phone number
@@ -197,9 +247,17 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 /// generated 4-char code. Skippable — Home keeps a banner
 /// until an ID exists. No account, no phone number.
 class SetupIdScreen extends StatefulWidget {
-  const SetupIdScreen({super.key, required this.state, required this.onDone});
+  const SetupIdScreen({
+    super.key,
+    required this.state,
+    required this.onDone,
+    this.tts,
+  });
   final AppState state;
   final VoidCallback onDone;
+
+  /// Injectable for tests; defaults to offline system TTS.
+  final VoiceHelpTts? tts;
   @override
   State<SetupIdScreen> createState() => _SetupIdScreenState();
 }
@@ -209,8 +267,22 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
   final _username = TextEditingController();
   Timer? _debounce;
   bool _busy = false;
-  bool _findable = false;
   bool? _available;
+
+  /// Voice guidance; language is chosen before any field.
+  late final VoiceGuideController _guide = VoiceGuideController(
+    steps: setupIdGuideSteps,
+    tts: widget.tts,
+  );
+  final _nameFocus = FocusNode();
+  final _usernameFocus = FocusNode();
+
+  /// Disclaimer acknowledgement, required to create the ID.
+  /// Skipping creates nothing and needs no acknowledgement.
+  bool _disclaimerAck = false;
+
+  String get _guideLanguage =>
+      _guide.language ?? (widget.state.language == 'hi' ? 'hi' : 'en');
   String? _error;
   String? _code;
 
@@ -220,6 +292,8 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
     final profile = widget.state.profile;
     if (profile.displayName != 'You') _name.text = profile.displayName;
     _username.text = widget.state.effectiveUsername ?? '';
+    _nameFocus.addListener(() => _guideField('name', _nameFocus));
+    _usernameFocus.addListener(() => _guideField('username', _usernameFocus));
     unawaited(
       widget.state.ensureProfileCode().then((code) {
         if (mounted) setState(() => _code = code);
@@ -230,9 +304,36 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
   @override
   void dispose() {
     _debounce?.cancel();
+    _guide.dispose();
+    _nameFocus.dispose();
+    _usernameFocus.dispose();
     _name.dispose();
     _username.dispose();
     super.dispose();
+  }
+
+  void _guideField(String stepId, FocusNode node) {
+    if (!node.hasFocus || _guide.language == null) return;
+    unawaited(_guide.goTo(stepId));
+  }
+
+  Future<void> _chooseGuideLanguage(String language) async {
+    try {
+      await widget.state.setLanguage(language);
+    } catch (_) {
+      // Guidance language still applies on this screen.
+    }
+    if (!mounted) return;
+    // Rebuild so fields replace the language cards; the
+    // controller alone only rebuilds the guidance panel.
+    setState(() {});
+    await _guide.chooseLanguage(language);
+    if (mounted) setState(() {});
+  }
+
+  void _onDisclaimerAck(bool value) {
+    setState(() => _disclaimerAck = value);
+    if (_guide.language != null) unawaited(_guide.goTo('disclaimer'));
   }
 
   void _onUsernameChanged(String value) {
@@ -271,7 +372,7 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
   }
 
   Future<void> _create() async {
-    if (_busy) return;
+    if (_busy || !_disclaimerAck) return;
     final name = _name.text.trim();
     final username = Usernames.normalize(_username.text);
     if (name.isEmpty) {
@@ -300,7 +401,10 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
           ).showSnackBar(SnackBar(content: Text(e.message)));
         }
       }
-      await widget.state.setPrivacy(findable: _findable);
+      // Always discoverable by name/@username (21 Dec rule):
+      // no hide-completely opt-out. The disclaimer above says
+      // so before the ID is created.
+      await widget.state.setPrivacy(findable: true);
       await widget.state.markIdentitySetupDone();
       if (mounted) widget.onDone();
     } catch (e) {
@@ -323,7 +427,20 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Language first: no fields until Hindi/English is chosen.
+    final needsLanguage = _guide.language == null;
     return Scaffold(
+      bottomNavigationBar: needsLanguage
+          ? null
+          : SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                child: VoiceGuidancePanel(
+                  controller: _guide,
+                  keyPrefix: 'setupid',
+                ),
+              ),
+            ),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.all(24),
@@ -339,60 +456,77 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
             const SizedBox(height: 8),
             const Text(
               'One tap, no phone number, no account. People find '
-              'you by @username or your code.',
+              'you by name, @username or your code.',
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 24),
-            TextField(
-              controller: _name,
-              maxLength: 30,
-              textCapitalization: TextCapitalization.words,
-              decoration: const InputDecoration(labelText: 'Your name'),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _username,
-              autocorrect: false,
-              onChanged: _onUsernameChanged,
-              decoration: InputDecoration(
-                labelText: '@username (unique)',
-                prefixText: '@',
-                helperText: _usernameHint,
-                suffixIcon: _available == null
-                    ? null
-                    : Icon(
-                        _available! ? Icons.check_circle : Icons.cancel,
-                        color: _available! ? Colors.green : Colors.red,
-                      ),
+            if (needsLanguage)
+              VoiceLanguageCards(
+                keyPrefix: 'setupid',
+                onChoose: (language) =>
+                    unawaited(_chooseGuideLanguage(language)),
+              )
+            else ...[
+              TextField(
+                key: const Key('setupid-name'),
+                controller: _name,
+                focusNode: _nameFocus,
+                maxLength: 30,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(labelText: 'Your name'),
               ),
-            ),
-            const SizedBox(height: 12),
-            ListTile(
-              leading: const Icon(Icons.pin_outlined),
-              title: Text('Your code: ${_code ?? '····'}'),
-              subtitle: const Text('Share it so friends can find you.'),
-            ),
-            SwitchListTile(
-              title: const Text('Findable by search'),
-              subtitle: const Text(
-                'Let people find you by name, @username or code. '
-                'Off means only people with your link can reach you.',
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('setupid-username'),
+                controller: _username,
+                focusNode: _usernameFocus,
+                autocorrect: false,
+                onChanged: _onUsernameChanged,
+                decoration: InputDecoration(
+                  labelText: '@username (unique)',
+                  prefixText: '@',
+                  helperText: _usernameHint,
+                  suffixIcon: _available == null
+                      ? null
+                      : Icon(
+                          _available! ? Icons.check_circle : Icons.cancel,
+                          color: _available! ? Colors.green : Colors.red,
+                        ),
+                ),
               ),
-              value: _findable,
-              onChanged: (v) => setState(() => _findable = v),
-            ),
-            if (_error != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                _error!,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              const SizedBox(height: 12),
+              ListTile(
+                leading: const Icon(Icons.pin_outlined),
+                title: Text('Your code: ${_code ?? '····'}'),
+                subtitle: const Text(
+                  'Share it so friends can find you. Your name, '
+                  '@username and code always stay visible when '
+                  'someone searches for you — you can restrict '
+                  'your profile photo, not your ID.',
+                ),
+                onTap: () => unawaited(_guide.goTo('code')),
+              ),
+              const SizedBox(height: 12),
+              DisclaimerAck(
+                language: _guideLanguage,
+                value: _disclaimerAck,
+                onChanged: _onDisclaimerAck,
+                checkboxKey: const Key('setupid-disclaimer-ack'),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+              const SizedBox(height: 20),
+              FilledButton(
+                key: const Key('setupid-create'),
+                onPressed: _busy || !_disclaimerAck ? null : _create,
+                child: Text(_busy ? 'Creating…' : 'Create my ID'),
               ),
             ],
-            const SizedBox(height: 20),
-            FilledButton(
-              onPressed: _busy ? null : _create,
-              child: Text(_busy ? 'Creating…' : 'Create my ID'),
-            ),
             TextButton(
               onPressed: _busy ? null : _skip,
               child: const Text('Skip for now'),

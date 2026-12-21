@@ -11,6 +11,7 @@ import '../../data/feature_gaps.dart';
 import '../../data/models.dart';
 import '../../data/privacy/privacy_database.dart';
 import '../home/home_screen.dart';
+import 'person_profile_sheet.dart';
 
 /// Search with tabs: People (live backend) | Messages | Media |
 /// Links | Docs (on-device, locked chats excluded). Optional
@@ -286,37 +287,27 @@ class _SearchScreenState extends State<SearchScreen>
               if (person.country.isNotEmpty) person.country,
             ].join(' · '),
           ),
-          trailing: const Icon(Icons.chat_bubble_outline),
-          onTap: () async {
+          trailing: const Icon(Icons.chevron_right),
+          // Tap opens the profile sheet (name/@username/code
+          // always; Message/Block/Report there) — a search
+          // result never drops straight into a DM any more.
+          onTap: () {
             final state = widget.state;
-            if (person.pubkey == state.identity.publicKeyHex ||
-                (person.username != null &&
-                    person.username == state.effectiveUsername)) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('That is you. Use Saved messages for notes.'),
-                ),
-              );
-              return;
-            }
-            try {
-              final chat = await state.openDm(person);
-              if (!context.mounted) return;
-              Navigator.of(context).pop();
-              await openChat(context, state, chat);
-            } catch (e) {
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      '$e'
-                          .replaceFirst('Bad state: ', '')
-                          .replaceFirst('Invalid argument(s): ', ''),
-                    ),
-                  ),
-                );
-              }
-            }
+            final isContact = state.chats.any(
+              (c) => c.kind == ChatKind.dm && c.peerPubkey == person.pubkey,
+            );
+            unawaited(
+              showPersonProfileSheet(
+                context,
+                state: state,
+                person: person,
+                // Search payload carries no photo (see
+                // person_profile_sheet.dart): initials show
+                // until an audience-filtered photo source is
+                // wired by the directory owner.
+                isContact: isContact,
+              ),
+            );
           },
         );
       },
