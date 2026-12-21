@@ -1,7 +1,8 @@
 # Auth phase 2 — staged server module
 
-Not deployed by this branch. See `docs/AUTH.md` for design,
-the E2EE recovery matrix, Google setup, and deploy order.
+Not deployed by this branch. See `docs/AUTH.md` for design and
+the E2EE recovery matrix, `docs/GOOGLE-LOGIN.md` for the
+exact Google owner setup, and AUTH.md for deploy order.
 
 - `auth.php` — `/auth/v2/*` + `/support/bug-report` module for
   the existing Hostinger PHP/MySQL API (prepared SQL, Argon2id/

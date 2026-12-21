@@ -96,13 +96,14 @@ $makeJwt = function ($claims) use ($key, $b64url) {
 $now = 1800000000;
 $claims = array('iss' => 'https://accounts.google.com',
     'aud' => 'web-client-id', 'sub' => '12345',
-    'email' => 'user@example.com', 'email_verified' => true,
-    'exp' => $now + 3600);
+    'email' => 'User@Example.com', 'email_verified' => true,
+    'name' => 'Test User', 'iat' => $now, 'exp' => $now + 3600);
 $jwt = $makeJwt($claims);
 $verified = xg_auth2_verify_google_id_token(
     $jwt, $jwks, array('web-client-id'), $now);
 check('google jwt valid', $verified !== null
-    && $verified['sub'] === '12345');
+    && $verified['sub'] === '12345'
+    && $verified['email'] === 'user@example.com');
 check('google jwt wrong aud', xg_auth2_verify_google_id_token(
     $jwt, $jwks, array('other-client'), $now) === null);
 $expired = $claims; $expired['exp'] = $now - 10;
@@ -117,6 +118,106 @@ check('google jwt unverified email rejected',
         $makeJwt($unverified), $jwks, array('web-client-id'), $now) === null);
 check('google jwt no audiences configured',
     xg_auth2_verify_google_id_token($jwt, $jwks, array(), $now) === null);
+
+
+/* Google audit gaps: iss / azp / iat / nbf / sub / email. */
+$bad = $claims; $bad['iss'] = 'https://evil.example.com';
+check('google jwt wrong iss', xg_auth2_verify_google_id_token(
+    $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$bad = $claims; $bad['azp'] = 'other-client';
+check('google jwt wrong azp', xg_auth2_verify_google_id_token(
+    $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$multi = $claims; $multi['aud'] = array('web-client-id', 'x');
+check('google jwt multi-aud without azp rejected',
+    xg_auth2_verify_google_id_token(
+        $makeJwt($multi), $jwks, array('web-client-id'), $now) === null);
+$multi['azp'] = 'web-client-id';
+check('google jwt multi-aud with own azp ok',
+    xg_auth2_verify_google_id_token(
+        $makeJwt($multi), $jwks, array('web-client-id'), $now) !== null);
+$bad = $claims; unset($bad['iat']);
+check('google jwt missing iat', xg_auth2_verify_google_id_token(
+    $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$bad = $claims; $bad['iat'] = $now + 3600; $bad['exp'] = $now + 7200;
+check('google jwt future iat', xg_auth2_verify_google_id_token(
+    $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$bad = $claims; $bad['nbf'] = $now + 3600;
+check('google jwt future nbf', xg_auth2_verify_google_id_token(
+    $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$bad = $claims; $bad['exp'] = 'soon';
+check('google jwt non-numeric exp', xg_auth2_verify_google_id_token(
+    $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$bad = $claims; $bad['sub'] = '';
+check('google jwt empty sub', xg_auth2_verify_google_id_token(
+    $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$bad = $claims; $bad['sub'] = 'has space';
+check('google jwt sub with space', xg_auth2_verify_google_id_token(
+    $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$bad = $claims; unset($bad['email']);
+check('google jwt missing email rejected',
+    xg_auth2_verify_google_id_token(
+        $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$bad = $claims; $bad['email_verified'] = 1;
+check('google jwt email_verified=1 rejected (strict)',
+    xg_auth2_verify_google_id_token(
+        $makeJwt($bad), $jwks, array('web-client-id'), $now) === null);
+$okStr = $claims; $okStr['email_verified'] = 'true';
+check('google jwt email_verified="true" ok',
+    xg_auth2_verify_google_id_token(
+        $makeJwt($okStr), $jwks, array('web-client-id'), $now) !== null);
+check('b64url rejects padding/plus',
+    xg_auth2_b64url_decode('ab+/') === null
+    && xg_auth2_b64url_decode('abc=') === null);
+check('jwks shape ok', xg_auth2_jwks_shape_ok($jwks));
+check('jwks shape rejects junk',
+    !xg_auth2_jwks_shape_ok(array('keys' => array(array('kty' => 'oct')))));
+
+/* needsUsername suggestion derivation (pure part). */
+check('base from name', xg_auth2_google_username_base(
+    'Sahil Kumar', 'other@example.com') === 'sahil.kumar');
+check('base falls back to email', xg_auth2_google_username_base(
+    '', 'sahil.kumar+chat@example.com') === 'sahil.kumar');
+check('base strips accents', xg_auth2_username_base('José Núñez')
+    === 'jose.nunez');
+check('base reserved name falls to email',
+    xg_auth2_google_username_base('Admin', 'sahil@example.com') === 'sahil');
+$cands = xg_auth2_username_candidates('sahil.kumar');
+check('candidate[0] is base itself', $cands[0] === 'sahil.kumar');
+foreach (array_slice($cands, 0, 10) as $c) {
+    check("candidate valid: $c", xg_auth2_username_reason($c) === null);
+}
+check('candidates unique', count($cands) === count(array_unique($cands)));
+
+
+/* DB-unique suggestions: taken username + live alias skipped. */
+$fakeStmt = function ($rows) {
+    return new class($rows) {
+        private $rows;
+        public function __construct($rows) { $this->rows = $rows; }
+        public function execute($args = null) { return true; }
+        public function fetchAll() { return $this->rows; }
+    };
+};
+$fakePdo = new class($fakeStmt) {
+    private $make;
+    public function __construct($make) { $this->make = $make; }
+    public function prepare($sql) {
+        $make = $this->make;
+        if (strpos($sql, 'username_aliases') !== false) {
+            return $make(array(array('alias' => 'sahil.kumar_xg')));
+        }
+        return $make(array(array('username' => 'sahil.kumar')));
+    }
+};
+$pick = xg_auth2_google_username_suggestion(
+    $fakePdo, 'Sahil Kumar', 'sahil.kumar@example.com');
+check('suggestedUsername skips taken+alias',
+    $pick['suggestedUsername'] === 'sahil.kumar.chat');
+check('suggestions[0] is suggestedUsername',
+    $pick['suggestions'][0] === $pick['suggestedUsername']);
+check('suggestions exclude taken',
+    !in_array('sahil.kumar', $pick['suggestions'], true)
+    && !in_array('sahil.kumar_xg', $pick['suggestions'], true));
 
 /* Phase 5: username change policy + DP validation. */
 list($allowed, $retry) = xg_auth2_username_change_allowed(0, $now);

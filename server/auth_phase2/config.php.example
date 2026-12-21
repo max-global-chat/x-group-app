@@ -2,12 +2,25 @@
 /* Auth phase 2 — ADD these keys to the existing private
  * config.php ON THE SERVER (public_html/api/config.php).
  * Never commit real values; this file is placeholders only.
+ * Step-by-step owner setup: docs/GOOGLE-LOGIN.md.
  *
- * - google_*_client_id: OAuth client IDs from Google Cloud
- *   Console (docs/AUTH.md setup). Client IDs are not secret,
- *   but the server audience allow-list lives here so only the
- *   owner's clients are accepted. No client SECRET is needed
- *   for ID-token verification.
+ * GOOGLE CLIENT IDs (not secret, but the server allow-list
+ * lives here so only the owner's clients are accepted; no
+ * client SECRET is needed for ID-token verification):
+ *  - google_web_client_id: the **Web application** OAuth
+ *    client. REQUIRED even for Android-only: the app sends it
+ *    as serverClientId, so Android ID tokens carry this ID as
+ *    their audience (aud). Also used by the PWA.
+ *  - google_android_client_id: the **Android** OAuth client
+ *    (package dev.xgroup.app + signing SHA-1). One Android
+ *    client exists per SHA-1 (debug / upload / Play signing);
+ *    put the release one here — extra SHA-1 clients only need
+ *    to exist in Google Cloud, they don't go in config.
+ *  - google_ios_client_id: later, when iOS ships.
+ *  Placeholders fail closed: Google sign-in stays off (503
+ *  google_not_configured) until real IDs replace them, and
+ *  IDs not ending .apps.googleusercontent.com are ignored.
+ *
  * - smtp_*: Hostinger mailbox for verification/reset/support
  *   mail. Create a dedicated mailbox (e.g. no-reply@ your
  *   domain) in hPanel > Emails; host smtp.hostinger.com,
@@ -21,9 +34,10 @@
  * - app_base_url: public app origin for email links.
  */
 return array(
+    /* e.g. 123456789012-abc123.apps.googleusercontent.com */
     'google_web_client_id' => 'REPLACE-WITH-WEB-CLIENT-ID.apps.googleusercontent.com',
     'google_android_client_id' => 'REPLACE-WITH-ANDROID-CLIENT-ID.apps.googleusercontent.com',
-    'google_ios_client_id' => '',
+    'google_ios_client_id' => 'REPLACE-WITH-IOS-CLIENT-ID.apps.googleusercontent.com',
     'smtp_host' => 'smtp.hostinger.com',
     'smtp_port' => 465,
     'smtp_user' => 'no-reply@example.com',

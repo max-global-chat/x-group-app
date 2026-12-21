@@ -448,6 +448,14 @@ void main() {
       expect(find.byKey(const Key('google-sign-in')), findsOneWidget);
       expect(find.text('Continue with Google'), findsOneWidget);
       expect(find.textContaining('No phone number'), findsOneWidget);
+      // Google-backup trade-off copy sits under the Google
+      // button, so the forgot links are a short scroll down.
+      expect(find.byKey(const Key('google-backup-tradeoff')), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Forgot password'),
+        120,
+        scrollable: find.byType(Scrollable).first,
+      );
       expect(find.text('Forgot password'), findsOneWidget);
       expect(find.text('Forgot username'), findsOneWidget);
     });

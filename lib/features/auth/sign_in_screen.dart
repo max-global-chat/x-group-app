@@ -96,7 +96,9 @@ const signInGuideSteps = <VoiceGuideStep>[
 /// Auth phase 2: Google first, then username/email + password.
 /// Account stays optional; no phone number is ever asked for.
 /// Modes: signin | create | forgot (email code / recovery code) |
-/// forgotUsername | verify (email OTP after signup).
+/// forgotUsername | verify (email OTP after signup) |
+/// googleUsername (first Google sign-in: auto-generated username
+/// prefilled, editable, disclaimer ack required).
 class SignInScreen extends StatefulWidget {
   const SignInScreen({super.key, required this.state, this.tts});
   final AppState state;
@@ -231,8 +233,10 @@ class _SignInScreenState extends State<SignInScreen> {
     setState(() {
       _usernameAvailable = null;
       _usernameReason = Usernames.validate(u);
+      // googleUsername keeps the auto-generated alternatives
+      // visible even when the prefill itself is valid/free.
       _suggestions = _usernameReason == null
-          ? const []
+          ? (_mode == 'googleUsername' ? _suggestions : const [])
           : UsernameSuggestions.forName(u);
     });
     if (_usernameReason != null) return;
@@ -247,7 +251,7 @@ class _SignInScreenState extends State<SignInScreen> {
               ? r.suggestions
               : (r.usernameAvailable == false
                     ? UsernameSuggestions.forName(u)
-                    : const []);
+                    : (_mode == 'googleUsername' ? _suggestions : const []));
         });
       } catch (_) {
         // Offline/old server: unknown is never shown as available.
@@ -256,33 +260,55 @@ class _SignInScreenState extends State<SignInScreen> {
     });
   }
 
-  Future<void> _google() async {
+  /// Continue with Google. Disclaimer acknowledgement is
+  /// required first (Google may create the account, and the
+  /// username is always discoverable). On first sign-in the
+  /// server asks for a username: [GoogleUsernameNeeded] carries
+  /// one auto-generated from the Google name/email, prefilled
+  /// editable in googleUsername mode — confirming it does not
+  /// re-open the account picker.
+  Future<void> _google({bool confirmUsername = false}) async {
     if (_busy || !_disclaimerAck) return;
+    final username = Usernames.normalize(_username.text);
+    if (confirmUsername && Usernames.validate(username) != null) {
+      setState(
+        () => _error =
+            'Usernames are 3–20 characters: small letters, '
+            'numbers and underscores.',
+      );
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
       final outcome = await widget.state.signInWithGoogle(
-        username: _username.text.trim().isEmpty ? null : _username.text.trim(),
+        username: confirmUsername
+            ? username
+            : (_mode == 'create' && username.isNotEmpty ? username : null),
       );
       await widget.state.acknowledgeDiscoverabilityDisclaimer();
       if (!mounted) return;
       _snack(outcome);
       await _maybeOnboard();
       if (mounted) Navigator.of(context).pop(true);
-    } catch (e) {
+    } on GoogleUsernameNeeded catch (needed) {
       if (!mounted) return;
-      if ('$e'.contains('Pick a username')) {
-        setState(() {
-          _mode = 'create';
-          _info =
-              'Almost there — pick a username, then tap '
-              'Continue with Google again.';
-        });
-      } else {
-        setState(() => _error = _friendly(e));
-      }
+      setState(() {
+        _mode = 'googleUsername';
+        _username.text = needed.suggestedUsername;
+        _suggestions = needed.suggestions;
+        _usernameAvailable = null;
+        _usernameReason = null;
+        _info =
+            'Almost there — we made this username from your '
+            'Google name. Keep it or change it, then tap '
+            'Continue.';
+      });
+      _onUsernameChanged(needed.suggestedUsername);
+    } catch (e) {
+      if (mounted) setState(() => _error = _friendly(e));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -672,6 +698,7 @@ class _SignInScreenState extends State<SignInScreen> {
       appBar: AppBar(
         title: Text(switch (_mode) {
           'create' => 'Create account',
+          'googleUsername' => 'Choose your username',
           'verify' => 'Verify email',
           'forgot' => 'Forgot password',
           'forgotUsername' => 'Forgot username',
@@ -701,11 +728,23 @@ class _SignInScreenState extends State<SignInScreen> {
             FilledButton.icon(
               key: const Key('google-sign-in'),
               onPressed:
-                  _busy || !_disclaimerAck || !GoogleAuthConfig.configured
+                  _busy ||
+                      !_disclaimerAck ||
+                      !widget.state.googleGateway.configured
                   ? null
-                  : _google,
+                  : () => _google(),
               icon: const Icon(Icons.login),
               label: const Text('Continue with Google'),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                _guideLanguage == 'hi'
+                    ? GoogleAuthConfig.backupTradeoffShortHi
+                    : GoogleAuthConfig.backupTradeoffShortEn,
+                key: const Key('google-backup-tradeoff'),
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             ),
             if (_mode == 'signin') ...[
               const SizedBox(height: 12),
@@ -720,7 +759,7 @@ class _SignInScreenState extends State<SignInScreen> {
                     : 'Needed for Google only.',
               ),
             ],
-            if (!GoogleAuthConfig.configured)
+            if (!widget.state.googleGateway.configured)
               const Padding(
                 padding: EdgeInsets.only(top: 6),
                 child: Text(
@@ -814,6 +853,62 @@ class _SignInScreenState extends State<SignInScreen> {
           ] else if (createNeedsLanguage) ...[
             // Language cards above are the whole form until a
             // language is chosen; mode toggles below stay.
+          ] else if (_mode == 'googleUsername') ...[
+            TextField(
+              key: const Key('google-username'),
+              controller: _username,
+              focusNode: _usernameFocus,
+              autocorrect: false,
+              autofillHints: const [AutofillHints.username],
+              onChanged: _onUsernameChanged,
+              decoration: InputDecoration(
+                labelText: 'Username',
+                prefixText: '@',
+                suffixIcon: _usernameAvailable == null
+                    ? null
+                    : Icon(
+                        _usernameAvailable! ? Icons.check_circle : Icons.cancel,
+                        color: _usernameAvailable! ? Colors.green : Colors.red,
+                      ),
+                helperText: _usernameReason != null
+                    ? '3–20 chars: letters, numbers, underscores.'
+                    : _usernameAvailable == true
+                    ? 'Available — people can always find you by '
+                          'searching this username or your name.'
+                    : _usernameAvailable == false
+                    ? 'Taken — try a suggestion:'
+                    : 'Checking…',
+              ),
+            ),
+            if (_suggestions.isNotEmpty)
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final s in _suggestions)
+                    ActionChip(
+                      label: Text('@$s'),
+                      onPressed: () {
+                        _username.text = s;
+                        _onUsernameChanged(s);
+                      },
+                    ),
+                ],
+              ),
+            const SizedBox(height: 12),
+            Text(
+              _guideLanguage == 'hi'
+                  ? GoogleAuthConfig.backupTradeoffHi
+                  : GoogleAuthConfig.backupTradeoffEn,
+              key: const Key('google-backup-tradeoff'),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 16),
+            DisclaimerAck(
+              language: _guideLanguage,
+              value: _disclaimerAck,
+              onChanged: _onDisclaimerAck,
+              checkboxKey: const Key('signin-disclaimer-ack'),
+            ),
           ] else if (_mode == 'verify') ...[
             TextField(
               controller: _code,
@@ -939,14 +1034,20 @@ class _SignInScreenState extends State<SignInScreen> {
             FilledButton(
               key: const Key('auth-submit'),
               onPressed:
-                  _busy || locked || (_mode == 'create' && !_disclaimerAck)
+                  _busy ||
+                      locked ||
+                      ((_mode == 'create' || _mode == 'googleUsername') &&
+                          !_disclaimerAck)
                   ? null
+                  : _mode == 'googleUsername'
+                  ? () => _google(confirmUsername: true)
                   : _submit,
               child: Text(
                 _busy
                     ? 'Please wait…'
                     : switch (_mode) {
                         'create' => 'Create account',
+                        'googleUsername' => 'Continue',
                         'verify' => 'Verify',
                         'forgot' =>
                           _forgotByEmail && _code.text.trim().isEmpty
@@ -957,20 +1058,21 @@ class _SignInScreenState extends State<SignInScreen> {
                       },
               ),
             ),
-          TextButton(
-            onPressed: _busy
-                ? null
-                : () => setState(() {
-                    _mode = _mode == 'create' ? 'signin' : 'create';
-                    _error = null;
-                    _info = null;
-                  }),
-            child: Text(
-              _mode == 'create'
-                  ? 'Already have an account? Sign in'
-                  : 'New here? Create account',
+          if (_mode != 'googleUsername')
+            TextButton(
+              onPressed: _busy
+                  ? null
+                  : () => setState(() {
+                      _mode = _mode == 'create' ? 'signin' : 'create';
+                      _error = null;
+                      _info = null;
+                    }),
+              child: Text(
+                _mode == 'create'
+                    ? 'Already have an account? Sign in'
+                    : 'New here? Create account',
+              ),
             ),
-          ),
           if (_mode != 'signin')
             TextButton(
               onPressed: _busy

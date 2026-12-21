@@ -693,9 +693,9 @@ class _AccountHubScreenState extends State<AccountHubScreen> {
       if (_signedIn)
         ListTile(
           leading: const Icon(Icons.g_mobiledata),
-          title: const Text('Google recovery & more'),
+          title: const Text('Google backup & more'),
           subtitle: const Text(
-            'Google recovery opt-in, deactivate, delete '
+            'Google backup (on with Google sign-in), deactivate, delete '
             '(7-day grace)',
           ),
           trailing: const Icon(Icons.chevron_right),

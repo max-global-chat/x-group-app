@@ -10,15 +10,25 @@ import 'hardening.dart';
 import 'models.dart';
 
 class ApiException implements Exception {
-  ApiException(this.message, {this.statusCode, this.code, this.retryAfterSec});
+  ApiException(
+    this.message, {
+    this.statusCode,
+    this.code,
+    this.retryAfterSec,
+    this.suggestions = const [],
+  });
   final String message;
   final int? statusCode;
+
+  /// DB-checked username alternatives on username_taken /
+  /// bad_username (Google first sign-in prefill).
 
   /// Server error code (e.g. 'locked') for friendly mapping.
   final String? code;
 
   /// Lockout / cooldown countdown when the server sends one.
   final int? retryAfterSec;
+  final List<String> suggestions;
   @override
   String toString() => message;
 }
@@ -44,6 +54,8 @@ class AuthResult {
     this.serverTime,
     this.accessExpiresInSec,
     this.verificationSent,
+    this.suggestedUsername,
+    this.usernameSuggestions = const [],
   });
   final String username;
   final String token;
@@ -85,6 +97,12 @@ class AuthResult {
   /// actually sent/queued for sending — never assumed.
   final bool? verificationSent;
 
+  /// Google first sign-in (needsUsername): server-generated,
+  /// DB-checked username from the Google name/email + numeric
+  /// alternatives, prefilled editable by the UI.
+  final String? suggestedUsername;
+  final List<String> usernameSuggestions;
+
   factory AuthResult.fromJson(Map<String, dynamic> body, String fallback) =>
       AuthResult(
         username: (body['username'] as String?) ?? fallback,
@@ -106,6 +124,10 @@ class AuthResult {
         serverTime: (body['serverTime'] as num?)?.toInt(),
         accessExpiresInSec: (body['accessExpiresInSec'] as num?)?.toInt(),
         verificationSent: body['verificationSent'] as bool?,
+        suggestedUsername: body['suggestedUsername'] as String?,
+        usernameSuggestions: body['suggestions'] is List
+            ? (body['suggestions'] as List).whereType<String>().toList()
+            : const [],
       );
 }
 
@@ -253,6 +275,9 @@ class ApiClient {
       statusCode: res.statusCode,
       code: code,
       retryAfterSec: (body['retryAfterSec'] as num?)?.toInt(),
+      suggestions: body['suggestions'] is List
+          ? (body['suggestions'] as List).whereType<String>().toList()
+          : const [],
     );
   }
 

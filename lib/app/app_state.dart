@@ -11,6 +11,7 @@ import '../data/account/account_prefs.dart';
 import '../data/account_service.dart';
 import '../data/auth/auth_models.dart';
 import '../data/auth/google_auth.dart';
+import '../data/auth/google_sign_in_gateway.dart';
 import '../data/auth/profile_photo.dart';
 import '../data/auth/session_store.dart';
 import '../data/api_client.dart';
@@ -76,7 +77,7 @@ class AppState extends ChangeNotifier {
        twoStep = twoStep ?? TwoStepService(),
        settingsResetCode = settingsResetCode ?? SettingsResetCodeService(),
        sessionStore = sessionStore ?? SessionStore(),
-       googleGateway = googleGateway ?? const UnconfiguredGoogleGateway() {
+       googleGateway = googleGateway ?? PluginGoogleGateway() {
     groups = GroupService(
       db: db,
       api: api,
@@ -260,8 +261,14 @@ class AppState extends ChangeNotifier {
         };
   String? _accountPassword; // session memory only
   List<int>? _bundleKey;
+  Map<String, dynamic>? _passwordWrap;
   Map<String, dynamic>? _recoveryWrap;
   Map<String, dynamic>? _googleWrap;
+
+  /// Google identity awaiting a username (needsUsername flow).
+  /// Memory only, never persisted; cleared on success/sign-out
+  /// so confirming the username needs no second account picker.
+  GoogleIdentity? _pendingGoogle;
   bool googleWrapEnabled = false;
   String? accountEmail;
   bool? emailVerified;
@@ -4162,12 +4169,7 @@ class AppState extends ChangeNotifier {
     )) {
       return;
     }
-    if (_accountPassword == null ||
-        _recoveryBlocked ||
-        _bundleAccount == null ||
-        _bundleAccount != accountUsername) {
-      return;
-    }
+    if (!_canAutoBackup) return;
     _backupDebounce?.cancel();
     _backupDebounce = Timer(const Duration(seconds: 8), () {
       unawaited(_backupNow().catchError((_) {}));
@@ -4205,6 +4207,7 @@ class AppState extends ChangeNotifier {
         'password',
       );
       _bundleKey = dec.bundleKey;
+      _passwordWrap = dec.passwordWrap;
       _recoveryWrap = dec.recoveryWrap;
       _googleWrap = dec.googleWrap;
       final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
@@ -4217,14 +4220,27 @@ class AppState extends ChangeNotifier {
   void _clearBundleSecrets() {
     _accountPassword = null;
     _bundleKey = null;
+    _passwordWrap = null;
     _recoveryWrap = null;
     _googleWrap = null;
     _bundleAccount = null;
   }
 
+  /// Auto-backup may run when this device holds the bundle key
+  /// for the signed-in account and at least one wrap can be
+  /// (re)written: the password, or the Google wrap that Google
+  /// sign-in enables by default. Never while recovery-blocked —
+  /// a backup this device cannot open is never overwritten.
+  bool get _canAutoBackup =>
+      !_recoveryBlocked &&
+      _bundleAccount != null &&
+      _bundleAccount == accountUsername &&
+      (_accountPassword != null || (_bundleKey != null && _googleWrap != null));
+
   /// Local signed-out state, always applied (even offline):
   /// account fields, session, bundle secrets, timers, token.
   Future<void> _clearLocalAccount({bool keepDeleteAfter = false}) async {
+    _pendingGoogle = null;
     _clearBundleSecrets();
     _recoveryBlocked = false;
     _backupTimer?.cancel();
@@ -4258,8 +4274,11 @@ class AppState extends ChangeNotifier {
     unawaited(claimUsername(u).then((_) {}, onError: (_) {}));
   }
 
+  /// [password] null = Google-only session: the existing
+  /// password wrap (if any) is preserved, never dropped, and
+  /// the google/recovery wraps carry the envelope.
   Future<String> _encryptBundle(
-    String password, {
+    String? password, {
     String? recoveryCode,
     Map<String, dynamic>? plain,
   }) async {
@@ -4269,10 +4288,12 @@ class AppState extends ChangeNotifier {
       password: password,
       recoveryCode: recoveryCode,
       existingKey: _bundleKey,
+      existingPasswordWrap: _passwordWrap,
       existingRecoveryWrap: _recoveryWrap,
       existingGoogleWrap: _googleWrap,
     );
     _bundleKey = enc.bundleKey;
+    _passwordWrap = enc.passwordWrap;
     _recoveryWrap = enc.recoveryWrap;
     _googleWrap = enc.googleWrap;
     return enc.envelope;
@@ -4529,14 +4550,9 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _backupNow() async {
-    if (_accountPassword == null ||
-        _recoveryBlocked ||
-        _bundleAccount == null ||
-        _bundleAccount != accountUsername) {
-      return;
-    }
+    if (!_canAutoBackup) return;
     _startBackupSyncLoop();
-    final envelope = await _encryptBundle(_accountPassword!);
+    final envelope = await _encryptBundle(_accountPassword);
     try {
       await api.uploadBundleV2(envelope);
     } on ApiException catch (e) {
@@ -4574,6 +4590,7 @@ class AppState extends ChangeNotifier {
         final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
         final warnings = await _applyBundle(plain);
         _bundleKey = dec.bundleKey;
+        _passwordWrap = dec.passwordWrap;
         _recoveryWrap = dec.recoveryWrap;
         _googleWrap = dec.googleWrap;
         _accountPassword = password;
@@ -4738,6 +4755,7 @@ class AppState extends ChangeNotifier {
         'recovery',
       );
       _bundleKey = dec.bundleKey;
+      _passwordWrap = dec.passwordWrap;
       _recoveryWrap = dec.recoveryWrap;
       _googleWrap = dec.googleWrap;
       plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
@@ -4905,6 +4923,7 @@ class AppState extends ChangeNotifier {
           final plain = jsonDecode(dec.plainText) as Map<String, dynamic>;
           final warnings = await _applyBundle(plain);
           _bundleKey = dec.bundleKey;
+          _passwordWrap = dec.passwordWrap;
           _recoveryWrap = dec.recoveryWrap;
           _googleWrap = dec.googleWrap;
           if (password != null) _accountPassword = password;
@@ -4916,8 +4935,18 @@ class AppState extends ChangeNotifier {
           // Try the next wrap; never partially apply.
         }
       }
-      // Bundle exists but cannot be opened here: block backup
-      // and do NOT keep the password as if it opened it.
+      // Bundle exists but cannot be opened with these secrets.
+      // If this device already holds the key for THIS account
+      // (e.g. password sign-in, then Google sign-in to enable
+      // Google backup), keep it — nothing is blocked and the
+      // wrap can now be added. Otherwise block backup and do
+      // NOT keep the password as if it opened it.
+      if (_bundleKey != null && _bundleAccount == accountUsername) {
+        if (password != null) _accountPassword = password;
+        _recoveryBlocked = false;
+        notifyListeners();
+        return 'Signed in.';
+      }
       _clearBundleSecrets();
       _recoveryBlocked = true;
       notifyListeners();
@@ -5024,20 +5053,62 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Google primary sign-in. Throws a friendly setup message
-  /// until the owner supplies OAuth client IDs (docs/AUTH.md).
+  /// Google primary sign-in: one-tap account picker -> ID token
+  /// -> server JWKS verification ([ApiClient.googleLogin]).
+  ///
+  /// First time (server replies needsUsername, or the supplied
+  /// username is taken) this throws [GoogleUsernameNeeded] with
+  /// an auto-generated username from the Google display name /
+  /// email local part, availability-checked with numeric
+  /// suffixes; the UI prefills it editable and calls again with
+  /// the confirmed [username] — the pending Google identity is
+  /// held in memory only, so the picker does not re-open.
+  ///
+  /// Google sign-in enables Google backup (google-wrap) BY
+  /// DEFAULT and auto-backs-up right after login, so deleting /
+  /// reinstalling the app and signing in with Google restores
+  /// the identity. The trade-off copy
+  /// ([GoogleAuthConfig.backupTradeoffEn]) is shown before the
+  /// tap; it can be turned off in Account settings. A backup
+  /// this device cannot open is never overwritten to do this.
   Future<String> signInWithGoogle({String? username}) async {
-    final identity0 = await googleGateway.signIn();
-    final result = await api.googleLogin(
-      identity0.idToken,
-      username: username,
-      deviceId: identity.deviceId,
-      deviceLabel: 'This phone',
-      pubkey: identity.publicKeyHex,
-    );
-    if (result.needsUsername) {
-      throw StateError('Pick a username to finish creating your account.');
+    final wanted = username == null ? null : Usernames.normalize(username);
+    // Confirming a username reuses the pending picker result;
+    // a fresh tap (no username) always shows the picker.
+    final google = (wanted != null && _pendingGoogle != null)
+        ? _pendingGoogle!
+        : await googleGateway.signIn();
+    _pendingGoogle = google;
+    final AuthResult result;
+    try {
+      result = await api.googleLogin(
+        google.idToken,
+        username: wanted,
+        deviceId: identity.deviceId,
+        deviceLabel: 'This phone',
+        pubkey: identity.publicKeyHex,
+      );
+    } on ApiException catch (e) {
+      if (e.code == 'username_taken' || e.code == 'bad_username') {
+        throw await _googleUsernameNeeded(
+          google,
+          serverSuggestions: e.suggestions,
+        );
+      }
+      rethrow;
     }
+    if (result.needsUsername) {
+      throw await _googleUsernameNeeded(
+        google,
+        serverSuggestions: [
+          if (result.suggestedUsername != null &&
+              result.suggestedUsername!.isNotEmpty)
+            result.suggestedUsername!,
+          ...result.usernameSuggestions,
+        ],
+      );
+    }
+    _pendingGoogle = null;
     final outcome = await _applyAuthResult(
       result,
       googleSecret: result.googleSecret,
@@ -5045,7 +5116,134 @@ class AppState extends ChangeNotifier {
     if (result.username.isNotEmpty) {
       await _adoptAccountUsername(result.username);
     }
-    return outcome;
+    // Default-on Google backup + immediate auto-backup. Failure
+    // never fails the sign-in; it is reported honestly instead.
+    String? backupNote;
+    try {
+      final on = await _ensureGoogleWrapAndBackup();
+      backupNote = on
+          ? 'Google backup is on — reinstalling and signing in '
+                'with Google restores your identity.'
+          : _recoveryBlocked
+          ? 'Google backup could not be turned on because your '
+                'saved backup could not be opened here. Sign in '
+                'with your password or recovery code once to '
+                'turn it on.'
+          : 'Google backup could not be turned on yet. You can '
+                'turn it on in Account settings.';
+    } catch (_) {
+      backupNote =
+          'Google backup could not be turned on yet. You can '
+          'turn it on in Account settings.';
+    }
+    return '$outcome $backupNote';
+  }
+
+  Future<GoogleUsernameNeeded> _googleUsernameNeeded(
+    GoogleIdentity google, {
+    List<String> serverSuggestions = const [],
+  }) async {
+    // Server suggestions are DB-checked; keep the valid,
+    // [a-z0-9_] ones in order. Fall back to local generation +
+    // availability probing when the server sent none (old
+    // server / offline availability).
+    final fromServer = <String>[];
+    for (final raw in serverSuggestions) {
+      final u = Usernames.normalize(raw);
+      if (RegExp(r'^[a-z0-9_]{3,20}$').hasMatch(u) &&
+          Usernames.validate(u) == null &&
+          !fromServer.contains(u)) {
+        fromServer.add(u);
+      }
+    }
+    if (fromServer.isNotEmpty) {
+      return GoogleUsernameNeeded(
+        suggestedUsername: fromServer.first,
+        suggestions: fromServer.take(5).toList(),
+        displayName: google.displayName,
+        email: google.email,
+      );
+    }
+    final suggestions = await GoogleUsernameGenerator.uniqueSuggestions(
+      displayName: google.displayName,
+      email: google.email,
+      isAvailable: (candidate) async {
+        final r = await api.checkAvailability(username: candidate);
+        return r.usernameAvailable;
+      },
+    );
+    final list = suggestions.isEmpty
+        ? GoogleUsernameGenerator.candidates(
+            displayName: google.displayName,
+            email: google.email,
+            count: 4,
+          )
+        : suggestions;
+    return GoogleUsernameNeeded(
+      suggestedUsername: list.first,
+      suggestions: list,
+      displayName: google.displayName,
+      email: google.email,
+    );
+  }
+
+  /// Turn the google wrap on (if not already) and upload a fresh
+  /// encrypted backup now. Works for Google-only accounts (no
+  /// password: envelope carries google/recovery wraps and
+  /// preserves any existing password wrap). Returns false when
+  /// it cannot be done safely (recovery-blocked / no session);
+  /// throws only on server/network failure, with the two-phase
+  /// enable rolled back so the server pepper never stays
+  /// pending without a bundle carrying the wrap.
+  Future<bool> _ensureGoogleWrapAndBackup() async {
+    if (_recoveryBlocked ||
+        accountUsername == null ||
+        _bundleAccount != accountUsername) {
+      return false;
+    }
+    if (googleWrapEnabled && _googleWrap != null && _bundleKey != null) {
+      await _backupNow();
+      return true;
+    }
+    final secret = await api.enableGoogleWrap();
+    if (secret.isEmpty) return false;
+    final bundle = await _buildBundle();
+    final enc = await RecoveryCrypto.encryptEnvelope(
+      jsonEncode(bundle),
+      password: _accountPassword,
+      existingKey: _bundleKey,
+      existingPasswordWrap: _passwordWrap,
+      existingRecoveryWrap: _recoveryWrap,
+      googleSecret: secret,
+    );
+    final prevKey = _bundleKey;
+    final prevPasswordWrap = _passwordWrap;
+    final prevRecoveryWrap = _recoveryWrap;
+    final prevGoogleWrap = _googleWrap;
+    _bundleKey = enc.bundleKey;
+    _passwordWrap = enc.passwordWrap;
+    _recoveryWrap = enc.recoveryWrap;
+    _googleWrap = enc.googleWrap;
+    try {
+      // Two-phase: server pepper stays pending until this
+      // bundle (carrying the google wrap) lands.
+      await api.uploadBundleV2(enc.envelope);
+    } catch (_) {
+      _bundleKey = prevKey;
+      _passwordWrap = prevPasswordWrap;
+      _recoveryWrap = prevRecoveryWrap;
+      _googleWrap = prevGoogleWrap;
+      try {
+        await api.disableGoogleWrap();
+      } catch (_) {}
+      rethrow;
+    }
+    googleWrapEnabled = true;
+    lastBackupAt = '${DateTime.now().millisecondsSinceEpoch}';
+    await db.setSetting('last_backup_at', lastBackupAt);
+    _startBackupSyncLoop();
+    notifyListeners();
+    return true;
   }
 
   /// Rotate the stored refresh token on boot. Identity is NOT
@@ -5069,62 +5267,59 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Opt-in Google recovery wrap. Requires a signed-in session
-  /// with the bundle key in memory (sign in with password first
-  /// on this phone). See docs/AUTH.md for the trade-off copy the
-  /// UI must show before calling this.
+  /// Turn Google backup on from Account settings. Google
+  /// sign-in already enables it by default; this covers
+  /// password-created accounts. Requires the bundle key in
+  /// memory (sign in on this phone first). See docs/AUTH.md for
+  /// the trade-off copy the UI shows before calling this.
   Future<void> enableGoogleRecovery() async {
     if (_recoveryBlocked) {
       throw StateError('Open your saved backup first (recovery code).');
     }
-    final password = _accountPassword;
-    if (password == null || _bundleKey == null) {
+    if (_bundleKey == null || _bundleAccount != accountUsername) {
       throw StateError(
-        'Sign in with your password on this phone first, then '
-        'turn on Google recovery.',
+        'Sign in on this phone first, then turn on Google '
+        'backup.',
       );
     }
-    final secret = await api.enableGoogleWrap();
-    if (secret.isEmpty) {
-      throw StateError('Google recovery could not be enabled.');
-    }
-    final bundle = await _buildBundle();
-    final enc = await RecoveryCrypto.encryptEnvelope(
-      jsonEncode(bundle),
-      password: password,
-      existingKey: _bundleKey,
-      existingRecoveryWrap: _recoveryWrap,
-      googleSecret: secret,
-    );
-    _googleWrap = enc.googleWrap;
+    final bool on;
     try {
-      // Two-phase: server pepper stays pending until this
-      // bundle (carrying the google wrap) lands.
-      await api.uploadBundleV2(enc.envelope);
+      on = await _ensureGoogleWrapAndBackup();
     } catch (_) {
-      _googleWrap = null;
-      try {
-        await api.disableGoogleWrap();
-      } catch (_) {}
-      throw StateError('Google recovery could not be finished. It stays off.');
+      throw StateError('Google backup could not be finished. It stays off.');
     }
-    googleWrapEnabled = true;
-    notifyListeners();
+    if (!on) {
+      throw StateError('Google backup could not be enabled.');
+    }
   }
 
   Future<void> disableGoogleRecovery() async {
-    final password = _accountPassword;
-    if (password == null || _bundleKey == null) {
-      throw StateError('Sign in with your password first.');
+    if (_bundleKey == null || _bundleAccount != accountUsername) {
+      throw StateError('Sign in on this phone first.');
+    }
+    if (_passwordWrap == null && _recoveryWrap == null) {
+      // Google-only backup: removing the google wrap would make
+      // the backup unopenable forever. Refuse, with the way out.
+      throw StateError(
+        'Set a password and save a recovery code first — '
+        'Google backup is currently the only way to open your '
+        'backup, so turning it off would lock it forever.',
+      );
     }
     await api.disableGoogleWrap();
+    final prevGoogleWrap = _googleWrap;
     _googleWrap = null;
-    final envelope = await _encryptBundle(password);
     try {
-      await api.uploadBundleV2(envelope);
-    } on ApiException catch (e) {
-      if (e.statusCode != 404 && e.statusCode != 405) rethrow;
-      await api.uploadBundle(envelope);
+      final envelope = await _encryptBundle(_accountPassword);
+      try {
+        await api.uploadBundleV2(envelope);
+      } on ApiException catch (e) {
+        if (e.statusCode != 404 && e.statusCode != 405) rethrow;
+        await api.uploadBundle(envelope);
+      }
+    } catch (_) {
+      _googleWrap = prevGoogleWrap;
+      rethrow;
     }
     googleWrapEnabled = false;
     notifyListeners();

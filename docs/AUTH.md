@@ -71,7 +71,9 @@ are never silently dropped.
   `GoogleSignInGateway` (plugin wiring pending owner client IDs);
   ID token → `POST /auth/v2/google` → JWKS RS256 verification
   (iss/aud/exp/email_verified), link by `google_sub` then
-  verified email, else `needsUsername` → pick username → create.
+  verified email, else `needsUsername` (with DB-checked
+  `suggestedUsername` from the Google name/email + `suggestions`)
+  → pick username → create.
   Scopes: `openid email profile` only.
 - **Register**: realtime username availability (400 ms debounce)
   + suggestion chips; email format checked live (existence never
@@ -135,6 +137,10 @@ in `xg_auth2_ensure_schema()`.
    lesson).
 
 ## Google setup (owner action needed)
+
+Exact step-by-step: **docs/GOOGLE-LOGIN.md** (consent screen,
+Web + Android clients, SHA-1 per signing key, config keys,
+verify/troubleshoot). Summary:
 
 1. Google Cloud Console → create project (free) → OAuth consent
    screen (External, app name X Group, support email; scopes

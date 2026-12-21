@@ -145,6 +145,126 @@ function xg_auth2_username_suggestions($raw, $count = 4) {
     return $out;
 }
 
+/* Best-effort ASCII username base from a display name or an
+   email local-part: "Sahil Kumar" -> "sahil.kumar",
+   "sahil.kumar+chat@…" -> "sahil.kumar", "José" -> "jose".
+   Non-Latin scripts that do not transliterate yield '' so the
+   caller can fall back (Google: name first, then email). */
+function xg_auth2_username_base($raw) {
+    if (!is_string($raw)) return '';
+    $s = trim($raw);
+    if (strpos($s, '@') !== false) $s = strstr($s, '@', true);
+    $s = preg_replace('/\+.*$/', '', $s); // drop email +tag
+    if (class_exists('Normalizer')) {
+        $n = Normalizer::normalize($s, Normalizer::FORM_D);
+        if (is_string($n)) $s = preg_replace('/\p{Mn}+/u', '', $n);
+    } elseif (function_exists('iconv')) {
+        $t = @iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $s);
+        if (is_string($t)) $s = $t;
+    }
+    $s = strtolower($s);
+    $s = preg_replace('/[^a-z0-9]+/', '.', $s);
+    $s = preg_replace('/\.+/', '.', $s);
+    $s = trim($s, '.');
+    if (strlen($s) > 20) $s = rtrim(substr($s, 0, 20), '.');
+    return $s;
+}
+
+/* Ordered, valid username candidates for a base: the base
+   itself first (when valid), then friendly variants, then
+   numeric suffixes. Pure; DB filtering is separate below. */
+function xg_auth2_username_candidates($base, $limit = 60) {
+    $base = xg_auth2_username_base($base);
+    if ($base === '') $base = 'xgroup.user';
+    $short = rtrim(substr($base, 0, 14), '.');
+    if (strlen($short) < 3) $short = str_pad($short . 'xg', 3, 'x');
+    $raw = array($base, $short . '_xg', $short . '.chat',
+        'its.' . $short, $short . '1', $short . '.in',
+        'real.' . $short, $short . '_official_xg', $short . '.groups');
+    for ($i = 2; count($raw) < $limit + 20 && $i < 1000; $i++) {
+        $raw[] = $short . $i;
+        $raw[] = $short . '.' . $i;
+    }
+    $out = array();
+    foreach ($raw as $c) {
+        $u = rtrim(substr($c, 0, 20), '.');
+        if (xg_auth2_username_reason($u) === null
+            && !in_array($u, $out, true)) {
+            $out[] = $u;
+        }
+        if (count($out) >= $limit) break;
+    }
+    return $out;
+}
+
+/* Base for a Google account: display name first (what the
+   person calls themselves), then the email local-part. */
+function xg_auth2_google_username_base($name, $email) {
+    $fromName = xg_auth2_username_base(is_string($name) ? $name : '');
+    if (strlen($fromName) >= 3
+        && xg_auth2_username_reason($fromName) === null) {
+        return $fromName;
+    }
+    $fromEmail = xg_auth2_username_base(is_string($email) ? $email : '');
+    if ($fromEmail !== '') return $fromEmail;
+    return $fromName !== '' ? $fromName : 'xgroup.user';
+}
+
+/* Suggestions guaranteed free at answer time: checked against
+   accounts.username AND live username_aliases (30-day reserved
+   old handles), in batches. A race can still take one before
+   the user submits — the create path re-checks and answers
+   409 with fresh suggestions. Falls back to the pure variants
+   if the DB query fails (never blocks sign-in on suggestions). */
+function xg_auth2_unique_username_suggestions($pdo, $base, $count = 4) {
+    $count = max(1, min(10, (int)$count));
+    try {
+        $candidates = xg_auth2_username_candidates($base, 120);
+        $taken = array();
+        $checked = array();
+        foreach (array_chunk($candidates, 40) as $chunk) {
+            $checked = array_merge($checked, $chunk);
+            $marks = implode(',', array_fill(0, count($chunk), '?'));
+            $st = $pdo->prepare('SELECT username FROM accounts
+                WHERE username IN (' . $marks . ')');
+            $st->execute($chunk);
+            foreach ($st->fetchAll() as $r) $taken[$r['username']] = true;
+            $st = $pdo->prepare('SELECT alias FROM username_aliases
+                WHERE alias IN (' . $marks . ') AND expires_at > NOW()');
+            $st->execute($chunk);
+            foreach ($st->fetchAll() as $r) $taken[$r['alias']] = true;
+            /* Only checked candidates may be returned. */
+            $free = array();
+            foreach ($checked as $c) {
+                if (!isset($taken[$c])) $free[] = $c;
+                if (count($free) >= $count) return $free;
+            }
+        }
+        $free = array();
+        foreach ($candidates as $c) {
+            if (!isset($taken[$c])) $free[] = $c;
+            if (count($free) >= $count) break;
+        }
+        if (count($free) > 0) return $free;
+    } catch (Throwable $e) {
+        error_log('x-group auth2 suggestions: ' . $e->getMessage());
+    }
+    return xg_auth2_username_suggestions($base, $count);
+}
+
+/* Google needsUsername payload helper: suggestedUsername is
+   suggestions[0] (first DB-free candidate), so existing clients
+   rendering suggestion chips and new clients pre-filling the
+   field agree. */
+function xg_auth2_google_username_suggestion($pdo, $name, $email) {
+    $base = xg_auth2_google_username_base($name, $email);
+    $suggestions = xg_auth2_unique_username_suggestions($pdo, $base, 5);
+    return array(
+        'suggestedUsername' => isset($suggestions[0]) ? $suggestions[0] : '',
+        'suggestions' => $suggestions,
+    );
+}
+
 function xg_auth2_normalize_email($raw) {
     return is_string($raw) ? strtolower(trim($raw)) : '';
 }
@@ -193,7 +313,12 @@ function xg_auth2_csrf_ok($cookieToken, $headerToken) {
 }
 
 function xg_auth2_b64url_decode($s) {
-    $s = strtr((string)$s, '-_', '+/');
+    /* Strict JWT alphabet: no padding, no standard-base64
+       '+'/'/', no whitespace — anything else is not a JWT part. */
+    if (!is_string($s) || $s === ''
+        || !preg_match('/^[A-Za-z0-9_-]+$/', $s)
+        || strlen($s) % 4 === 1) return null;
+    $s = strtr($s, '-_', '+/');
     $pad = strlen($s) % 4;
     if ($pad) $s .= str_repeat('=', 4 - $pad);
     $out = base64_decode($s, true);
@@ -220,7 +345,16 @@ function xg_auth2_der_int($bytes) {
 function xg_auth2_jwk_rsa_pem($nB64, $eB64) {
     $n = xg_auth2_b64url_decode($nB64);
     $e = xg_auth2_b64url_decode($eB64);
-    if ($n === null || $e === null || $n === '' || $e === '') return null;
+    if ($n === null || $e === null) return null;
+    /* Refuse toy/oversized keys even from a poisoned JWKS:
+       modulus 2048-4096 bits, exponent odd, >= 3, <= 32 bits. */
+    $nTrim = ltrim($n, "\x00");
+    $eTrim = ltrim($e, "\x00");
+    if (strlen($nTrim) < 256 || strlen($nTrim) > 512
+        || $eTrim === '' || strlen($eTrim) > 4
+        || (ord($eTrim[strlen($eTrim) - 1]) & 1) === 0
+        || (strlen($eTrim) === 1 && ord($eTrim[0]) < 3)) return null;
+    $n = $nTrim; $e = $eTrim;
     $rsaPublicKey = xg_auth2_der_tlv(0x30,
         xg_auth2_der_int($n) . xg_auth2_der_int($e));
     /* rsaEncryption OID 1.2.840.113549.1.1.1 + NULL */
@@ -235,23 +369,54 @@ function xg_auth2_jwk_rsa_pem($nB64, $eB64) {
 }
 
 /* Verify a Google ID token against a JWKS array (fetched by the
-   caller). Checks alg/kid/signature, iss, aud (allow-list), exp,
-   email_verified. Returns claims or null. Pure: unit-tested. */
+   caller). Complete OIDC check for our use:
+     header: alg=RS256 exactly, typ=JWT when present, non-empty kid
+     key:    kty=RSA, use=sig / alg=RS256 when present, 2048+ bit
+     sig:    RSASSA-PKCS1-v1_5 SHA-256 over header.payload
+     iss:    accounts.google.com (either spelling, nothing else)
+     aud:    must be one of OUR client IDs (config allow-list);
+             array aud requires azp, and azp when present must
+             also be one of ours
+     time:   exp required and not past (60 s clock skew), iat
+             required and not in the future (5 min skew),
+             nbf honoured, exp-iat capped at 24 h
+     sub:    non-empty, printable, <= 255 chars (the stable
+             account key — never the email)
+     email:  REQUIRED, well-formed, and email_verified strictly
+             true / "true" — an unverified or missing email must
+             never create or link an account.
+   Returns claims (email normalised, _email_verified=true) or
+   null. Pure: unit-tested. Any failure is the same null, so the
+   route answers one generic google_invalid (no oracle). */
 function xg_auth2_verify_google_id_token($jwt, $jwks, $audiences, $now = null) {
-    if (!is_string($jwt) || !is_array($jwks) || !is_array($audiences)
+    if (!is_string($jwt) || $jwt === '' || strlen($jwt) > 8192
+        || !is_array($jwks) || !is_array($audiences)
         || count($audiences) === 0) return null;
     $parts = explode('.', $jwt);
     if (count($parts) !== 3) return null;
-    $header = json_decode((string)xg_auth2_b64url_decode($parts[0]), true);
-    $claims = json_decode((string)xg_auth2_b64url_decode($parts[1]), true);
+    $headerJson = xg_auth2_b64url_decode($parts[0]);
+    $claimsJson = xg_auth2_b64url_decode($parts[1]);
     $sig = xg_auth2_b64url_decode($parts[2]);
-    if (!is_array($header) || !is_array($claims) || $sig === null) return null;
+    if ($headerJson === null || $claimsJson === null || $sig === null
+        || $sig === '') return null;
+    $header = json_decode($headerJson, true);
+    $claims = json_decode($claimsJson, true);
+    if (!is_array($header) || !is_array($claims)) return null;
     if (($header['alg'] ?? '') !== 'RS256') return null;
+    if (isset($header['typ'])
+        && (!is_string($header['typ'])
+            || strcasecmp($header['typ'], 'JWT') !== 0)) return null;
     $kid = $header['kid'] ?? '';
+    if (!is_string($kid) || $kid === '' || strlen($kid) > 128) return null;
     $jwk = null;
     foreach (($jwks['keys'] ?? array()) as $k) {
-        if (is_array($k) && ($k['kid'] ?? '') === $kid
-            && ($k['kty'] ?? '') === 'RSA') { $jwk = $k; break; }
+        if (!is_array($k)) continue;
+        if (!isset($k['kid']) || !is_string($k['kid'])
+            || !hash_equals($k['kid'], $kid)) continue;
+        if (($k['kty'] ?? '') !== 'RSA') continue;
+        if (isset($k['use']) && $k['use'] !== 'sig') continue;
+        if (isset($k['alg']) && $k['alg'] !== 'RS256') continue;
+        $jwk = $k; break;
     }
     if ($jwk === null) return null;
     $pem = xg_auth2_jwk_rsa_pem($jwk['n'] ?? '', $jwk['e'] ?? '');
@@ -262,15 +427,54 @@ function xg_auth2_verify_google_id_token($jwt, $jwks, $audiences, $now = null) {
     $iss = $claims['iss'] ?? '';
     if ($iss !== 'https://accounts.google.com'
         && $iss !== 'accounts.google.com') return null;
-    if (!in_array($claims['aud'] ?? '', $audiences, true)) return null;
+    $aud = $claims['aud'] ?? null;
+    if (is_array($aud)) {
+        /* Multi-audience: OIDC requires azp, and one aud + the
+           azp must both be ours. */
+        $audOk = false;
+        foreach ($aud as $a) {
+            if (is_string($a) && in_array($a, $audiences, true)) $audOk = true;
+        }
+        if (!$audOk || !isset($claims['azp'])) return null;
+    } elseif (!is_string($aud) || !in_array($aud, $audiences, true)) {
+        return null;
+    }
+    if (isset($claims['azp'])
+        && (!is_string($claims['azp'])
+            || !in_array($claims['azp'], $audiences, true))) return null;
     $now = $now === null ? time() : (int)$now;
-    if (!isset($claims['exp']) || (int)$claims['exp'] <= $now) return null;
-    if (isset($claims['nbf']) && (int)$claims['nbf'] > $now + 300) return null;
-    if (empty($claims['sub']) || !is_string($claims['sub'])) return null;
+    $num = function ($v) {
+        return (is_int($v) || (is_float($v) && floor($v) === $v))
+            ? (int)$v : null;
+    };
+    $exp = isset($claims['exp']) ? $num($claims['exp']) : null;
+    $iat = isset($claims['iat']) ? $num($claims['iat']) : null;
+    if ($exp === null || $iat === null) return null;
+    if ($exp <= $now - 60) return null;          // expired (60 s skew)
+    if ($iat > $now + 300) return null;          // issued in future
+    if ($exp <= $iat || $exp - $iat > 86400) return null;
+    if (isset($claims['nbf'])) {
+        $nbf = $num($claims['nbf']);
+        if ($nbf === null || $nbf > $now + 300) return null;
+    }
+    $sub = $claims['sub'] ?? null;
+    if (!is_string($sub) || $sub === '' || strlen($sub) > 255
+        || preg_match('/[\s\x00-\x1f\x7f]/', $sub)) return null;
     $emailVerified = ($claims['email_verified'] ?? false) === true
         || ($claims['email_verified'] ?? '') === 'true';
-    if (!empty($claims['email']) && !$emailVerified) return null;
-    $claims['_email_verified'] = $emailVerified;
+    if (!$emailVerified) return null;
+    if (!isset($claims['email']) || !is_string($claims['email'])
+        || !xg_auth2_email_valid($claims['email'])) return null;
+    $claims['email'] = xg_auth2_normalize_email($claims['email']);
+    /* Display-only claims: keep strings, bounded; drop the rest. */
+    foreach (array('name', 'given_name', 'family_name', 'picture') as $k) {
+        if (isset($claims[$k]) && !is_string($claims[$k])) unset($claims[$k]);
+    }
+    if (isset($claims['name'])) {
+        $claims['name'] = substr(trim(preg_replace(
+            '/[\x00-\x1f\x7f]+/u', ' ', $claims['name'])), 0, 100);
+    }
+    $claims['_email_verified'] = true;
     return $claims;
 }
 
@@ -367,7 +571,15 @@ function xg_auth2_google_audiences() {
                    'google_ios_client_id') as $k) {
         if (!empty($cfg[$k]) && is_string($cfg[$k])
             && !xg_auth2_is_placeholder($cfg[$k])) {
-            $out[] = trim($cfg[$k]);
+            $id = trim($cfg[$k]);
+            /* A typo'd audience silently rejects every login (or,
+               worse, a pasted secret widens trust): accept only
+               real Google OAuth client-ID shape. See
+               docs/GOOGLE-LOGIN.md. */
+            if (preg_match('/^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$/',
+                    $id) && !in_array($id, $out, true)) {
+                $out[] = $id;
+            }
         }
     }
     return $out;
@@ -1172,7 +1384,7 @@ function xg_auth2_handle($method, $parts) {
             $out['usernameAvailable'] = $available;
             $out['usernameReason'] = $reason;
             $out['suggestions'] = $available
-                ? array() : xg_auth2_username_suggestions($u);
+                ? array() : xg_auth2_unique_username_suggestions($pdo, $u);
         }
         if (isset($body['email'])) {
             $out['emailFormatValid'] = xg_auth2_email_valid($body['email']);
@@ -1192,7 +1404,7 @@ function xg_auth2_handle($method, $parts) {
         if (xg_auth2_username_reason($username) !== null) {
             xg_json(array('ok' => false, 'error' => 'bad_username',
                 'message' => 'Usernames are 3-20 characters: letters, numbers, dots and underscores.',
-                'suggestions' => xg_auth2_username_suggestions($username)), 400);
+                'suggestions' => xg_auth2_unique_username_suggestions($pdo, $username)), 400);
         }
         if (!xg_auth2_email_valid($email)) {
             xg_error(400, 'bad_email', 'That email address does not look right.');
@@ -1206,7 +1418,7 @@ function xg_auth2_handle($method, $parts) {
         if ($st->fetch()) {
             xg_json(array('ok' => false, 'error' => 'username_taken',
                 'message' => 'That username is taken. Try one of the suggestions.',
-                'suggestions' => xg_auth2_username_suggestions($username)), 409);
+                'suggestions' => xg_auth2_unique_username_suggestions($pdo, $username)), 409);
         }
         $st = $pdo->prepare('SELECT 1 FROM accounts WHERE email = ? LIMIT 1');
         $st->execute(array($email));
@@ -1221,7 +1433,7 @@ function xg_auth2_handle($method, $parts) {
         if ($st->fetch()) {
             xg_json(array('ok' => false, 'error' => 'username_taken',
                 'message' => 'That username is taken. Try one of the suggestions.',
-                'suggestions' => xg_auth2_username_suggestions($username)), 409);
+                'suggestions' => xg_auth2_unique_username_suggestions($pdo, $username)), 409);
         }
         $recoveryHash = null;
         if (!empty($body['recoveryCode']) && is_string($body['recoveryCode'])) {
@@ -1371,30 +1583,56 @@ function xg_auth2_handle($method, $parts) {
                     . 'and verify your email, then use Google.');
             }
             if ($byEmail) {
+                if (!empty($byEmail['google_sub'])
+                    && $byEmail['google_sub'] !== $sub) {
+                    /* Email now belongs to a different Google
+                       account than the one linked: never steal
+                       the link. Password sign-in resolves it. */
+                    xg_error(409, 'google_link_required',
+                        'This email is linked to a different Google '
+                        . 'account. Sign in with your password instead.');
+                }
                 $account = $byEmail;
-                $up = $pdo->prepare('UPDATE accounts SET google_sub = ?
-                    WHERE id = ?');
-                $up->execute(array($sub, $account['id']));
-                $account = xg_auth2_account_by_id($pdo, $account['id']);
+                try {
+                    $up = $pdo->prepare('UPDATE accounts SET google_sub = ?
+                        WHERE id = ? AND (google_sub IS NULL OR google_sub = ?)');
+                    $up->execute(array($sub, $account['id'], $sub));
+                } catch (Throwable $e) {
+                    /* Unique google_sub race: another request
+                       linked/created this Google account first. */
+                    $st = $pdo->prepare('SELECT * FROM accounts
+                        WHERE google_sub = ? LIMIT 1');
+                    $st->execute(array($sub));
+                    $account = $st->fetch();
+                    if (!$account) throw $e;
+                }
+                if ($account) {
+                    $account = xg_auth2_account_by_id($pdo, $account['id']);
+                }
             }
         }
         if (!$account) {
             $username = xg_auth2_normalize_username($body['username'] ?? '');
             if ($username === '') {
-                $suggested = '';
-                if ($email !== '') {
-                    $suggested = preg_replace('/[^a-z0-9._]/', '',
-                        strstr($email, '@', true));
-                }
+                /* No session yet. suggestedUsername (from the
+                   Google display name, else email local-part) is
+                   DB-checked free, as is every suggestion. */
+                $pick = xg_auth2_google_username_suggestion(
+                    $pdo, $claims['name'] ?? '', $email);
                 xg_json(array('ok' => true, 'needsUsername' => true,
                     'email' => $email,
-                    'suggestions' => $suggested !== ''
-                        ? xg_auth2_username_suggestions($suggested) : array()));
+                    'emailVerified' => true,
+                    'displayName' => $claims['name'] ?? '',
+                    'suggestedUsername' => $pick['suggestedUsername'],
+                    'suggestions' => $pick['suggestions']));
             }
             if (xg_auth2_username_reason($username) !== null) {
+                $pick = xg_auth2_google_username_suggestion(
+                    $pdo, $claims['name'] ?? '', $email);
                 xg_json(array('ok' => false, 'error' => 'bad_username',
                     'message' => 'Pick a username: 3-20 letters, numbers, dots, underscores.',
-                    'suggestions' => xg_auth2_username_suggestions($username)), 400);
+                    'suggestedUsername' => $pick['suggestedUsername'],
+                    'suggestions' => $pick['suggestions']), 400);
             }
             $st = $pdo->prepare('SELECT 1 FROM accounts WHERE username = ? LIMIT 1');
             $st->execute(array($username));
@@ -1406,15 +1644,36 @@ function xg_auth2_handle($method, $parts) {
                 $taken = (bool)$st->fetch();
             }
             if ($taken) {
+                $sugg = xg_auth2_unique_username_suggestions($pdo, $username, 5);
                 xg_json(array('ok' => false, 'error' => 'username_taken',
                     'message' => 'That username is taken. Try one of the suggestions.',
-                    'suggestions' => xg_auth2_username_suggestions($username)), 409);
+                    'suggestedUsername' => isset($sugg[0]) ? $sugg[0] : '',
+                    'suggestions' => $sugg), 409);
             }
-            $st = $pdo->prepare('INSERT INTO accounts
-                (username, email, email_verified_at, password_hash, google_sub)
-                VALUES (?, ?, NOW(), NULL, ?)');
-            $st->execute(array($username, $email !== '' ? $email : null, $sub));
-            $account = xg_auth2_account_by_id($pdo, $pdo->lastInsertId());
+            try {
+                $st = $pdo->prepare('INSERT INTO accounts
+                    (username, email, email_verified_at, password_hash, google_sub)
+                    VALUES (?, ?, NOW(), NULL, ?)');
+                $st->execute(array($username, $email, $sub));
+                $account = xg_auth2_account_by_id($pdo, $pdo->lastInsertId());
+            } catch (Throwable $e) {
+                /* Race on unique username/email/google_sub between
+                   the checks above and INSERT: answer with fresh
+                   DB-free suggestions, never a raw 500. If the
+                   winner was this same Google account, sign in. */
+                $st = $pdo->prepare('SELECT * FROM accounts
+                    WHERE google_sub = ? LIMIT 1');
+                $st->execute(array($sub));
+                $account = $st->fetch();
+                if (!$account) {
+                    $sugg = xg_auth2_unique_username_suggestions(
+                        $pdo, $username, 5);
+                    xg_json(array('ok' => false, 'error' => 'username_taken',
+                        'message' => 'That username is taken. Try one of the suggestions.',
+                        'suggestedUsername' => isset($sugg[0]) ? $sugg[0] : '',
+                        'suggestions' => $sugg), 409);
+                }
+            }
             if (!empty($body['bundle'])) {
                 xg_auth2_bundle_write($pdo, $account['id'], $body['bundle']);
             }
@@ -1940,7 +2199,7 @@ function xg_auth2_handle($method, $parts) {
         if (xg_auth2_username_reason($new) !== null) {
             xg_json(array('ok' => false, 'error' => 'bad_username',
                 'message' => 'Usernames are 3-20 characters: letters, numbers, dots and underscores.',
-                'suggestions' => xg_auth2_username_suggestions($new)), 400);
+                'suggestions' => xg_auth2_unique_username_suggestions($pdo, $new)), 400);
         }
         if ($new === $account['username']) {
             xg_json(array('ok' => true, 'username' => $new));
@@ -1969,7 +2228,7 @@ function xg_auth2_handle($method, $parts) {
         if ($taken) {
             xg_json(array('ok' => false, 'error' => 'username_taken',
                 'message' => 'That username is taken. Try one of the suggestions.',
-                'suggestions' => xg_auth2_username_suggestions($new)), 409);
+                'suggestions' => xg_auth2_unique_username_suggestions($pdo, $new)), 409);
         }
         $pdo->beginTransaction();
         try {
@@ -2100,11 +2359,30 @@ function xg_auth2_jwks_has_kid($jwks, $jwt) {
     return false;
 }
 
+/* Shape check before a JWKS is trusted or cached: 1-20 RSA
+   signing keys with string kid/n/e. */
+function xg_auth2_jwks_shape_ok($data) {
+    if (!is_array($data) || empty($data['keys'])
+        || !is_array($data['keys']) || count($data['keys']) > 20) {
+        return false;
+    }
+    foreach ($data['keys'] as $k) {
+        if (!is_array($k) || ($k['kty'] ?? '') !== 'RSA'
+            || !isset($k['kid'], $k['n'], $k['e'])
+            || !is_string($k['kid']) || !is_string($k['n'])
+            || !is_string($k['e'])) return false;
+    }
+    return true;
+}
+
 /* Google JWKS fetch with a PRIVATE cache: config auth_cache_dir
    when set, else a secret-named file in the system temp dir
    with 0600 perms (never a predictable web/temp path another
-   local user could pre-plant). $force bypasses the cache for
-   kid-rotation refetch. */
+   local user could pre-plant). $force bypasses the 1 h cache
+   for kid-rotation refetch, but at most once a minute so an
+   unknown-kid flood cannot amplify into Google fetches.
+   Stale cache is honoured on fetch failure for at most 24 h —
+   a revoked key must not live forever behind an outage. */
 function xg_auth2_google_jwks($force = false) {
     $cfg = xg_auth2_config();
     $dir = $cfg['auth_cache_dir'] ?? null;
@@ -2115,24 +2393,28 @@ function xg_auth2_google_jwks($force = false) {
             . hash_hmac('sha256', 'jwks-cache',
                         (string)xg_auth2_secret()) . '.json';
     }
-    if (!$force && is_file($cache)
-        && filemtime($cache) > time() - 3600) {
+    $readCache = function ($maxAge) use ($cache) {
+        if (!is_file($cache) || filemtime($cache) <= time() - $maxAge) {
+            return null;
+        }
         $data = json_decode((string)file_get_contents($cache), true);
-        if (is_array($data) && !empty($data['keys'])) return $data;
-    }
-    $ctx = stream_context_create(array('http' => array('timeout' => 5)));
+        return xg_auth2_jwks_shape_ok($data) ? $data : null;
+    };
+    $fresh = $readCache($force ? 60 : 3600);
+    if ($fresh !== null) return $fresh;
+    $ctx = stream_context_create(array(
+        'http' => array('timeout' => 5, 'follow_location' => 0,
+                        'ignore_errors' => false),
+        'ssl' => array('verify_peer' => true,
+                       'verify_peer_name' => true),
+    ));
     $raw = @file_get_contents(
         'https://www.googleapis.com/oauth2/v3/certs', false, $ctx);
-    if ($raw === false) {
-        /* Stale cache beats no verification keys on a blip. */
-        if (is_file($cache)) {
-            $data = json_decode((string)file_get_contents($cache), true);
-            if (is_array($data) && !empty($data['keys'])) return $data;
-        }
-        return null;
+    if ($raw === false || strlen($raw) > 262144) {
+        return $readCache(86400);
     }
     $data = json_decode($raw, true);
-    if (!is_array($data) || empty($data['keys'])) return null;
+    if (!xg_auth2_jwks_shape_ok($data)) return $readCache(86400);
     if (@file_put_contents($cache, $raw, LOCK_EX) !== false) {
         @chmod($cache, 0600);
     }

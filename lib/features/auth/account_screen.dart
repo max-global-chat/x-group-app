@@ -327,14 +327,14 @@ class _AccountScreenState extends State<AccountScreen> {
         builder: (context) => AlertDialog(
           title: const Text('Turn on Google recovery?'),
           content: const Text(
-            'With Google recovery, signing in with Google on a '
+            'With Google backup, signing in with Google on a '
             'new phone can open your encrypted backup.\n\n'
             'Trade-off: to do that, our server holds a helper '
             'secret that, together with Google sign-in, unwraps '
             'the backup. That means the server operator could '
             'technically open it — unlike password/recovery-code '
-            'only, where we cannot. It is off by default and you '
-            'can turn it off any time.',
+            'only, where we cannot. Google sign-in turns it on '
+            'by default; you can turn it off any time here.',
           ),
           actions: [
             TextButton(
@@ -442,11 +442,18 @@ class _AccountScreenState extends State<AccountScreen> {
             ListTile(
               leading: const Icon(Icons.password),
               title: const Text('Google-only account — set a password'),
-              subtitle: const Text(
-                'Set a password and save a recovery code, so you '
-                'can still get in if Google access is lost. '
-                'Google alone cannot open your encrypted backup '
-                'unless Google recovery is on.',
+              subtitle: Text(
+                state.googleWrapEnabled
+                    ? 'Google backup is on, so Google sign-in '
+                          'restores your identity after a '
+                          'reinstall. Still set a password and '
+                          'save a recovery code, so you can get '
+                          'in if Google access is lost.'
+                    : 'Set a password and save a recovery code, '
+                          'so you can still get in if Google '
+                          'access is lost. Google alone cannot '
+                          'open your encrypted backup while '
+                          'Google backup is off.',
               ),
               trailing: const Icon(Icons.chevron_right),
               onTap: _busy ? null : _setPassword,
@@ -479,10 +486,12 @@ class _AccountScreenState extends State<AccountScreen> {
           ),
           SwitchListTile(
             secondary: const Icon(Icons.key_outlined),
-            title: const Text('Google recovery'),
+            title: const Text('Google backup'),
             subtitle: const Text(
-              'Let Google sign-in open your encrypted backup. '
-              'Off by default — tap for the trade-off.',
+              'Let Google sign-in open your encrypted backup, '
+              'so a reinstall restores your identity. On by '
+              'default with Google sign-in — tap for the '
+              'trade-off.',
             ),
             value: state.googleWrapEnabled,
             onChanged: _busy ? null : _toggleGoogleRecovery,
