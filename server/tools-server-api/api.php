@@ -25,8 +25,13 @@
  *    push payloads, and SSRF-guarded link unfurl (unfurl.php).
  *    Hardening round 12 Dec 2026 (audit #5/#6/#7/#8/#14).
  *  - the user directory (code -> pubkey/name/country for
- *    add-by-code), with signed-proof writes/deletes on the
- *    group-meta model (12 Dec 2026).
+ *    add-by-code), with signed-proof writes on the group-meta
+ *    model (12 Dec 2026). Discoverability is MANDATORY
+ *    (21 Dec 2026): every identity publishes its directory row
+ *    and is searchable by name/@username/code through the
+ *    search-only people endpoint below — there is no opt-out
+ *    and no list endpoint; DELETE /directory is rejected and
+ *    only account/identity deletion removes a row.
  *  - unique usernames (@name -> pubkey, one per pubkey, 7-day
  *    hold on released/changed-away names), with signed-proof
  *    claim/change/release (13 Dec 2026; schema-usernames.sql).
@@ -71,6 +76,15 @@ if (is_file(__DIR__ . '/device_first.php')) require_once __DIR__ . '/device_firs
 define('XG_USERNAME_HOLD_SECONDS', 7 * 86400);
 define('XG_USERNAME_PROOF_FRESH_SECONDS', 600);
 define('XG_USERNAME_BATCH_MAX', 20);
+
+/* Mandatory-discoverability people-search bounds (21 Dec 2026):
+   search-only (no list endpoint anywhere), minimum 3-character
+   query (exact @username/code are >= 3 by construction, so no
+   exact identifier is lost), at most 10 people per answer.
+   Anti-enumeration rate buckets live in the handler. */
+define('XG_PEOPLE_SEARCH_MIN', 3);
+define('XG_PEOPLE_SEARCH_MAX_Q', 30);
+define('XG_PEOPLE_SEARCH_CAP', 10);
 
 xg_cors();
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -1478,9 +1492,13 @@ if ($method === 'POST' && $seg(0) === 'auth' && $seg(1) === 'forgot' && $seg(2) 
    registration, which is not account data). When this session
    is bound to a device pubkey that owns an @username, that
    name is released into the usual 7-day hold (never freed
-   instantly for impersonation). Chats/identity on the user's
-   devices are untouched — this deletes only the optional
-   server account and its encrypted backup.                  */
+   instantly for impersonation) AND its directory row is
+   deleted, so the identity stops being searchable — account
+   deletion is the ONLY way out of mandatory discoverability
+   (DELETE /directory alone is rejected, see below). Chats/
+   identity on the user's devices are untouched — this
+   deletes only the optional server account, its encrypted
+   backup and the bound pubkey's public directory row.       */
 /* ------------------------------------------------------------------ */
 if ($method === 'DELETE' && $seg(0) === 'auth' && $seg(1) === 'account') {
     if (!xg_rate_limit('deleteacct:ip:' . xg_client_ip(), 10, 60)) xg_error(429, 'rate_limited', 'too many requests from this address');
@@ -1521,6 +1539,16 @@ if ($method === 'DELETE' && $seg(0) === 'auth' && $seg(1) === 'account') {
                 $st = $pdo->prepare('UPDATE usernames SET pubkey = NULL, prev_pubkey = ?, held_until = ? WHERE pubkey = ?');
                 $st->execute(array($pubkey, time() + XG_USERNAME_HOLD_SECONDS, $pubkey));
             } catch (Throwable $e) { /* usernames shape drift */ }
+        }
+        if ($pubkey !== null && xg_table_exists('directory')) {
+            /* Mandatory discoverability ends only here (or by
+               the 180-day stale-row cron for account-free
+               identities that never return): deleting the
+               account unpublishes the bound identity. */
+            try {
+                $st = $pdo->prepare('DELETE FROM directory WHERE pubkey = ?');
+                $st->execute(array($pubkey));
+            } catch (Throwable $e) { /* directory shape drift */ }
         }
         $st = $pdo->prepare('DELETE FROM accounts WHERE id = ?');
         $st->execute(array($accountId));
@@ -2131,7 +2159,9 @@ if ($method === 'POST' && $seg(0) === 'cron' && $seg(1) === 'run') {
     try {
         if (xg_table_exists('directory')) {
             /* Directory rows not republished for 180 days are
-               stale (the app republishes on open when listed);
+               stale (publishing is mandatory and the app
+               republishes on open, so only abandoned/deleted
+               account-free identities age out this way);
                updated_at is unix seconds, 0 = unknown age, kept. */
             $st = $pdo->prepare('DELETE FROM directory WHERE updated_at > 0 AND updated_at < ?');
             $st->execute(array(time() - 180 * 86400));
@@ -2699,7 +2729,21 @@ if ($method === 'GET' && $seg(0) === 'groups' && $seg(1) === 'logo' && $seg(2) =
 /* Directory — resolve a member's 4-char code to their identity.
    POST   /api/directory {code, pubkey, name, country, proof}
    GET    /api/directory?code=XXXX
-   DELETE /api/directory {proof}
+   DELETE /api/directory {proof} -> 403 directory_mandatory
+
+   Discoverability is MANDATORY (21 Dec 2026, superseding the
+   opt-in "let people find me" toggle): every identity MUST
+   publish its directory row on creation/profile change and on
+   open, and every published row (plus every active @username)
+   is searchable by name/@username/code via GET /people/search.
+   There is no opt-out: DELETE is rejected (never silently
+   ignored — a client must not believe it unlisted itself while
+   it is still searchable), a POST carrying findable:false is
+   rejected the same way, and the only removal paths are
+   account deletion (DELETE /auth/account, above) and the
+   180-day stale-row cron for abandoned account-free
+   identities. Clients must show the discoverability
+   disclaimer instead of a toggle (web/discoverability/).
 
    "Add by code" needs code -> pubkey, so the app publishes a
    directory row for its own identity and anyone can look a code
@@ -2711,10 +2755,21 @@ if ($method === 'GET' && $seg(0) === 'groups' && $seg(1) === 'logo' && $seg(2) =
                     "pubkey":pubkey,"name":name}
      created_at within 5 minutes of server time,
    and the signer pubkey must equal the pubkey field, so nobody
-   can publish, move or delete another identity's row. Signature
+   can publish or move another identity's row. Signature
    verification fails CLOSED (503) when it is unavailable, same
    as group-meta: the directory is non-core, and an unverified
    code -> pubkey binding would be an impersonation vector.
+
+   Two client shapes are accepted for the publish (both bind
+   code+name to the signer; the stored row is identical):
+   canonical top-level {code, pubkey, name, country, proof}
+   with proof content {"type":"directory",...}, and the
+   shipped native shape {proof, profile:{code, pubkey, name},
+   findable:true} with proof content
+   {"action":"directory-publish","code":...,"name":...}.
+   Accepting both keeps mandatory publishing working on
+   already-installed builds; new clients should send the
+   canonical shape.
 
    Upsert rules: one row per code, one code per pubkey. A code
    owned by a DIFFERENT pubkey is 409 code_taken, never taken
@@ -2726,11 +2781,15 @@ if ($method === 'GET' && $seg(0) === 'groups' && $seg(1) === 'logo' && $seg(2) =
 
    The table is feature-detected (schema-directory.sql), so
    deploy order is flexible: before the import, GET answers
-   404 and POST/DELETE answer 503 directory_unavailable
-   instead of erroring. GET is public and returns ONLY
-   code/pubkey/name/country — never updated_at or anything
-   else. Rate limits (per-endpoint keys): writes 10/min/IP,
-   lookups 60/min/IP.                                            */
+   404 and POST answers 503 directory_unavailable instead of
+   erroring (DELETE still answers 403 directory_mandatory —
+   the policy does not depend on storage). GET is public,
+   exact-code only (no code, a partial code, or any list
+   variant answers the same 404 — there is deliberately no
+   endpoint that enumerates the directory) and returns ONLY
+   code/pubkey/name/country/username — never updated_at or
+   anything else. Rate limits (per-endpoint keys): writes
+   10/min/IP, exact-code lookups 30/min/IP.                      */
 /* ------------------------------------------------------------------ */
 
 /* Shared directory proof check: shape, channel tag, freshness,
@@ -2755,9 +2814,21 @@ function xg_directory_proof($proof) {
     if (!$proofChanOk) xg_error(403, 'bad_proof', 'proof tags do not bind the directory');
     $proofContent = (isset($proof['content']) && is_string($proof['content']) && strlen($proof['content']) <= 1024)
         ? json_decode($proof['content'], true) : null;
-    if (!is_array($proofContent)
-        || ($proofContent['type'] ?? null) !== 'directory'
-        || ($proofContent['pubkey'] ?? null) !== $proof['pubkey']) {
+    /* Canonical content {"type":"directory","pubkey":signer,...}
+       or shipped-native content {"action":"directory-publish"|
+       "directory-remove",...} (no pubkey field — the verified
+       signer IS the identity; a pubkey field, when present,
+       must still equal the signer). Callers bind code/name to
+       the exact write either way. */
+    $proofAction = is_array($proofContent) ? ($proofContent['action'] ?? null) : null;
+    $proofKindOk = is_array($proofContent)
+        && (($proofContent['type'] ?? null) === 'directory'
+            || $proofAction === 'directory-publish'
+            || $proofAction === 'directory-remove');
+    if (!$proofKindOk
+        || (isset($proofContent['pubkey']) && $proofContent['pubkey'] !== $proof['pubkey'])
+        || (($proofContent['type'] ?? null) === 'directory'
+            && ($proofContent['pubkey'] ?? null) !== $proof['pubkey'])) {
         xg_error(403, 'bad_proof', 'proof content does not bind this identity');
     }
     if (!function_exists('xg_verify_nostr_event')) xg_error(503, 'proof_unverifiable', 'signature verification is not available on this server');
@@ -2770,6 +2841,21 @@ function xg_directory_proof($proof) {
 if ($method === 'POST' && $seg(0) === 'directory' && $seg(1) === null) {
     $body = xg_input();
     if (!xg_rate_limit('directory:write:ip:' . xg_client_ip(), 10, 60)) xg_error(429, 'rate_limited', 'too many directory writes from this address');
+    /* Mandatory discoverability: an explicit opt-out attempt
+       is rejected, never stored or silently ignored. */
+    if (isset($body['findable']) && $body['findable'] === false) {
+        xg_error(403, 'directory_mandatory', 'profiles are searchable by name, @username and code; there is no opt-out — delete the account to be removed');
+    }
+    /* Shipped-native shape: fields nested under profile{}.
+       Top-level fields win when both are sent. */
+    if (isset($body['profile']) && is_array($body['profile'])) {
+        foreach (array('code', 'pubkey', 'name', 'country') as $f) {
+            if (!isset($body[$f]) && isset($body['profile'][$f])) $body[$f] = $body['profile'][$f];
+        }
+        if (isset($body['profile']['findable']) && $body['profile']['findable'] === false) {
+            xg_error(403, 'directory_mandatory', 'profiles are searchable by name, @username and code; there is no opt-out — delete the account to be removed');
+        }
+    }
     $code = $body['code'] ?? null;
     if (!is_string($code) || preg_match('/^[0-9A-Z]{4}$/', $code) !== 1 || xg_code_is_rude($code)) xg_error(400, 'bad_code', 'code must be 4 uppercase letters/digits');
     $pubkey = $body['pubkey'] ?? null;
@@ -2792,6 +2878,8 @@ if ($method === 'POST' && $seg(0) === 'directory' && $seg(1) === null) {
        form — the stored value is always the sanitised one. */
     list($signer, $proofContent) = xg_directory_proof($body['proof'] ?? null);
     if ($signer !== $pubkey
+        || (isset($proofContent['action']) && $proofContent['action'] !== 'directory-publish')
+        || (isset($proofContent['findable']) && $proofContent['findable'] === false)
         || ($proofContent['code'] ?? null) !== $code
         || (($proofContent['name'] ?? null) !== $rawName && ($proofContent['name'] ?? null) !== $name)
         || (isset($proofContent['country']) && (!is_string($proofContent['country']) || strtoupper($proofContent['country']) !== $country))) {
@@ -2834,7 +2922,7 @@ if ($method === 'POST' && $seg(0) === 'directory' && $seg(1) === null) {
 }
 
 if ($method === 'GET' && $seg(0) === 'directory' && $seg(1) === null) {
-    if (!xg_rate_limit('directory:get:ip:' . xg_client_ip(), 60, 60)) xg_error(429, 'rate_limited', 'too many directory lookups from this address');
+    if (!xg_rate_limit('directory:get:ip:' . xg_client_ip(), 30, 60)) xg_error(429, 'rate_limited', 'too many directory lookups from this address');
     $code = $_GET['code'] ?? null;
     /* A malformed code resolves to nothing, same as an unknown
        one: 404 either way, no distinction to probe. Codes are
@@ -2875,10 +2963,16 @@ if ($method === 'GET' && $seg(0) === 'directory' && $seg(1) === null) {
 if ($method === 'DELETE' && $seg(0) === 'directory' && $seg(1) === null) {
     $body = xg_input();
     if (!xg_rate_limit('directory:write:ip:' . xg_client_ip(), 10, 60)) xg_error(429, 'rate_limited', 'too many directory writes from this address');
-    /* Same signed proof format as the publish; only the signer
-       matters here — the row deleted is the signer's own, so a
-       proof can never delete someone else's entry. Idempotent:
-       deleting an identity with no row is still ok. */
+    /* Mandatory discoverability (21 Dec 2026): unpublishing is
+       REJECTED, not ignored — answering ok while the row stays
+       searchable would let a client show "not findable" for a
+       profile anyone can still find. The signed proof is still
+       verified first (same format as publish, including the
+       shipped-native directory-remove content), so the 403 is
+       only ever handed to the identity owner and this route
+       cannot be used as an unauthenticated oracle. Removal is
+       account deletion (DELETE /auth/account deletes the row
+       for the bound pubkey) or the 180-day stale-row cron. */
     list($signer, $proofContent) = xg_directory_proof($body['proof'] ?? null);
     if (isset($proofContent['code']) && (!is_string($proofContent['code']) || preg_match('/^[0-9A-Z]{4}$/', $proofContent['code']) !== 1)) {
         xg_error(403, 'bad_proof', 'proof content does not match this write');
@@ -2886,59 +2980,107 @@ if ($method === 'DELETE' && $seg(0) === 'directory' && $seg(1) === null) {
     if (isset($proofContent['name']) && !is_string($proofContent['name'])) {
         xg_error(403, 'bad_proof', 'proof content does not match this write');
     }
-    if (!xg_table_exists('directory')) xg_error(503, 'directory_unavailable', 'directory storage is not available');
-    $pdo = xg_db();
-    try {
-        $st = $pdo->prepare('DELETE FROM directory WHERE pubkey = ?');
-        $st->execute(array($signer));
-        $deleted = (int)$st->rowCount();
-    } catch (PDOException $e) {
-        error_log('x-group api: directory delete failed: ' . $e->getMessage());
-        xg_error(500, 'store_failed', 'could not delete the directory entry');
-    }
-    xg_json(array('ok' => true, 'deleted' => $deleted));
+    xg_error(403, 'directory_mandatory', 'profiles are searchable by name, @username and code; there is no opt-out — delete the account to be removed');
 }
 
 /* ------------------------------------------------------------------ */
 /* People search — Instagram-style profile search for Home.
    GET /api/people/search?q=<name|@username|code>
 
-   Privacy model (the directory is opt-in): partial/name search
-   ONLY ever returns directory-listed people (they chose "let
-   people find me by my ID"), joined with their active @username
-   when they have one. The two exact identifiers stay findable
-   for everyone, exactly as before: an exact @username resolves
-   through the usernames table even when its owner is not
-   directory-listed, and an exact code resolves through the
-   directory row that listing created. No partial-username or
-   partial-code enumeration of unlisted people, ever.
+   Mandatory-discoverability model (21 Dec 2026, superseding
+   the opt-in directory): EVERY directory row and EVERY active
+   @username is searchable — by display name (contains), by
+   @username (prefix; exact first), and by exact 4-char code.
+   A username-only identity with no directory row yet (older
+   build that never published) is still found by @username,
+   with name/code/country null until it publishes. There is
+   no opt-out and no way to be unlisted while the identity
+   exists (see the directory block above).
+
+   Search-only, anti-enumeration by construction:
+   - This is the ONLY people endpoint. GET /people, /people/
+     list, /directory/list and friends answer the same 404 as
+     any unknown route (explicit guard below, so a future
+     staged module cannot accidentally add a list route);
+     GET /directory without an exact code is a 404 too.
+   - Minimum query XG_PEOPLE_SEARCH_MIN (3) characters after
+     trimming a leading '@'; shorter/longer-than-30 queries
+     answer an empty list, indistinguishable from no match.
+     Exact @username (>= 3) and exact code (4) still resolve.
+   - Codes match EXACTLY only — no code-prefix search, so the
+     4-char code space cannot be walked 3 chars at a time.
+   - @usernames match by prefix only (no substring harvest);
+     display names match by contains (surname search works).
+   - At most XG_PEOPLE_SEARCH_CAP (10) people per answer,
+     exact identifier first, then name-prefix, username-
+     prefix, name-contains; no pagination, no total count.
+   - Layered rate limits (all must pass): 30/min/IP overall,
+     200/hour/IP sustained, 10/min/IP for repeats of the same
+     normalized query, 20/min/IP per 2-char query prefix
+     (walking aaa/aab/aac... trips one bucket), and 12/min/IP
+     for minimum-length (broadest) queries. Query text enters
+     rate keys only as a SHA-256 hash (xg_rate_limit HMACs
+     keys again before storage), never raw.
 
    Returns {ok:true, people:[{pubkey,name,username,code,
    country}]} — public profile fields only, never updated_at,
-   prev_pubkey, held_until or anything account-shaped. At most
-   20 rows, exact identifier first, then name-prefix, then name.
-   Queries under 2 or over 30 characters answer an empty list.
-   LIKE wildcards in q are escaped (ESCAPE '!'), so % and _ are
-   literal. Rate limit 60/min/IP. Feature-detected tables: with
-   only one of directory/usernames imported, the half that can
-   answer does; with neither, 503 people_search_unavailable —
+   prev_pubkey, held_until or anything account-shaped. LIKE
+   wildcards in q are escaped (ESCAPE '!'), so % and _ are
+   literal. Feature-detected tables: with only one of
+   directory/usernames imported, the half that can answer
+   does; with neither, 503 people_search_unavailable —
    older servers 404 this route and the client degrades to
    local people + the exact-identifier endpoints.              */
 /* ------------------------------------------------------------------ */
+if ($seg(0) === 'people' && !($method === 'GET' && $seg(1) === 'search' && $seg(2) === null)) {
+    /* No list endpoint, ever — same indistinguishable 404. */
+    xg_error(404, 'not_found', 'unknown endpoint');
+}
+if ($seg(0) === 'directory' && $seg(1) !== null) {
+    xg_error(404, 'not_found', 'unknown endpoint');
+}
 if ($method === 'GET' && $seg(0) === 'people' && $seg(1) === 'search' && $seg(2) === null) {
-    if (!xg_rate_limit('people:search:ip:' . xg_client_ip(), 60, 60)) xg_error(429, 'rate_limited', 'too many people searches from this address');
+    $ip = xg_client_ip();
+    if (!xg_rate_limit('people:search:ip:' . $ip, 30, 60)) xg_error(429, 'rate_limited', 'too many people searches from this address');
     $qRaw = $_GET['q'] ?? null;
     $q = is_string($qRaw) ? trim((string)preg_replace('/\s+/u', ' ', $qRaw)) : '';
-    $qLen = function_exists('mb_strlen') ? mb_strlen($q, 'UTF-8') : strlen($q);
-    if ($qLen < 2 || $qLen > 30) xg_json(array('ok' => true, 'people' => array()));
+    $bare = ltrim($q, '@');
+    $bareLen = function_exists('mb_strlen') ? mb_strlen($bare, 'UTF-8') : strlen($bare);
+    if ($bareLen < XG_PEOPLE_SEARCH_MIN || $bareLen > XG_PEOPLE_SEARCH_MAX_Q) {
+        xg_json(array('ok' => true, 'people' => array()));
+    }
+    /* Anti-enumeration buckets keyed by IP + query pattern.
+       Normalization (lowercase, collapsed spaces, no leading
+       '@') means case/@ variants of one probe share a bucket. */
+    $norm = function_exists('mb_strtolower') ? mb_strtolower($bare, 'UTF-8') : strtolower($bare);
+    if (!xg_rate_limit('people:search:hour:' . $ip, 200, 3600)) xg_error(429, 'rate_limited', 'too many people searches from this address');
+    if (!xg_rate_limit('people:search:q:' . $ip . ':' . hash('sha256', $norm), 10, 60)) xg_error(429, 'rate_limited', 'too many people searches from this address');
+    $prefix2 = function_exists('mb_substr') ? mb_substr($norm, 0, 2, 'UTF-8') : substr($norm, 0, 2);
+    if (!xg_rate_limit('people:search:p2:' . $ip . ':' . hash('sha256', $prefix2), 20, 60)) xg_error(429, 'rate_limited', 'too many people searches from this address');
+    if ($bareLen === XG_PEOPLE_SEARCH_MIN
+        && !xg_rate_limit('people:search:min:' . $ip, 12, 60)) {
+        xg_error(429, 'rate_limited', 'too many people searches from this address');
+    }
     $hasDirectory = xg_table_exists('directory');
     $hasUsernames = xg_table_exists('usernames');
     if (!$hasDirectory && !$hasUsernames) xg_error(503, 'people_search_unavailable', 'people search is not available on this server yet');
     $pdo = xg_db();
-    $people = array();   /* pubkey -> public profile row */
-    $bare = ltrim($q, '@');
+    $people = array();   /* pubkey -> array(rank, person) */
+    $addPerson = function ($rank, $person) use (&$people) {
+        $pk = $person['pubkey'];
+        if (!isset($people[$pk]) || $rank < $people[$pk][0]) {
+            /* Keep the richer row on a tie (directory fields
+               beat a username-only row for the same person). */
+            if (isset($people[$pk]) && $rank === $people[$pk][0]
+                && $people[$pk][1]['code'] !== null && $person['code'] === null) {
+                return;
+            }
+            $people[$pk] = array($rank, $person);
+        }
+    };
     try {
-        /* Exact @username: always findable, listed or not. */
+        /* Exact @username: every active username, published or
+           not — mandatory discoverability. */
         if ($hasUsernames) {
             $u = xg_username_normalize($bare);
             if ($u !== null && xg_username_format_ok($u) && !xg_username_is_reserved($u)) {
@@ -2958,49 +3100,95 @@ if ($method === 'GET' && $seg(0) === 'people' && $seg(1) === 'search' && $seg(2)
                             $person['country'] = (string)($dir['country'] ?? '');
                         }
                     }
-                    $people[$person['pubkey']] = $person;
+                    $addPerson(0, $person);
                 }
             }
         }
-        /* Name / @username / code search over directory-listed
-           people only. */
+        $like = str_replace(array('!', '%', '_'), array('!!', '!%', '!_'), $q);
+        $likeBare = str_replace(array('!', '%', '_'), array('!!', '!%', '!_'), $bare);
+        $codeQ = strtoupper($bare);
+        if (preg_match('/^[0-9A-Z]{4}$/', $codeQ) !== 1) $codeQ = '';
+        /* Directory half: name contains, exact code, and the
+           joined @username by prefix — every published row. */
         if ($hasDirectory) {
-            $like = str_replace(array('!', '%', '_'), array('!!', '!%', '!_'), $q);
-            $likeBare = str_replace(array('!', '%', '_'), array('!!', '!%', '!_'), $bare);
-            $codeQ = strtoupper($bare);
-            if (preg_match('/^[0-9A-Z]{1,4}$/', $codeQ) !== 1) $codeQ = '';
             $usernameSelect = $hasUsernames ? 'u.username AS username' : 'NULL AS username';
             $usernameJoin = $hasUsernames
                 ? ' LEFT JOIN usernames u ON u.pubkey = d.pubkey AND u.held_until IS NULL' : '';
             $usernameWhere = $hasUsernames ? " OR u.username LIKE ? ESCAPE '!'" : '';
             $sql = 'SELECT d.code, d.pubkey, d.name, d.country, ' . $usernameSelect
                 . ' FROM directory d' . $usernameJoin
-                . " WHERE (d.name LIKE ? ESCAPE '!' OR d.code = ? OR d.code LIKE ? ESCAPE '!'" . $usernameWhere . ')'
-                . " ORDER BY (d.code = ?) DESC, (d.name LIKE ? ESCAPE '!') DESC, d.name ASC, d.code ASC LIMIT 20";
-            $params = array('%' . $like . '%', $codeQ, $codeQ === '' ? '' : $codeQ . '%');
-            if ($hasUsernames) $params[] = '%' . $likeBare . '%';
+                . " WHERE (d.name LIKE ? ESCAPE '!' OR d.code = ?" . $usernameWhere . ')'
+                . " ORDER BY (d.code = ?) DESC, (d.name LIKE ? ESCAPE '!') DESC, d.name ASC, d.code ASC LIMIT " . XG_PEOPLE_SEARCH_CAP;
+            $params = array('%' . $like . '%', $codeQ);
+            if ($hasUsernames) $params[] = $likeBare . '%';
             $params[] = $codeQ;
             $params[] = $like . '%';
             $st = $pdo->prepare($sql);
             $st->execute($params);
             foreach ($st->fetchAll() as $r) {
                 if (!xg_valid_pubkey($r['pubkey'] ?? '')) continue;
-                if (isset($people[$r['pubkey']])) continue;   /* exact match already first */
-                $people[$r['pubkey']] = array(
+                $uname = (isset($r['username']) && $r['username'] !== null && $r['username'] !== '')
+                    ? (string)$r['username'] : null;
+                $rank = 4;
+                if ($codeQ !== '' && (string)$r['code'] === $codeQ) $rank = 1;
+                elseif ($r['name'] !== '' && stripos((string)$r['name'], $q) === 0) $rank = 2;
+                elseif ($uname !== null && stripos($uname, $bare) === 0) $rank = 3;
+                $addPerson($rank, array(
                     'pubkey' => (string)$r['pubkey'],
                     'name' => ($r['name'] !== '') ? (string)$r['name'] : null,
-                    'username' => (isset($r['username']) && $r['username'] !== null && $r['username'] !== '')
-                        ? (string)$r['username'] : null,
+                    'username' => $uname,
                     'code' => (string)$r['code'],
                     'country' => (string)($r['country'] ?? ''),
-                );
-                if (count($people) >= 20) break;
+                ));
+            }
+        }
+        /* Username half: EVERY active @username by prefix,
+           including identities with no directory row yet
+           (name/code/country stay null until they publish —
+           publish is mandatory, so this is a legacy-build
+           bridge, not an opt-out). */
+        if ($hasUsernames) {
+            $dirSelect = $hasDirectory
+                ? 'd.code AS code, d.name AS name, d.country AS country'
+                : 'NULL AS code, NULL AS name, NULL AS country';
+            $dirJoin = $hasDirectory
+                ? ' LEFT JOIN directory d ON d.pubkey = u.pubkey' : '';
+            $sql = 'SELECT u.username, u.pubkey, ' . $dirSelect
+                . ' FROM usernames u' . $dirJoin
+                . " WHERE u.held_until IS NULL AND u.username LIKE ? ESCAPE '!'"
+                . ' ORDER BY u.username ASC LIMIT ' . XG_PEOPLE_SEARCH_CAP;
+            $st = $pdo->prepare($sql);
+            $st->execute(array($likeBare . '%'));
+            foreach ($st->fetchAll() as $r) {
+                if (!xg_valid_pubkey($r['pubkey'] ?? '')) continue;
+                $addPerson(3, array(
+                    'pubkey' => (string)$r['pubkey'],
+                    'name' => (isset($r['name']) && $r['name'] !== null && $r['name'] !== '')
+                        ? (string)$r['name'] : null,
+                    'username' => (string)$r['username'],
+                    'code' => (isset($r['code']) && $r['code'] !== null && $r['code'] !== '')
+                        ? (string)$r['code'] : null,
+                    'country' => (isset($r['country']) && $r['country'] !== null)
+                        ? (string)$r['country'] : '',
+                ));
             }
         }
     } catch (PDOException $e) {
         xg_error(503, 'people_search_unavailable', 'people search is not available on this server yet');
     }
-    xg_json(array('ok' => true, 'people' => array_values($people)));
+    $ranked = array_values($people);
+    usort($ranked, function ($a, $b) {
+        if ($a[0] !== $b[0]) return $a[0] < $b[0] ? -1 : 1;
+        $an = strtolower((string)($a[1]['name'] ?? $a[1]['username'] ?? ''));
+        $bn = strtolower((string)($b[1]['name'] ?? $b[1]['username'] ?? ''));
+        return strcmp($an, $bn);
+    });
+    $out = array();
+    foreach ($ranked as $entry) {
+        $out[] = $entry[1];
+        if (count($out) >= XG_PEOPLE_SEARCH_CAP) break;
+    }
+    xg_json(array('ok' => true, 'people' => $out));
 }
 
 /* ------------------------------------------------------------------ */

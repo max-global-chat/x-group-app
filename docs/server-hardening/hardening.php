@@ -77,10 +77,10 @@ function xg_route_authz($method, $seg0, $seg1) {
         'POST groups/meta' => 'proof',       /* + known-member check */
         'GET groups/meta' => 'public',
         'GET groups/logo' => 'public',
-        'POST directory' => 'proof',
-        'GET directory' => 'public',
-        'DELETE directory' => 'proof',
-        'GET people/search' => 'public',
+        'POST directory' => 'proof',        /* mandatory publish */
+        'GET directory' => 'public',        /* exact code only */
+        'DELETE directory' => 'proof',      /* proof verified, then 403 directory_mandatory: no opt-out */
+        'GET people/search' => 'public',    /* search-only, min 3 chars, cap 10, layered rate limits; no list route */
         'GET usernames/check' => 'public',
         'POST usernames/check' => 'public',
         'POST usernames/claim' => 'proof',
