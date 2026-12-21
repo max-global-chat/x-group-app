@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:path/path.dart' as p;
 import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
@@ -211,17 +213,12 @@ extension MediaStoreThumbs on MediaStore {
         return null;
       }
       if (!imageDimensionsSafe(bytes)) return null;
-      final decoded = img.decodeImage(bytes);
-      if (decoded == null) return null;
-      final oriented = img.bakeOrientation(decoded);
-      final thumb = oriented.width > 320
-          ? img.copyResize(
-              oriented,
-              width: 320,
-              interpolation: img.Interpolation.average,
-            )
-          : oriented;
-      await dest.writeAsBytes(img.encodeJpg(thumb, quality: 72), flush: true);
+      // Decode/resize/encode on a background isolate: thumbnails
+      // are generated when media lands, often mid-scroll, and the
+      // pure-Dart pipeline froze the UI for large photos.
+      final thumbBytes = await compute(_thumbnailJob, bytes);
+      if (thumbBytes == null) return null;
+      await dest.writeAsBytes(thumbBytes, flush: true);
       return dest;
     } catch (_) {
       return null;
@@ -264,4 +261,20 @@ extension MediaStoreThumbs on MediaStore {
       ),
     );
   }
+}
+
+/// Isolate entry point for [MediaStoreThumbs.thumbnailFor]:
+/// 320px JPEG bytes, or null when undecodable.
+Uint8List? _thumbnailJob(Uint8List bytes) {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) return null;
+  final oriented = img.bakeOrientation(decoded);
+  final thumb = oriented.width > 320
+      ? img.copyResize(
+          oriented,
+          width: 320,
+          interpolation: img.Interpolation.average,
+        )
+      : oriented;
+  return img.encodeJpg(thumb, quality: 72);
 }

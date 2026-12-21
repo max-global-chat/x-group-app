@@ -428,7 +428,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: 'Crop profile photo',
                 );
                 if (crop == null) return;
-                final compressed = AvatarCompressor.squareAvatar(
+                final compressed = await AvatarCompressor.squareAvatarAsync(
                   bytes,
                   maxBytes: ImageTargets.profile.maxBytes,
                   crop: crop,

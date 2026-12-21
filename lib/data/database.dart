@@ -26,7 +26,7 @@ class AppDatabase {
   /// locked content (captions and filenames included).
   static String safeSnippet(Message m) {
     if (m.deleted) return 'This message was deleted';
-    if (m.locked) return 'Locked message';
+    if (m.locked) return Message.pendingBody;
     if (m.viewOnce) return m.isImage ? 'View-once photo' : 'View-once video';
     if (m.expiresAt != null) return 'Disappearing message';
     return m.body;
@@ -391,7 +391,9 @@ class AppDatabase {
             newest.createdAt,
             safeSnippet(newest),
             newest.createdAt,
-            countUnread ? entry.value.length : 0,
+            // Unread/badge count readable messages only: a
+            // pending-decrypt row counts when it unlocks.
+            countUnread ? entry.value.where((m) => !m.locked).length : 0,
             entry.key,
           ],
         );
@@ -590,7 +592,9 @@ class AppDatabase {
           message.createdAt,
           safeSnippet(message),
           message.createdAt,
-          countUnread ? 1 : 0,
+          // Pending-decrypt rows never count unread/badge;
+          // unlockMessage counts them once readable.
+          countUnread && !message.locked ? 1 : 0,
           message.chatId,
         ],
       );
@@ -2012,10 +2016,15 @@ extension AppDatabaseE2ee on AppDatabase {
     return rows.map(Message.fromMap).toList();
   }
 
-  /// A locked placeholder decrypted: replace content in place,
+  /// A pending placeholder decrypted: replace content in place,
   /// clear the stored ciphertext, fix the chat preview if this
-  /// was the latest message.
-  Future<void> unlockMessage(Message message) async {
+  /// was the latest message. [countUnread] counts it now that
+  /// it is readable (pending rows never counted on filing);
+  /// the caller passes false when the chat is open on screen.
+  Future<void> unlockMessage(
+    Message message, {
+    bool countUnread = false,
+  }) async {
     await _db.transaction((txn) async {
       await txn.update(
         'messages',
@@ -2062,6 +2071,50 @@ extension AppDatabaseE2ee on AppDatabase {
       await txn.rawUpdate(
         'UPDATE chats SET last_message = ? WHERE id = ? AND last_at <= ?',
         [AppDatabase.safeSnippet(message), message.chatId, message.createdAt],
+      );
+      if (countUnread) {
+        await txn.rawUpdate(
+          'UPDATE chats SET unread = unread + 1 WHERE id = ?',
+          [message.chatId],
+        );
+      }
+    });
+  }
+
+  /// Drop a pending-decrypt placeholder because a readable copy
+  /// of the same message id arrived (sender re-encrypted after
+  /// a key/identity change, possibly into the corrected DM
+  /// room). Without this, id dedupe stranded the placeholder
+  /// forever and the readable copy could never file. The old
+  /// chat preview is recomputed from what remains.
+  Future<void> removeLockedPlaceholder(String messageId) async {
+    final existing = await messageById(messageId);
+    if (existing == null || !existing.locked) return;
+    await _db.transaction((txn) async {
+      await txn.delete(
+        'messages',
+        where: 'id = ? AND locked = 1',
+        whereArgs: [messageId],
+      );
+      final latest = await txn.query(
+        'messages',
+        where: 'chat_id = ?',
+        whereArgs: [existing.chatId],
+        orderBy: 'created_at DESC, id DESC',
+        limit: 1,
+      );
+      await txn.update(
+        'chats',
+        {
+          'last_message': latest.isEmpty
+              ? ''
+              : AppDatabase.safeSnippet(Message.fromMap(latest.first)),
+          'last_at': latest.isEmpty
+              ? 0
+              : (latest.first['created_at'] as int?) ?? 0,
+        },
+        where: 'id = ?',
+        whereArgs: [existing.chatId],
       );
     });
   }

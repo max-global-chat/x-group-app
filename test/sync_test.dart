@@ -330,7 +330,7 @@ void main() {
     await db.close();
   });
 
-  test('v2 envelope files locked placeholder + generic notify', () async {
+  test('v2 envelope files pending placeholder + neutral notify', () async {
     final server = FakeServer();
     final (db, identity, engine, notif, _) = await makePeer(server, 'Bala');
     const room = 'gc-abcdefghij';
@@ -360,9 +360,11 @@ void main() {
     await engine.pullRoom(room);
     final received = await db.messages(room);
     expect(received.single.locked, isTrue);
-    expect(received.single.body, contains('Locked'));
-    expect(await db.totalUnread(), 1);
-    expect(notif.shown.single.$3, 'New message');
+    expect(received.single.body, 'Receiving message…');
+    expect((await db.chat(room))!.lastMessage, 'Receiving message…');
+    // Pending rows never count unread/badge until readable.
+    expect(await db.totalUnread(), 0);
+    expect(notif.shown.single.$3, 'Receiving message…');
     expect(identity.publicKeyHex, isNot(senderPub));
     await db.close();
   });

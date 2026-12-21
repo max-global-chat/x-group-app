@@ -131,7 +131,12 @@ class Chat {
     username: m['username'] as String?,
     code: m['code'] as String?,
     peerPubkey: m['peer_pubkey'] as String?,
-    lastMessage: (m['last_message'] as String?) ?? '',
+    // Legacy pending-decrypt previews must never resurface:
+    // an undecryptable row reads as still arriving, everywhere.
+    lastMessage: switch ((m['last_message'] as String?) ?? '') {
+      '🔒 Locked message' || 'Locked message' => Message.pendingBody,
+      final v => v,
+    },
     lastAt: (m['last_at'] as int?) ?? 0,
     unread: (m['unread'] as int?) ?? 0,
     muted: ((m['muted'] as int?) ?? 0) == 1,
@@ -209,6 +214,12 @@ class Chat {
 }
 
 class Message {
+  /// Neutral label for an inbound envelope whose sender key has
+  /// not arrived yet. This is the ONLY wording any surface
+  /// (chat, home preview, search, notification) may show for a
+  /// pending-decrypt row while it auto-heals in the background.
+  static const pendingBody = 'Receiving message…';
+
   const Message({
     required this.id,
     required this.chatId,
@@ -418,7 +429,11 @@ class Message {
     id: m['id']! as String,
     chatId: m['chat_id']! as String,
     sender: m['sender']! as String,
-    body: m['body']! as String,
+    // Rows filed by older builds carry a locked label as body;
+    // normalize on read so no surface can ever show it again.
+    body: ((m['locked'] as int?) ?? 0) == 1
+        ? pendingBody
+        : m['body']! as String,
     createdAt: m['created_at']! as int,
     mine: ((m['mine'] as int?) ?? 1) == 1,
     status: MessageStatus.values.firstWhere(

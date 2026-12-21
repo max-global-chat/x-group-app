@@ -43,6 +43,7 @@ Future<SquareCrop?> showAvatarCrop(
                       Image.memory(
                         bytes,
                         fit: BoxFit.cover,
+                        cacheWidth: 780,
                         alignment: Alignment(
                           crop.left * 2 - 1,
                           crop.top * 2 - 1,

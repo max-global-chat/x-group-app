@@ -99,7 +99,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
-    widget.state.addListener(_load);
+    widget.state.addListener(_onStateChanged);
     _player.onChanged = () {
       if (mounted) setState(() {});
     };
@@ -152,7 +152,8 @@ class _ChatScreenState extends State<ChatScreen> {
     // Flush only unsaved text (fire-and-forget: dispose
     // cannot await, the DB write still lands).
     _saveDraftNow();
-    widget.state.removeListener(_load);
+    _loadDebounce?.cancel();
+    widget.state.removeListener(_onStateChanged);
     widget.state.closedChat(widget.chat.id);
     _recordTimer?.cancel();
     unawaited(_recorder.dispose());
@@ -164,7 +165,46 @@ class _ChatScreenState extends State<ChatScreen> {
 
   int get _pageSize => widget.state.lowRamMode ? 25 : 40;
 
-  Future<void> _load() async {
+  Timer? _loadDebounce;
+  Future<void>? _loadInFlight;
+  bool _loadDirty = false;
+
+  /// AppState notifies for ANY chat (presence/typing/transfer in
+  /// other chats included), and each notify used to run this
+  /// screen's full DB reload immediately — overlapping reloads
+  /// piled up during a sync burst and froze scrolling/typing.
+  /// Coalesce listener-driven reloads over a short window;
+  /// direct [_load] calls (send, attach, …) stay immediate.
+  void _onStateChanged() {
+    _loadDebounce ??= Timer(const Duration(milliseconds: 60), () {
+      _loadDebounce = null;
+      if (mounted) unawaited(_load());
+    });
+  }
+
+  /// Single-flight reload: concurrent callers share one run, with
+  /// at most one rerun if a caller arrived mid-flight (so a
+  /// write-then-load caller still sees its own write).
+  Future<void> _load() {
+    _loadDebounce?.cancel();
+    _loadDebounce = null;
+    if (_loadInFlight != null) {
+      _loadDirty = true;
+      return _loadInFlight!;
+    }
+    return _loadInFlight = () async {
+      try {
+        do {
+          _loadDirty = false;
+          await _loadOnce();
+        } while (_loadDirty && mounted);
+      } finally {
+        _loadInFlight = null;
+      }
+    }();
+  }
+
+  Future<void> _loadOnce() async {
     final nearBottom =
         !_scroll.hasClients ||
         _scroll.position.maxScrollExtent - _scroll.position.pixels < 320;
@@ -190,6 +230,10 @@ class _ChatScreenState extends State<ChatScreen> {
         final byTs = a.createdAt.compareTo(b.createdAt);
         return byTs != 0 ? byTs : a.id.compareTo(b.id);
       });
+    // Sequential queries on purpose: sqflite serializes on one
+    // connection lock, so parallel queries only queue on it.
+    // The perf win is the coalesced/single-flight _load above:
+    // this body no longer runs per presence/typing packet.
     final pending = await widget.state.pendingForChat(widget.chat.id);
     final translateChat = await widget.state.chatTranslateEnabled(
       widget.chat.id,
@@ -210,7 +254,9 @@ class _ChatScreenState extends State<ChatScreen> {
     var iAmAdmin = _iAmAdmin;
     if (widget.chat.kind == ChatKind.group) {
       try {
-        final data = await widget.state.groups.load(widget.chat.id);
+        // Header facts only — full groups.load() here cost ~9 DB
+        // queries on every reload for two numbers.
+        final data = await widget.state.groups.headerInfo(widget.chat.id);
         memberCount = data.memberCount;
         iAmAdmin = data.iAmAdmin;
       } catch (_) {}
@@ -1267,7 +1313,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (mime.startsWith('image/') && mime != 'image/gif') {
       final bytes = await file.readAsBytes();
       final target = widget.state.p6.uploadPhotoTarget;
-      final compressed = ImageCompressor.compress(
+      final compressed = await ImageCompressor.compressAsync(
         bytes,
         ImageTarget(
           maxDimension: target.maxDimension,
@@ -1519,6 +1565,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: Image.file(
                     File(message.mediaPath!),
                     fit: BoxFit.contain,
+                    cacheWidth: 1440,
                   ),
                 ),
                 if (message.body.isNotEmpty)

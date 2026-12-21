@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -7,6 +5,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../data/auth/auth_models.dart';
 import '../../data/auth/profile_photo.dart';
+import '../group/group_avatar.dart' show cachedDataUrlBytes;
 
 /// Shareable handle QR card (phase 5): photo or initials,
 /// display name, @handle, invite QR + link. Contains only the
@@ -41,7 +40,7 @@ class HandleCard extends StatelessWidget {
               radius: 36,
               backgroundImage: photo == null
                   ? null
-                  : MemoryImage(base64Decode(photo.split(',').last)),
+                  : MemoryImage(cachedDataUrlBytes(photo) ?? Uint8List(0)),
               child: photo == null
                   ? Text(
                       initialsFor(displayName: displayName, username: username),

@@ -923,7 +923,12 @@ class ApiClient {
     return ticket;
   }
 
-  /// Register an FCM device token for wake-up-only push
+  /// Register an FCM wake target for wake-up-only push.
+  /// [targetKind] is `fid` (Firebase Installation ID from
+  /// register()/onRegistered) or `token` (legacy registration
+  /// token from getToken()/onTokenRefresh) — the server stores
+  /// it and sends the wake with the matching HTTP v1 field.
+  /// Sending an FID as a token was the closed-app wake bug.
   /// (POST /api/push/register-device). Carries the room
   /// interest + a signed proof binding pubkey/token/interest —
   /// never message content. Wake payloads are data-only {room}.
@@ -939,6 +944,7 @@ class ApiClient {
     String? pubkey,
     Map<String, dynamic>? proof,
     String platform = 'android',
+    String targetKind = 'token',
   }) async {
     try {
       final body = await _json(
@@ -947,6 +953,7 @@ class ApiClient {
           headers: _headers,
           body: jsonEncode({
             'token': token,
+            'targetKind': targetKind,
             'deviceId': deviceId,
             'platform': platform,
             'rooms': rooms,
@@ -968,6 +975,9 @@ class ApiClient {
         fullRooms: body['fullRooms'] is List
             ? (body['fullRooms'] as List).whereType<String>().toList()
             : const [],
+        targetKind: body['targetKind'] is String
+            ? body['targetKind'] as String
+            : null,
       );
     } catch (e) {
       return PushRegistrationResult(ok: false, error: '$e');
@@ -1271,6 +1281,7 @@ class PushRegistrationResult {
     this.fcmConfigured = false,
     this.error,
     this.fullRooms = const [],
+    this.targetKind,
   });
   final bool ok;
   final int? rooms;
@@ -1279,4 +1290,8 @@ class PushRegistrationResult {
   final bool fcmConfigured;
   final String? error;
   final List<String> fullRooms;
+
+  /// Kind the server stored (`fid`/`token`); null from an old
+  /// server that does not echo it.
+  final String? targetKind;
 }

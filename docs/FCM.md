@@ -33,10 +33,23 @@ closed-app phone proof); diagnostics + `/api/health`
   mentions/@all/admins by default (Settings toggle; unknown
   member count fails open to alerting).
 - Registration carries a signed proof binding device pubkey +
-  token + room interest (same model as Web Push subscribe), so
+  target + room interest (same model as Web Push subscribe), so
   first-contact DMs wake the right phone and nobody can claim
-  someone else's pubkey. Muted rooms never wake. Dead tokens are
+  someone else's pubkey. Muted rooms never wake. Dead targets are
   deleted on FCM UNREGISTERED.
+- **Target kinds (21 Dec 2026 root cause):** firebase_messaging
+  17 `register()`/`onRegistered` deliver a Firebase Installation
+  ID (FID); `getToken()`/`onTokenRefresh` deliver a legacy
+  registration token. They are different HTTP v1 targets
+  (`message.fid` vs `message.token`). The client now tags every
+  identifier (`targetKind: fid|token`, legacy token preferred
+  when both arrive), the server stores `fcm_devices.target_kind`
+  and echoes it, and the wake payload uses the matching field.
+  Before this, the FID race could unregister the real token and
+  leave only an FID row sent as `message.token` — diagnostics
+  said "token yes, registered yes" while no closed-app wake
+  arrived. Old-client rows heal: undeclared/mislabelled FIDs are
+  inferred by shape at registration and at send time.
 
 ## Owner steps
 1. console.firebase.google.com → Add project (free Spark plan,
@@ -67,9 +80,16 @@ closed-app phone proof); diagnostics + `/api/health`
 
 ## Code map
 - `lib/data/fcm_service.dart` — init (fails soft without config),
-  `register()` + `getToken()` every open, signed-proof
-  registration refresh on room/identity changes (serialized,
-  deduped, proof result surfaced in diagnostics), wake dedupe.
+  `register()` (FID) + `getToken()` (legacy token) every open,
+  typed-target registration refresh on room/identity changes
+  (serialized, deduped; explicit `register()` — permission flow,
+  diagnostics refresh, identity restore — forces a server
+  registration so a wiped/dead-deleted server row heals), wake
+  dedupe. Diagnostics lines are exact: `FCM target on this
+  phone: yes (fid|token)`, `Server target kind: fid|token`
+  (or `unknown — old server, update pending`), and the wake
+  outcome `permission-denied` when Android notification
+  permission is off (filing still happens; nothing can alert).
 - `lib/data/wake_service.dart` — the closed-app wake itself:
   pull/decrypt/alert via SyncEngine, muted/preview/badge,
   generic fallback only on pull failure, last-wake result
@@ -154,8 +174,10 @@ register-device 503):
    stop: service-account file/key missing — do not ship the
    native build claiming closed-app push.
 5. Verify registration from the app: Settings → Notification
-   diagnostics → Refresh shows token yes, registered yes,
-   proof stored yes, server-confirmed room count > 0.
+   diagnostics → Refresh shows `FCM target on this phone: yes
+   (token)` (or `(fid)`), `Server target kind:` matching it,
+   registered yes, proof stored yes, server-confirmed room
+   count > 0. Refresh forces a fresh server registration.
 6. Closed-app phone proof (DM + group, preview + badge +
    tap-to-chat, battery Unrestricted) before any client
    update claims notifications work.

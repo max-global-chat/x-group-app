@@ -1772,9 +1772,17 @@ if ($method === 'POST' && $seg(0) === 'push' && $seg(1) === 'subscribe') {
 
 /* ------------------------------------------------------------------ */
 /* POST /api/push/register-device — native (FCM) wake-up push.
-   Body: {"token": "...", "deviceId": "...?", "platform":
-   "android"|"ios", "rooms": [...], "muted": [...],
+   Body: {"token": "...", "targetKind": "fid"|"token"?,
+   "deviceId": "...?", "platform": "android"|"ios",
+   "rooms": [...], "muted": [...],
    "pub": "<device Nostr pubkey hex>?", "proof": {...}?}
+   "token" is the wake target identifier; targetKind says
+   whether it is a Firebase Installation ID (client
+   register()/onRegistered) or a legacy registration token
+   (getToken()/onTokenRefresh). The wake is sent with the
+   matching HTTP v1 field — an FID sent as message.token
+   never wakes the phone. Absent targetKind (old clients)
+   is inferred by shape in xg_fcm_target_kind.
    Wake payload is DATA-ONLY {room, kind:"wake"} — no message
    text, sender or preview ever reaches Google; the phone pulls
    ciphertext, decrypts on-device and notifies locally.
@@ -1797,6 +1805,13 @@ if ($method === 'POST' && $seg(0) === 'push' && $seg(1) === 'register-device') {
     if (!xg_rate_limit('fcmreg:token:' . hash('sha256', $token), 30, 60)) xg_error(429, 'rate_limited', 'too many registrations for this device');
     $platform = $body['platform'] ?? 'android';
     if ($platform !== 'android' && $platform !== 'ios') xg_error(400, 'bad_platform', 'platform must be android or ios');
+    $targetKindRaw = $body['targetKind'] ?? null;
+    if ($targetKindRaw !== null && $targetKindRaw !== 'fid' && $targetKindRaw !== 'token') {
+        xg_error(400, 'bad_token', 'targetKind must be fid or token');
+    }
+    $targetKind = function_exists('xg_fcm_target_kind')
+        ? xg_fcm_target_kind($token, $targetKindRaw) : 'token';
+    if ($targetKind === null) xg_error(400, 'bad_token', 'push target kind does not match the target');
     $deviceId = (isset($body['deviceId']) && is_string($body['deviceId']) && preg_match('/^[A-Za-z0-9._-]{1,128}$/', $body['deviceId']) === 1) ? $body['deviceId'] : null;
     /* Raw interest exactly as submitted: the signed proof binds
        THIS list. Verifying against the filtered list below
@@ -1836,7 +1851,7 @@ if ($method === 'POST' && $seg(0) === 'push' && $seg(1) === 'register-device') {
         $pub = xg_fcm_register_proof($body, $token, $rawRooms, $rawMuted, $platform, $deviceId);
     }
     $pdo = xg_db();
-    $regResult = xg_fcm_register($pdo, $token, $deviceId, $platform, $rooms, $muted, $pub);
+    $regResult = xg_fcm_register($pdo, $token, $deviceId, $platform, $rooms, $muted, $pub, $targetKind);
     $regResult['time'] = time();
     $regResult['serverTime'] = time();
     xg_json($regResult);

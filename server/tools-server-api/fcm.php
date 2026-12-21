@@ -9,7 +9,18 @@
  * on-device, and posts the local notification itself.
  *
  * Registration (POST /api/push/register-device in api.php):
- * {token, deviceId, platform, rooms[], muted[], pub?, proof?}.
+ * {token, targetKind, deviceId, platform, rooms[], muted[],
+ * pub?, proof?}. TARGET KINDS: `token` in the body is the wake
+ * target identifier, and targetKind says what it IS — `fid`
+ * (Firebase Installation ID, from the client's register()/
+ * onRegistered) or `token` (legacy registration token, from
+ * getToken()/onTokenRefresh). The wake payload must use the
+ * matching HTTP v1 field (message.fid vs message.token);
+ * sending an FID as message.token was the closed-app wake
+ * bug (diagnostics said registered, FCM rejected the wake,
+ * the row was then deleted as dead). Old clients that send
+ * no targetKind are inferred by shape (see
+ * xg_fcm_target_kind) so their FID rows heal on deploy.
  * The pubkey is stored ONLY with a valid signed proof (same
  * model as Web Push subscribe): kind-1 event, tag c=fcmreg,
  * fresh within 5 minutes, content binds pub + sha256(token) +
@@ -93,6 +104,7 @@ function xg_fcm_ensure_tables($pdo) {
         $pdo->exec("CREATE TABLE IF NOT EXISTS fcm_devices (
             token_hash CHAR(64) NOT NULL,
             token TEXT NOT NULL,
+            target_kind VARCHAR(8) NOT NULL DEFAULT 'token',
             device_id VARCHAR(128) NULL,
             pubkey CHAR(64) NULL,
             platform VARCHAR(16) NOT NULL DEFAULT 'android',
@@ -123,6 +135,23 @@ function xg_fcm_ensure_tables($pdo) {
             PRIMARY KEY (token_hash, room),
             KEY idx_due (next_attempt_at)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        /* Existing installs predate target_kind: add it once.
+           Rows already stored keep the 'token' default; an
+           FID-shaped value among them is still sent as fid
+           (xg_fcm_wake_payload infers), and the next client
+           registration rewrites the kind explicitly. */
+        try {
+            $col = $pdo->query("SELECT COUNT(*) AS c FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'fcm_devices'
+                  AND COLUMN_NAME = 'target_kind'");
+            $row = $col ? $col->fetch() : null;
+            if (!$row || (int)$row['c'] === 0) {
+                $pdo->exec("ALTER TABLE fcm_devices
+                    ADD COLUMN target_kind VARCHAR(8) NOT NULL DEFAULT 'token'");
+            }
+        } catch (Throwable $e) {
+            error_log('x-group api: fcm target_kind ensure failed: ' . $e->getMessage());
+        }
         $done = true;
         return true;
     } catch (Throwable $e) {
@@ -179,9 +208,39 @@ function xg_fcm_register_proof($body, $token, $rooms, $muted, $platform, $device
     return $proof['pubkey'];
 }
 
+/* Resolve the wake target kind for one identifier. A declared
+   kind ('fid'/'token' from a current client) wins. Undeclared
+   (old client): a legacy registration token is long and
+   carries a ':' separator; an FID is short base64url with no
+   colon. Shape inference exists ONLY to heal old-client rows
+   — current clients always declare. Returns null for a
+   declared kind that does not match the value's shape at all
+   (caller 400s instead of storing a target that cannot wake). */
+function xg_fcm_target_kind($value, $declared = null) {
+    if (!is_string($value) || $value === '') return null;
+    $looksFid = preg_match('/^[A-Za-z0-9_-]{16,64}$/', $value) === 1;
+    $looksToken = strlen($value) >= 100 && strpos($value, ':') !== false;
+    if ($declared === 'fid') return $looksFid ? 'fid' : null;
+    if ($declared === 'token') {
+        /* Old clients registered FIDs with no kind at all, and
+           a transitional client may declare 'token' for what
+           onRegistered gave it: trust the shape over the label
+           when they disagree, or the row can never wake. */
+        if ($looksFid && !$looksToken) return 'fid';
+        return 'token';
+    }
+    if ($declared !== null && $declared !== '') return null;
+    if ($looksFid && !$looksToken) return 'fid';
+    return 'token';
+}
+
 /* Upsert one device + its authoritative room interest.
-   Returns array(ok, rooms, proofVerified, pubStored). */
-function xg_fcm_register($pdo, $token, $deviceId, $platform, $rooms, $muted, $pub) {
+   Returns array(ok, rooms, proofVerified, pubStored, targetKind). */
+function xg_fcm_register($pdo, $token, $deviceId, $platform, $rooms, $muted, $pub, $targetKind = 'token') {
+    $targetKind = xg_fcm_target_kind($token, $targetKind);
+    if ($targetKind === null) {
+        xg_error(400, 'bad_token', 'push target kind does not match the target');
+    }
     if (!xg_fcm_ensure_tables($pdo)) {
         xg_error(503, 'fcm_unavailable', 'push registration storage is unavailable');
     }
@@ -202,13 +261,14 @@ function xg_fcm_register($pdo, $token, $deviceId, $platform, $rooms, $muted, $pu
     try {
         /* Preserve identity linkage: an unsigned re-register
            (null pubkey/device) must not wipe a signed one. */
-        $st = $pdo->prepare('INSERT INTO fcm_devices (token_hash, token, device_id, pubkey, platform)
-            VALUES (?, ?, ?, ?, ?)
+        $st = $pdo->prepare('INSERT INTO fcm_devices (token_hash, token, target_kind, device_id, pubkey, platform)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE token = VALUES(token),
+                target_kind = VALUES(target_kind),
                 device_id = COALESCE(VALUES(device_id), device_id),
                 pubkey = COALESCE(VALUES(pubkey), pubkey),
                 platform = VALUES(platform), updated_at = NOW()');
-        $st->execute(array($hash, $token, $deviceId, $pub, $platform));
+        $st->execute(array($hash, $token, $targetKind, $deviceId, $pub, $platform));
         /* Token rotation hygiene: a PROOF-verified registration
            (pubkey present only then) for the same device retires
            that device's older tokens, so a rotated token does
@@ -251,6 +311,7 @@ function xg_fcm_register($pdo, $token, $deviceId, $platform, $rooms, $muted, $pu
         'proofVerified' => $pub !== null,
         'pubStored' => $pub !== null,
         'fcmConfigured' => xg_fcm_configured(),
+        'targetKind' => $targetKind,
     );
 }
 
@@ -277,14 +338,14 @@ function xg_fcm_recipients($pdo, $room, $senderPubkey, $senderDeviceId) {
         $halves = explode('-', substr($room, 3));
         $senderHalf = substr($senderPubkey, 0, 24);
         $rcptHalf = ($halves[0] === $senderHalf) ? $halves[1] : $halves[0];
-        $st = $pdo->prepare('SELECT d.token_hash, d.token, d.device_id, d.pubkey
+        $st = $pdo->prepare('SELECT d.token_hash, d.token, d.target_kind, d.device_id, d.pubkey
             FROM fcm_devices d
             WHERE (EXISTS (SELECT 1 FROM fcm_device_rooms r WHERE r.token_hash = d.token_hash AND r.room = ?)
                    OR LEFT(d.pubkey, 24) = ?)
               AND NOT EXISTS (SELECT 1 FROM fcm_device_rooms m WHERE m.token_hash = d.token_hash AND m.room = ?)');
         $st->execute(array($room, $rcptHalf, '!' . $room));
     } else {
-        $st = $pdo->prepare('SELECT d.token_hash, d.token, d.device_id, d.pubkey
+        $st = $pdo->prepare('SELECT d.token_hash, d.token, d.target_kind, d.device_id, d.pubkey
             FROM fcm_devices d
             JOIN fcm_device_rooms r ON r.token_hash = d.token_hash AND r.room = ?
             WHERE NOT EXISTS (SELECT 1 FROM fcm_device_rooms m WHERE m.token_hash = d.token_hash AND m.room = ?)');
@@ -396,6 +457,9 @@ function xg_fcm_error_class($code, $resBody) {
         || $errStatus === 'SENDER_ID_MISMATCH'
         || stripos($message, 'registration token is not a valid') !== false
         || stripos($message, 'invalid registration token') !== false
+        || stripos($message, 'installation id is not registered') !== false
+        || stripos($message, 'not a valid firebase installation id') !== false
+        || $errStatus === 'INSTALLATION_ID_NOT_REGISTERED'
         || stripos($message, 'sender id mismatch') !== false) {
         return 'dead';
     }
@@ -407,29 +471,42 @@ function xg_fcm_error_class($code, $resBody) {
     return 'permanent';
 }
 
+/* One wake payload for one device row. The target field is
+   the row's stored kind (fid/token); a pre-target_kind row
+   whose value is FID-shaped is sent as fid (inference heals
+   rows registered by old clients). Data-only — no content. */
+function xg_fcm_wake_payload($row) {
+    $kind = xg_fcm_target_kind(
+        (string)($row['token'] ?? ''),
+        isset($row['target_kind']) ? (string)$row['target_kind'] : null
+    );
+    if ($kind === null) $kind = 'token';
+    return array(
+        'message' => array(
+            $kind => $row['token'],
+            'data' => array(
+                'room' => $row['room'],
+                'kind' => 'wake',
+                'mid' => (string)($row['message_id'] ?? ''),
+                'ts' => (string)time(),
+            ),
+            'android' => array(
+                'priority' => 'HIGH',
+                'ttl' => '604800s',
+                'collapse_key' => substr(hash('sha256', $row['room']), 0, 32),
+            ),
+        ),
+    );
+}
+
 /* Send one parallel chunk (<=50) of wake rows. Each row:
-   token, token_hash, room, message_id. Returns per-row class
-   in row order. Data-only payload — no content ever. */
+   token, target_kind, token_hash, room, message_id. Returns
+   per-row class in row order. Data-only payload. */
 function xg_fcm_send_chunk($url, $accessToken, $rows) {
     $multi = curl_multi_init();
     $handles = array();
     foreach ($rows as $i => $row) {
-        $payload = json_encode(array(
-            'message' => array(
-                'token' => $row['token'],
-                'data' => array(
-                    'room' => $row['room'],
-                    'kind' => 'wake',
-                    'mid' => (string)($row['message_id'] ?? ''),
-                    'ts' => (string)time(),
-                ),
-                'android' => array(
-                    'priority' => 'HIGH',
-                    'ttl' => '604800s',
-                    'collapse_key' => substr(hash('sha256', $row['room']), 0, 32),
-                ),
-            ),
-        ));
+        $payload = json_encode(xg_fcm_wake_payload($row));
         $ch = curl_init($url);
         curl_setopt_array($ch, array(
             CURLOPT_POST => true,
@@ -627,7 +704,7 @@ function xg_fcm_drain_queue($pdo, $limit = 500, $deadlineTs = null) {
                       < DATE_SUB(NOW(), INTERVAL 180 DAY) LIMIT 1000');
         } catch (Throwable $e) { /* cosmetic */ }
         $st = $pdo->prepare('SELECT q.token_hash, q.room, q.message_id,
-                q.attempts, d.token, d.pubkey, d.device_id
+                q.attempts, d.token, d.target_kind, d.pubkey, d.device_id
             FROM fcm_wake_queue q
             JOIN fcm_devices d ON d.token_hash = q.token_hash
             WHERE q.next_attempt_at <= NOW()

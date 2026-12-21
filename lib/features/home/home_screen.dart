@@ -230,6 +230,12 @@ class _HomeScreenState extends State<HomeScreen> {
     // One chat row, shared by the fixed/variable-extent slivers.
     Widget chatTile(BuildContext context, int i) {
       final chat = chats[i];
+      // Presence scans the room's online map; compute once per row
+      // (was 2-3x per row per rebuild).
+      final online = state.chatOnline(chat);
+      final onlineCount = chat.kind == ChatKind.group
+          ? state.presenceBadge(chat).online
+          : 0;
       return Semantics(
         button: true,
         excludeSemantics: true,
@@ -260,7 +266,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: const Icon(Icons.bookmark),
                     )
                   : GroupAvatar(name: chat.title, logo: chat.logo, radius: 26),
-              if (state.chatOnline(chat))
+              if (online)
                 Positioned(
                   right: 0,
                   bottom: 0,
@@ -294,11 +300,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
-              if (chat.kind == ChatKind.group &&
-                  state.presenceBadge(chat).online > 0) ...[
+              if (chat.kind == ChatKind.group && onlineCount > 0) ...[
                 const SizedBox(width: 6),
                 Text(
-                  strings.onlineCount(state.presenceBadge(chat).online),
+                  strings.onlineCount(onlineCount),
                   style: Theme.of(
                     context,
                   ).textTheme.bodySmall?.copyWith(color: XColors.buttonGreen),
@@ -324,7 +329,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           : strings.directMessage,
                     ChatKind.saved => strings.savedNotes,
                   }
-                : state.chatOnline(chat) && chat.kind == ChatKind.dm
+                : online && chat.kind == ChatKind.dm
                 ? '${strings.online} · ${chat.lastMessage}'
                 : chat.lastMessage,
             maxLines: 1,

@@ -1146,9 +1146,18 @@ class SignalCrypto implements CryptoService {
       final event = await _signedChannelEvent(room, 'keyreq', object);
       // Also re-publish my bundle: the sender may not hold it, and
       // without it they cannot encrypt a distribution to me.
+      // Bundle first, keyreq second, so the answer can be
+      // encrypted to a bundle the sender just recorded.
       await _publishBundle(room);
-      return await publish(room, 'keyreq', event.toJson());
+      final ok = await publish(room, 'keyreq', event.toJson());
+      // A publish that never left this phone must not debounce
+      // the heal retry: transports racing at first contact
+      // otherwise strand the ask for the full debounce window
+      // on every failed attempt.
+      if (!ok) _lastKeyReqAt.remove(key);
+      return ok;
     } catch (_) {
+      _lastKeyReqAt.remove(key);
       return false;
     }
   }
@@ -1219,7 +1228,14 @@ class SignalCrypto implements CryptoService {
         whereArgs: [room, dist],
       );
       if (rows.isEmpty || rows.first['bytes'] == null) {
-        return 'unknown-dist'; // not this room's key: no answer
+        // Asked dist is gone from the archive (rotated out /
+        // evicted): answering nothing strands the requester
+        // re-asking the same dead dist forever. The requester
+        // is already proven plausible for THIS room, so send
+        // the current distribution — it unlocks everything
+        // under the live key and nothing wider.
+        await _sendDistributionTo(room, from, force: true);
+        return 'answered-current';
       }
       await _sendDistributionBytesTo(
         room,

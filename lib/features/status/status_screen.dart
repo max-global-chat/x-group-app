@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -236,7 +237,10 @@ class StatusScreen extends StatelessWidget {
         );
         if (picked == null) return;
         final bytes = await picked.readAsBytes();
-        final compressed = ImageCompressor.compress(bytes, ImageTargets.media);
+        final compressed = await ImageCompressor.compressAsync(
+          bytes,
+          ImageTargets.media,
+        );
         if (compressed == null) {
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -667,8 +671,9 @@ class _StatusComposerState extends State<_StatusComposer> {
               child: Center(
                 child: isPhoto
                     ? Image.memory(
-                        base64Decode(widget.mediaData!.split(',').last),
+                        cachedDataUrlBytes(widget.mediaData!) ?? Uint8List(0),
                         fit: BoxFit.contain,
+                        cacheWidth: 1080,
                       )
                     : isVideo
                     ? Column(
@@ -1186,11 +1191,16 @@ class _StatusViewerScreenState extends State<StatusViewerScreen> {
     if (status.isImage) {
       return Center(
         child: status.mediaPath != null && File(status.mediaPath!).existsSync()
-            ? Image.file(File(status.mediaPath!), fit: BoxFit.contain)
+            ? Image.file(
+                File(status.mediaPath!),
+                fit: BoxFit.contain,
+                cacheWidth: 1080,
+              )
             : status.mediaData != null
             ? Image.memory(
-                base64Decode(status.mediaData!.split(',').last),
+                cachedDataUrlBytes(status.mediaData!) ?? Uint8List(0),
                 fit: BoxFit.contain,
+                cacheWidth: 1080,
               )
             : const Icon(Icons.broken_image, color: Colors.white54, size: 64),
       );

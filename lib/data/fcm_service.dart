@@ -90,6 +90,20 @@ Future<void> fcmBackgroundHandler(RemoteMessage message) async {
 /// with a fake (19 Dec: token silently stayed null on the user's
 /// phone — register() alone never delivered a token and any
 /// failure was swallowed).
+///
+/// TARGET KINDS (21 Dec root cause): firebase_messaging 17's
+/// register()/onRegistered deliver a Firebase Installation ID
+/// (FID), NOT an FCM registration token; getToken()/
+/// onTokenRefresh deliver the legacy token. The two are
+/// different FCM HTTP v1 targets (`message.fid` vs
+/// `message.token`). Treating the FID as a token — and, on the
+/// race where onRegistered landed after getToken, unregistering
+/// the real token and leaving only the FID row server-side —
+/// left diagnostics saying "token yes, registered yes" while
+/// every closed-app wake was sent to a target FCM rejected
+/// (then classified dead and deleted). Every identifier now
+/// carries its kind end-to-end: gateway stream -> registration
+/// body `targetKind` -> server column -> send payload field.
 abstract class MessagingGateway {
   Future<void> initialize();
   void onBackground();
@@ -98,7 +112,11 @@ abstract class MessagingGateway {
   Future<void> requestPermission();
   Future<void> register();
   Future<String?> getToken();
+
+  /// Firebase Installation IDs (target kind `fid`), never tokens.
   Stream<String> get onRegistered;
+
+  /// Legacy FCM registration tokens (target kind `token`).
   Stream<String> get onTokenRefresh;
   Stream<WakeEvent> get onWakeRoom;
   Future<WakeEvent?> initialWake();
@@ -127,6 +145,8 @@ class _FirebaseGateway implements MessagingGateway {
   // getToken is deprecated in favour of register/onRegistered,
   // but onRegistered does not replay an existing registration,
   // so getToken is the reliable every-open fetch (fallback).
+  // Its value is a legacy token (kind `token`); onRegistered's
+  // value is an FID (kind `fid`). Never mix the two.
   // ignore: deprecated_member_use
   Future<String?> getToken() => _m.getToken();
   @override
@@ -191,7 +211,17 @@ class FcmPushService implements PushService {
   final String Function()? pubkey;
 
   bool _configured = false;
+
+  /// Current FCM target identifier (FID or legacy token — see
+  /// [targetKind]). Named `token` for the existing callers;
+  /// never assume it is a registration token.
   String? token;
+
+  /// Kind of [token]: `fid` (onRegistered) or `token`
+  /// (getToken/onTokenRefresh). Sent to the server as
+  /// `targetKind` so the wake payload uses the matching
+  /// HTTP v1 field. Null until the first identifier arrives.
+  String? targetKind;
   String? _registeredKey;
   Timer? _retryTimer;
   int _retryAttempt = 0;
@@ -210,6 +240,12 @@ class FcmPushService implements PushService {
   bool? proofVerified;
   bool? pubStored;
   bool? serverFcmConfigured;
+
+  /// Target kind the SERVER confirmed it stored (`fid`/`token`).
+  /// Null = old server that does not echo it (it will send the
+  /// identifier as `message.token` — an FID row then cannot
+  /// wake; diagnostics say so instead of a bare "registered").
+  String? serverTargetKind;
 
   /// Server-confirmed room count (what the server stored, after
   /// its own filtering/cap) — diagnostics show this, never the
@@ -265,7 +301,10 @@ class FcmPushService implements PushService {
               '${at.minute.toString().padLeft(2, '0')}';
     return [
       'Firebase configured: ${yn(configured)}',
-      'FCM token on this phone: ${yn(tokenPresent)}',
+      'FCM target on this phone: ${yn(tokenPresent)}'
+          '${tokenPresent ? ' (${targetKind ?? 'unknown kind'})' : ''}',
+      'Server target kind: '
+          '${serverTargetKind ?? 'unknown — old server, update pending'}',
       if (lastTokenError != null) 'Token error: $lastTokenError',
       'Push supported: ${supported ?? 'unknown'}, '
           'permission: ${authorizationStatus ?? 'unknown'}, '
@@ -333,8 +372,17 @@ class FcmPushService implements PushService {
     }
     if (!_listenersAttached) {
       _listenersAttached = true;
-      gateway.onRegistered.listen(_acceptToken, onError: _tokenStreamError);
-      gateway.onTokenRefresh.listen(_acceptToken, onError: _tokenStreamError);
+      // onRegistered = FID (kind fid), onTokenRefresh = legacy
+      // token (kind token). Conflating them was the closed-app
+      // wake root cause — see MessagingGateway doc.
+      gateway.onRegistered.listen(
+        (fid) => _acceptToken(fid, kind: 'fid'),
+        onError: _tokenStreamError,
+      );
+      gateway.onTokenRefresh.listen(
+        (tok) => _acceptToken(tok, kind: 'token'),
+        onError: _tokenStreamError,
+      );
       gateway.onWakeRoom.listen((wake) => unawaited(_deliverWake(wake)));
       unawaited(
         gateway
@@ -369,10 +417,18 @@ class FcmPushService implements PushService {
     _scheduleRetry();
   }
 
-  void _acceptToken(String fresh) {
+  void _acceptToken(String fresh, {required String kind}) {
     if (fresh.isEmpty) return;
+    // Deterministic target preference: a legacy token works on
+    // old and new servers alike, so once one is accepted an FID
+    // arriving later (the register() callback races getToken)
+    // must not replace it — that race is exactly what left the
+    // FID as the only server row, sent as message.token. An FID
+    // is accepted only while no token is held (getToken gone /
+    // failing), and a token always replaces an FID.
+    if (kind == 'fid' && targetKind == 'token' && tokenPresent) return;
     final old = token;
-    if (fresh != token) {
+    if (fresh != token || kind != targetKind) {
       _registeredKey = null;
       // Rotation: every server-confirmed fact belonged to the
       // OLD token. Clear it — a stale lastRegistrationOk=true
@@ -385,6 +441,7 @@ class FcmPushService implements PushService {
       proofVerified = null;
       pubStored = null;
       serverFcmConfigured = null;
+      serverTargetKind = null;
       serverRooms = null;
       serverFullRooms = 0;
       registeredRooms = const [];
@@ -400,6 +457,7 @@ class FcmPushService implements PushService {
       }
     }
     token = fresh;
+    targetKind = kind;
     lastTokenError = null;
     unawaited(refreshRegistration());
   }
@@ -444,18 +502,31 @@ class FcmPushService implements PushService {
     try {
       final fetched = await gateway.getToken().timeout(tokenTimeout);
       if (fetched != null && fetched.isNotEmpty) {
-        _acceptToken(fetched);
+        _acceptToken(fetched, kind: 'token');
         return;
       }
-      lastTokenError ??=
-          'getToken returned null (supported=$supported, '
-          'permission=$authorizationStatus; check Google Play services)';
+      // An FID target from register()/onRegistered is a valid
+      // wake target on its own — no error to report then.
+      if (!tokenPresent) {
+        lastTokenError ??=
+            'getToken returned null (supported=$supported, '
+            'permission=$authorizationStatus; check Google Play services)';
+      }
     } catch (e) {
-      lastTokenError = 'getToken ${describeError(e)}';
+      if (!tokenPresent) {
+        lastTokenError = 'getToken ${describeError(e)}';
+      }
     }
     if (!tokenPresent) _scheduleRetry();
   }
 
+  /// Explicit (re-)registration: permission flow, diagnostics
+  /// refresh, identity restore. FORCES a server registration
+  /// even when token/rooms are unchanged — the dedupe key only
+  /// proves THIS process registered once, not that the server
+  /// row still exists (server fresh-start wipe and dead-target
+  /// cleanup both delete it; a deduped no-op then left
+  /// diagnostics saying "registered: yes" with no row to wake).
   @override
   Future<void> register() async {
     if (!_configured) {
@@ -463,7 +534,7 @@ class FcmPushService implements PushService {
     } else {
       await fetchToken();
     }
-    await refreshRegistration();
+    await refreshRegistration(force: true);
   }
 
   /// (Re-)register token + room interest with the server.
@@ -493,13 +564,15 @@ class FcmPushService implements PushService {
   /// (responses arriving out of order). Calls chain; each run
   /// re-reads the CURRENT interest.
   Future<void> _refreshChain = Future.value();
-  Future<void> refreshRegistration() {
-    final run = _refreshChain.then((_) => _refreshRegistrationNow());
+  Future<void> refreshRegistration({bool force = false}) {
+    final run = _refreshChain.then(
+      (_) => _refreshRegistrationNow(force: force),
+    );
     _refreshChain = run.catchError((_) {});
     return run;
   }
 
-  Future<void> _refreshRegistrationNow() async {
+  Future<void> _refreshRegistrationNow({bool force = false}) async {
     final current = token;
     if (!_configured || current == null || current.isEmpty) {
       if (_configured) _scheduleRetry();
@@ -521,10 +594,11 @@ class FcmPushService implements PushService {
     // Pubkey/device in the dedupe key: restoring a different
     // identity on this phone must re-register, or the server
     // keeps waking for the OLD identity's first-contact DMs.
+    final kind = targetKind ?? 'token';
     final key =
-        '$current|$pub|${deviceId()}|'
+        '$kind:$current|$pub|${deviceId()}|'
         '${sortedRooms.join(',')}|${sortedMuted.join(',')}';
-    if (key == _registeredKey) return;
+    if (!force && key == _registeredKey) return;
     final proof = await _registrationProof(current, sortedRooms, sortedMuted);
     var result = await api.registerPushToken(
       current,
@@ -535,6 +609,7 @@ class FcmPushService implements PushService {
       // pub claim is ignored server-side and must not be sent.
       pubkey: proof == null || pub.isEmpty ? null : pub,
       proof: proof,
+      targetKind: kind,
     );
     if (proof != null && !result.ok) {
       // The server 403s the WHOLE registration on a bad/stale
@@ -548,6 +623,7 @@ class FcmPushService implements PushService {
         deviceId(),
         rooms: sortedRooms,
         muted: sortedMuted,
+        targetKind: kind,
       );
       if (fallback.ok) {
         lastProofError = proofError;
@@ -562,17 +638,28 @@ class FcmPushService implements PushService {
     proofVerified = result.proofVerified;
     pubStored = result.pubStored;
     serverFcmConfigured = result.fcmConfigured;
+    serverTargetKind = result.targetKind;
     serverRooms = result.rooms;
     serverFullRooms = result.fullRooms.length;
     // Registered-but-pubkey-less is a partial failure when we
     // have an identity: known rooms wake, first-contact DMs
     // do not. Keep retrying instead of caching it as done.
     final proofExpected = pub.isNotEmpty;
-    final ok = result.ok && (!proofExpected || result.pubStored);
+    // An FID the server did not confirm storing AS an FID
+    // (old server: no targetKind echo, sends message.token)
+    // cannot be trusted to wake — partial failure, keep
+    // retrying so a server deploy heals it without an app
+    // restart. A legacy token needs no such confirmation.
+    final kindConfirmed = kind != 'fid' || result.targetKind == 'fid';
+    final ok =
+        result.ok && (!proofExpected || result.pubStored) && kindConfirmed;
     lastRegistrationError = ok
         ? null
         : !result.ok
         ? result.error ?? 'server did not confirm'
+        : !kindConfirmed
+        ? 'server did not confirm FID target storage '
+              '(old server) — closed-app wakes may not arrive yet'
         : 'rooms registered, but no pubkey proof stored'
               '${lastProofError == null ? '' : ' ($lastProofError)'}'
               ' — first-contact DMs cannot wake this phone yet';

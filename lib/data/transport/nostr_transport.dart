@@ -237,11 +237,19 @@ class NostrRelayTransport implements NostrTransport {
     );
   }
 
+  String _reqInbox24 = '';
+
   @override
   Future<void> subscribeRooms(List<String> rooms) async {
     final before = _rooms.length;
     _rooms.addAll(rooms.where(Rooms.isValid));
-    if (_rooms.length == before && before != 0) return;
+    // Identity replaced after connect (Google restore): the
+    // DM-inbox filter in the live REQ still names the old
+    // pubkey, so first-contact hellos for the current identity
+    // never arrive. A changed inbox forces a fresh REQ even
+    // when the room set is unchanged.
+    final inboxChanged = _myPub24 != _reqInbox24;
+    if (_rooms.length == before && before != 0 && !inboxChanged) return;
     for (final relay in _relays.values) {
       if (relay.socket != null) _sendReq(relay);
     }
@@ -280,6 +288,7 @@ class NostrRelayTransport implements NostrTransport {
     final socket = relay.socket;
     if (socket == null) return;
     relay.subAtMs = DateTime.now().millisecondsSinceEpoch;
+    _reqInbox24 = _myPub24;
     try {
       socket.add(
         jsonEncode([
@@ -378,9 +387,21 @@ class NostrRelayTransport implements NostrTransport {
       // after we join/subscribe can still deliver it.
       return;
     }
+    // Presence history must not inflate the online count — and
+    // relay replay of stored presence on subscribe must not pay
+    // a signature verification per stale heartbeat either.
+    if (chan == 'presence' &&
+        DateTime.now().millisecondsSinceEpoch - event.createdAt * 1000 >
+            150000) {
+      return;
+    }
     // Dedupe across relays before paying signature verification.
     if (!_seenEventIds.add(event.id)) return;
-    if (_seenEventIds.length > 4000) _seenEventIds.clear();
+    if (_seenEventIds.length > 4000) {
+      // Evict the oldest quarter (insertion order), not all:
+      // clear-all re-verified every still-live duplicate.
+      _seenEventIds.removeAll(_seenEventIds.take(1000).toList());
+    }
     if (!await event.verify()) return; // forged author: drop all
     Object? content;
     try {
@@ -392,12 +413,6 @@ class NostrRelayTransport implements NostrTransport {
     // Signer binding for envelopes/keydist (PWA handleNostrEvent).
     if ((chan == 'keydist' || (content['v'] == 2 && content['enc'] == 1)) &&
         content['from'] != event.pubkey) {
-      return;
-    }
-    // Presence history must not inflate the online count.
-    if (chan == 'presence' &&
-        DateTime.now().millisecondsSinceEpoch - event.createdAt * 1000 >
-            150000) {
       return;
     }
     _score(relay.url).lastEventAt = DateTime.now().millisecondsSinceEpoch;

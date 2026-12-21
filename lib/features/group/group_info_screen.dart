@@ -2443,7 +2443,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
       title: 'Crop group photo',
     );
     if (crop == null) return;
-    final compressed = AvatarCompressor.squareAvatar(
+    final compressed = await AvatarCompressor.squareAvatarAsync(
       bytes,
       maxBytes: ImageTargets.group.maxBytes,
       crop: crop,
@@ -2698,17 +2698,16 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           e2ee
               ? 'Messages in this group are end-to-end '
                     'encrypted (Signal sender keys): only '
-                    'members\' phones can read them. A locked '
-                    'message is waiting for its sender\'s key. '
+                    'members\' phones can read them. A message '
+                    'still arriving is fetched automatically. '
                     'Group name, photo and member activity are '
                     'not encrypted. There is no single safety '
                     'number for a group — verify a person in '
                     'your 1-to-1 chat with them.'
               : 'This group is not flagged end-to-end '
                     'encrypted yet, so messages sent here may '
-                    'not be encrypted. Locked messages were '
-                    'encrypted by their sender and wait for '
-                    'that sender\'s key. Group name, photo and '
+                    'not be encrypted. Messages still arriving '
+                    'are fetched automatically. Group name, photo and '
                     'member activity are never encrypted.',
         ),
         actions: [

@@ -147,7 +147,7 @@ void main() {
     expect(SyncEngine.notificationBody(m()), '📷 Photo');
     expect(
       SyncEngine.notificationBody(m(body: 'hi', locked: true)),
-      'New message',
+      'Receiving message…',
     );
     expect(
       SyncEngine.notificationBody(m(body: 'secret', expiresAt: 999)),
@@ -575,6 +575,7 @@ class _RegApi extends ApiClient {
     String? pubkey,
     Map<String, dynamic>? proof,
     String platform = 'android',
+    String targetKind = 'token',
   }) async {
     calls++;
     lastRooms = rooms;

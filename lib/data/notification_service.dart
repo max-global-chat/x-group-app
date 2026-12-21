@@ -366,6 +366,13 @@ class NotificationService {
     return await a?.areNotificationsEnabled() ?? true;
   }
 
+  /// Last summary count actually posted by THIS isolate.
+  /// reloadChats() calls setBadge on every sync change;
+  /// re-posting the identical summary each time resurrects
+  /// it after the user swiped it away / read the chat, which
+  /// reads as "the notification keeps coming back".
+  int? _lastBadgeCount;
+
   /// Launcher badge: carried by the notification `number` +
   /// channel showBadge (Android has no standard badge API;
   /// launcher variance applies, and swiping the alert away can
@@ -379,10 +386,13 @@ class NotificationService {
     try {
       await init();
       if (count <= 0 || !badgeEnabled) {
+        _lastBadgeCount = 0;
         await _plugin.cancel(summaryId);
         _lines.clear();
         return;
       }
+      if (_lastBadgeCount == count) return;
+      _lastBadgeCount = count;
       final channel = _channelFor(false, false);
       await _plugin.show(
         summaryId,
@@ -535,7 +545,14 @@ class NotificationService {
       } catch (_) {}
       _lines[chatId] = lines;
     }
-    lines.add((title, text, whenMs ?? nowMs));
+    final lineAt = whenMs ?? nowMs;
+    final dupAt = lines.indexWhere(
+      (l) => l.$1 == title && l.$2 == text && l.$3 == lineAt,
+    );
+    if (dupAt >= 0) {
+      lines.removeAt(dupAt);
+    }
+    lines.add((title, text, lineAt));
     if (lines.length > 5) lines.removeRange(0, lines.length - 5);
     try {
       await saveLines?.call(chatId, List.of(lines));

@@ -46,6 +46,7 @@ void main() {
         expect(ok.ok, isTrue);
         expect(sentUri.path, endsWith('/push/register-device'));
         expect(sent['token'], 'token-abc_123:xyz');
+        expect(sent['targetKind'], 'token');
         expect(sent['rooms'], ['gc-abcdefghij']);
         expect(sent['muted'], ['gc-zzzzzzzzzz']);
         expect(sent['pub'], 'a' * 64);

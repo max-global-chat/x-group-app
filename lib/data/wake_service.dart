@@ -31,7 +31,8 @@ class WakeResult {
   });
 
   /// notified | already-read | muted | pull-failed-generic |
-  /// invalid-room | error
+  /// budget-generic | filed-silent | invalid-room |
+  /// permission-denied | error
   final String outcome;
   final String? room;
   final int filed;
@@ -103,7 +104,25 @@ Future<WakeResult> handlePushWake({
   Duration budget = const Duration(seconds: 25),
 }) async {
   final atMs = DateTime.now().millisecondsSinceEpoch;
+  // Notification permission denied: Android silently drops
+  // every alert this isolate posts, so "notified" would lie
+  // in diagnostics. Filing still happens (unread on open);
+  // the outcome says exactly why nothing appeared.
+  var notificationsEnabled = true;
+  try {
+    notificationsEnabled = await notifications.areEnabled();
+  } catch (_) {}
   Future<WakeResult> finish(String outcome, int filed) async {
+    if (!notificationsEnabled &&
+        const {
+          'notified',
+          'pull-failed-generic',
+          'budget-generic',
+          'invalid-room',
+          'error',
+        }.contains(outcome)) {
+      outcome = 'permission-denied';
+    }
     final result = WakeResult(
       room: room,
       outcome: outcome,
@@ -121,7 +140,11 @@ Future<WakeResult> handlePushWake({
   }
 
   try {
-    await identity.ensureIdentity();
+    // Never mint an identity in the background isolate: a wake
+    // for a phone whose key is missing (restore-required)
+    // must alert generically, not silently create a new ID
+    // that strands the real chats/@username.
+    await identity.ensureIdentity(allowCreate: false);
     // Honour the user's own toggles in this isolate too.
     notifications.applySoundVibrate(
       sound: (await db.setting('notif_sound')) != '0',
@@ -162,7 +185,23 @@ Future<WakeResult> handlePushWake({
     final displayName = await db.setting('display_name') ?? 'You';
     final username = await db.setting('username');
 
+    // Repeat-wake dedupe across isolates: the same message id
+    // already filed on this phone and its chat read (or the
+    // chat deleted) must never re-alert — not even the
+    // pull-failure generic. A queued FCM retry landing after
+    // the user read the message in the foreground was
+    // re-alerting it whenever that retry's pull failed.
+    Future<bool> alreadyReadWake() async {
+      final mid = messageId;
+      if (mid == null || mid.isEmpty) return false;
+      final filedMsg = await db.messageById(mid);
+      if (filedMsg == null) return false;
+      final c = room == null ? null : await db.chat(room);
+      return c == null || c.unread == 0;
+    }
+
     if (room == null || !Rooms.isValid(room)) {
+      if (await alreadyReadWake()) return finish('already-read', 0);
       await notifications.showMessage(
         chatId: NotificationService.homePayload,
         title: 'X Group',
@@ -276,6 +315,7 @@ Future<WakeResult> handlePushWake({
       );
     }
     if (!pullOk) {
+      if (await alreadyReadWake()) return finish('already-read', 0);
       if (chat != null && !chat.left && !await isMutedNow(db, chat)) {
         // Locked chat: fully generic, no sender, no actions —
         // Reply/Mark-read from the shade must not bypass the
@@ -315,7 +355,14 @@ Future<WakeResult> handlePushWake({
     // for a room we know is muted.
     try {
       final chat = room == null ? null : await db.chat(room);
-      if (chat == null || (!chat.left && !await isMutedNow(db, chat))) {
+      final mid = messageId;
+      final filedMsg = (mid == null || mid.isEmpty)
+          ? null
+          : await db.messageById(mid);
+      final alreadyRead =
+          filedMsg != null && (chat == null || chat.unread == 0);
+      if (!alreadyRead &&
+          (chat == null || (!chat.left && !await isMutedNow(db, chat)))) {
         await notifications.showMessage(
           chatId: room != null && Rooms.isValid(room)
               ? room
@@ -394,7 +441,12 @@ Future<String> handleNotificationAction({
         return 'unknown-action';
     }
   }
-  await identity.ensureIdentity();
+  try {
+    // Reply needs the real identity; never mint one here.
+    await identity.ensureIdentity(allowCreate: false);
+  } catch (_) {
+    return 'no-identity';
+  }
   switch (actionId) {
     case NotificationService.actionMarkRead:
       await db.markRead(chatId);

@@ -20,6 +20,7 @@ class _FakeApi extends ApiClient {
     String? pubkey,
     Map<String, dynamic>? proof,
     String platform = 'android',
+    String targetKind = 'token',
   }) async {
     lastToken = token;
     lastRooms = rooms;

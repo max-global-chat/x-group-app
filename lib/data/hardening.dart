@@ -514,7 +514,10 @@ String? toggleChecklistItem(String body, int index) {
 ({bool allowed, String reason}) forwardGuard(Message m) {
   if (m.deleted) return (allowed: false, reason: 'Message was deleted.');
   if (m.locked) {
-    return (allowed: false, reason: 'Locked messages cannot be forwarded.');
+    return (
+      allowed: false,
+      reason: 'This message is still receiving and cannot be forwarded yet.',
+    );
   }
   if (m.viewOnce) {
     return (allowed: false, reason: 'View-once messages cannot be forwarded.');

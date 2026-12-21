@@ -238,11 +238,32 @@ class AppState extends ChangeNotifier {
       channelIds.contains(id) || channelFollows.contains(id);
 
   /// Locked chats and channels never appear in the main list.
-  List<Chat> get visibleChats => chats
-      .where((c) => !c.lockedChat && !isChannelRoom(c.id))
-      .toList(growable: false);
-  List<Chat> get lockedChats =>
-      chats.where((c) => c.lockedChat).toList(growable: false);
+  // Cached views of [chats]: Home reads these several times per
+  // build and every notify rebuilds Home, so re-filtering the
+  // whole list per read was pure waste. [chats] is replaced (never
+  // mutated) by reloadChats, so identity is a sound cache key.
+  List<Chat>? _visibleCacheFor;
+  List<Chat> _visibleCache = const [];
+  List<Chat> get visibleChats {
+    if (!identical(_visibleCacheFor, chats)) {
+      _visibleCacheFor = chats;
+      _visibleCache = chats
+          .where((c) => !c.lockedChat && !isChannelRoom(c.id))
+          .toList(growable: false);
+    }
+    return _visibleCache;
+  }
+
+  List<Chat>? _lockedCacheFor;
+  List<Chat> _lockedCache = const [];
+  List<Chat> get lockedChats {
+    if (!identical(_lockedCacheFor, chats)) {
+      _lockedCacheFor = chats;
+      _lockedCache = chats.where((c) => c.lockedChat).toList(growable: false);
+    }
+    return _lockedCache;
+  }
+
   bool enterSend = true;
   bool mentionsOnlyLargeGroups = true;
   bool? hasRecoveryCode;
@@ -751,7 +772,8 @@ class AppState extends ChangeNotifier {
       };
       sync!.onTransfer = (t) {
         transfers[t.messageId] = t;
-        notifyListeners();
+        // Chunk progress can fire many times a second; coalesce.
+        notifyEphemeral();
       };
       unawaited(
         db.transfers().then((rows) {
@@ -762,17 +784,31 @@ class AppState extends ChangeNotifier {
         }),
       );
       sync!.onTyping = (room, id, name) {
-        (_typers[room] ??= {})[id] = (
-          name,
-          DateTime.now().millisecondsSinceEpoch + 4000,
-        );
-        notifyListeners();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final roomTypers = _typers[room] ??= {};
+        roomTypers[id] = (name, now + 4000);
+        // Bound the map: expired typers are never read again.
+        if (roomTypers.length > 64) {
+          roomTypers.removeWhere((_, v) => v.$2 <= now);
+        }
+        // Every typer in a big group re-notifies every ~2s; a
+        // full-app rebuild per packet is the "overloaded phone"
+        // feel. Coalesce to a few rebuilds a second (leading edge
+        // is immediate, so "typing…" still appears at once).
+        notifyEphemeral();
       };
       sync!.onPresence = (room, id, name) {
         final now = DateTime.now().millisecondsSinceEpoch;
-        (_online[room] ??= {})[id] = now;
+        final roomOnline = _online[room] ??= {};
+        roomOnline[id] = now;
         _lastSeenAt[room] = now;
-        notifyListeners();
+        // Presence heartbeats from hundreds of members must not
+        // rebuild the whole app per packet, and stale entries
+        // must not accumulate forever.
+        if (roomOnline.length > 256) {
+          roomOnline.removeWhere((_, t) => now - t >= 90000);
+        }
+        notifyEphemeral();
       };
       // transports.json: broker list for the NEXT MQTT connect
       // (relay list is applied inside the relay transport).
@@ -844,14 +880,54 @@ class AppState extends ChangeNotifier {
 
   bool _disposed = false;
 
+  /// Coalescing window for ephemeral signals (presence, typing,
+  /// transfer progress). These arrive per-packet from the network
+  /// — in a large group that is many per second — and each one
+  /// used to rebuild the whole app (root AnimatedBuilder + Home +
+  /// open chat's DB reload). Leading edge notifies immediately;
+  /// further signals inside the window collapse into ONE trailing
+  /// notify, so the UI still settles on the latest state.
+  static const ephemeralNotifyWindow = Duration(milliseconds: 250);
+  Timer? _ephemeralTimer;
+  int _lastEphemeralNotifyAt = 0;
+
+  void notifyEphemeral() {
+    if (_disposed) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final since = now - _lastEphemeralNotifyAt;
+    if (since >= ephemeralNotifyWindow.inMilliseconds) {
+      _ephemeralTimer?.cancel();
+      _ephemeralTimer = null;
+      _lastEphemeralNotifyAt = now;
+      super.notifyListeners();
+      return;
+    }
+    _ephemeralTimer ??= Timer(
+      Duration(milliseconds: ephemeralNotifyWindow.inMilliseconds - since),
+      () {
+        _ephemeralTimer = null;
+        if (_disposed) return;
+        _lastEphemeralNotifyAt = DateTime.now().millisecondsSinceEpoch;
+        super.notifyListeners();
+      },
+    );
+  }
+
   @override
   void notifyListeners() {
-    if (!_disposed) super.notifyListeners();
+    if (_disposed) return;
+    // A real change rebuilds everything anyway; a pending
+    // ephemeral trailing notify would be a redundant rebuild.
+    _ephemeralTimer?.cancel();
+    _ephemeralTimer = null;
+    _lastEphemeralNotifyAt = DateTime.now().millisecondsSinceEpoch;
+    super.notifyListeners();
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _ephemeralTimer?.cancel();
     _backupTimer?.cancel();
     _backupDebounce?.cancel();
     _gapTimer?.cancel();
@@ -874,7 +950,42 @@ class AppState extends ChangeNotifier {
     return const {};
   }
 
-  Future<void> reloadChats() async {
+  Future<void>? _reloadInFlight;
+  bool _reloadDirty = false;
+  int? _lastBadge;
+
+  /// Reload the chat list + side state and notify.
+  ///
+  /// Single-flight with a dirty flag: sync calls this per inbound
+  /// message/profile/meta event, and a burst (group history sync,
+  /// presence/profile fan-in) used to queue that many full
+  /// reloads — 7 sequential DB queries + a whole-app rebuild
+  /// each — back to back. Now concurrent callers share one run,
+  /// and at most one extra run happens if a caller arrived while
+  /// a run was in flight (so a write-then-reload caller still
+  /// sees its own write: the rerun reads after it).
+  Future<void> reloadChats() {
+    if (_reloadInFlight != null) {
+      _reloadDirty = true;
+      return _reloadInFlight!;
+    }
+    return _reloadInFlight = () async {
+      try {
+        do {
+          _reloadDirty = false;
+          await _reloadChatsOnce();
+        } while (_reloadDirty && !_disposed);
+      } finally {
+        _reloadInFlight = null;
+      }
+    }();
+  }
+
+  Future<void> _reloadChatsOnce() async {
+    // Sequential on purpose: sqflite serializes on one connection
+    // lock anyway, so "parallel" queries only queue on that lock
+    // (and wedge it under fake-async in widget tests). The win is
+    // the single-flight above, not query parallelism.
     chats = await db.chats();
     lastWakeResult = await db.setting('last_wake_result');
     statusUpdates = await db.activeStatus();
@@ -886,8 +997,18 @@ class AppState extends ChangeNotifier {
     // the FCM registration — deduped inside, no-op when unchanged
     // or Firebase is not configured.
     unawaited(push?.refreshRegistration() ?? Future.value());
-    // Launcher badge always mirrors total unread.
-    await notifications.setBadge(await db.totalUnread());
+    // Launcher badge mirrors total unread — computed from the
+    // list just loaded (same predicate as db.totalUnread: muted,
+    // locked and left chats excluded) instead of a 7th query,
+    // and only pushed to the platform when it actually changes.
+    var badge = 0;
+    for (final c in chats) {
+      if (!c.muted && !c.lockedChat && !c.left) badge += c.unread;
+    }
+    if (badge != _lastBadge) {
+      _lastBadge = badge;
+      await notifications.setBadge(badge);
+    }
     scheduleBackupSync();
   }
 
@@ -4186,7 +4307,10 @@ class AppState extends ChangeNotifier {
       return;
     }
     if (!_canAutoBackup) return;
-    _backupDebounce?.cancel();
+    // reloadChats calls this after every reload; resetting the
+    // 8s timer each time meant a busy sync postponed the backup
+    // forever and churned timers. First schedule stands.
+    if (_backupDebounce?.isActive ?? false) return;
     _backupDebounce = Timer(const Duration(seconds: 8), () {
       unawaited(_backupNow().catchError((_) {}));
     });
@@ -5400,7 +5524,10 @@ class AppState extends ChangeNotifier {
     );
     notifyListeners();
     try {
-      final processed = ProfilePhotoProcessor.process(bytes, size: 512);
+      final processed = await ProfilePhotoProcessor.processAsync(
+        bytes,
+        size: 512,
+      );
       if (processed == null) {
         throw StateError('That file is not a photo we can read.');
       }

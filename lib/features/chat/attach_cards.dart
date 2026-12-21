@@ -111,6 +111,7 @@ class _StickerPickerState extends State<_StickerPicker> {
                   width: 180,
                   height: 180,
                   fit: BoxFit.cover,
+                  cacheWidth: 360,
                 ),
               ),
               const SizedBox(height: 8),

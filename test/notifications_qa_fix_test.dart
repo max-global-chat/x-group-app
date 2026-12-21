@@ -117,9 +117,11 @@ class _Gateway implements MessagingGateway {
   @override
   Future<String?> getToken() async => token;
   @override
-  Stream<String> get onRegistered => tokenStream.stream;
+  // tokenStream models onTokenRefresh (legacy tokens);
+  // onRegistered delivers FIDs and must not rotate the token.
+  Stream<String> get onRegistered => const Stream.empty();
   @override
-  Stream<String> get onTokenRefresh => const Stream.empty();
+  Stream<String> get onTokenRefresh => tokenStream.stream;
   @override
   Stream<WakeEvent> get onWakeRoom => const Stream.empty();
   @override
@@ -141,6 +143,7 @@ class _ProofApi extends ApiClient {
     String? pubkey,
     Map<String, dynamic>? proof,
     String platform = 'android',
+    String targetKind = 'token',
   }) async {
     calls++;
     lastProof = proof;
@@ -687,6 +690,7 @@ class _RecordingClockApi extends _ClockApi {
     String? pubkey,
     Map<String, dynamic>? proof,
     String platform = 'android',
+    String targetKind = 'token',
   }) async {
     proofs.add(proof);
     return super.registerPushToken(

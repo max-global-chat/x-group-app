@@ -13,10 +13,14 @@ import 'package:cryptography/cryptography.dart';
 ///
 /// Implemented from the BIP340 spec and tested against its official
 /// test vectors (test/bip340_test.dart). Point math uses BigInt
-/// affine coordinates: fine for sign/verify a few times per message,
-/// not constant-time — the secret never leaves the device and the
-/// threat model is the same honest-users model as the PWA. If a
-/// maintained audited Dart binding appears, swap behind this API.
+/// Jacobian coordinates (one modular inverse per multiply, at the
+/// end): the previous affine form inverted mod p on EVERY point
+/// add/double (~384 inverses per multiply), so one sign blocked
+/// the UI isolate for ~180ms on a fast desktop CPU and far longer
+/// on a low-end phone — every relay publish/inbound verify froze
+/// the app. Not constant-time — the secret never leaves the device
+/// and the threat model is the same honest-users model as the PWA.
+/// If a maintained audited Dart binding appears, swap behind this API.
 abstract final class Secp256k1 {
   static final BigInt p = BigInt.parse(
     'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F',
@@ -145,33 +149,72 @@ abstract final class Secp256k1 {
   static (BigInt, BigInt)? _add((BigInt, BigInt)? a, (BigInt, BigInt)? b) {
     if (a == null) return b;
     if (b == null) return a;
-    final (x1, y1) = a;
-    final (x2, y2) = b;
-    if (x1 == x2 && (y1 + y2) % p == BigInt.zero) return null;
-    final BigInt slope;
-    if (x1 == x2 && y1 == y2) {
-      slope = (BigInt.from(3) * x1 * x1) * (BigInt.two * y1).modInverse(p) % p;
-    } else {
-      slope = (y2 - y1) * (x2 - x1).modInverse(p) % p;
-    }
-    final x3 = (slope * slope - x1 - x2) % p;
-    final y3 = (slope * (x1 - x3) - y1) % p;
-    return (x3, y3);
+    return _toAffine(_jAdd((a.$1, a.$2, BigInt.one), (b.$1, b.$2, BigInt.one)));
   }
 
   static (BigInt, BigInt)? _neg((BigInt, BigInt)? a) =>
       a == null ? null : (a.$1, (p - a.$2) % p);
 
+  // Jacobian point (X, Y, Z) == affine (X/Z^2, Y/Z^3); Z == 0 is
+  // the point at infinity. Add/double need no modular inverse.
+  static (BigInt, BigInt, BigInt) _jDouble((BigInt, BigInt, BigInt) a) {
+    final (x, y, z) = a;
+    if (z == BigInt.zero || y == BigInt.zero) {
+      return (BigInt.zero, BigInt.one, BigInt.zero);
+    }
+    final y2 = y * y % p;
+    final s = BigInt.from(4) * x * y2 % p;
+    final m = BigInt.from(3) * x * x % p; // a = 0 for secp256k1
+    final x3 = (m * m - BigInt.two * s) % p;
+    final y3 = (m * (s - x3) - BigInt.from(8) * y2 * y2) % p;
+    return (x3, y3, BigInt.two * y * z % p);
+  }
+
+  static (BigInt, BigInt, BigInt) _jAdd(
+    (BigInt, BigInt, BigInt) a,
+    (BigInt, BigInt, BigInt) b,
+  ) {
+    final (x1, y1, z1) = a;
+    final (x2, y2, z2) = b;
+    if (z1 == BigInt.zero) return b;
+    if (z2 == BigInt.zero) return a;
+    final z1z1 = z1 * z1 % p;
+    final z2z2 = z2 * z2 % p;
+    final u1 = x1 * z2z2 % p;
+    final u2 = x2 * z1z1 % p;
+    final s1 = y1 * z2 % p * z2z2 % p;
+    final s2 = y2 * z1 % p * z1z1 % p;
+    if (u1 == u2) {
+      // Same x: either the same point (double) or inverses (infinity).
+      return s1 == s2 ? _jDouble(a) : (BigInt.zero, BigInt.one, BigInt.zero);
+    }
+    final h = (u2 - u1) % p;
+    final r = (s2 - s1) % p;
+    final h2 = h * h % p;
+    final h3 = h * h2 % p;
+    final x3 = (r * r - h3 - BigInt.two * u1 * h2) % p;
+    final y3 = (r * (u1 * h2 - x3) - s1 * h3) % p;
+    return (x3, y3, h * z1 % p * z2 % p);
+  }
+
+  static (BigInt, BigInt)? _toAffine((BigInt, BigInt, BigInt) a) {
+    final (x, y, z) = a;
+    if (z == BigInt.zero) return null;
+    final zInv = z.modInverse(p);
+    final zInv2 = zInv * zInv % p;
+    return (x * zInv2 % p, y * zInv2 % p * zInv % p);
+  }
+
   static (BigInt, BigInt) _mul(BigInt k, (BigInt, BigInt) point) {
-    (BigInt, BigInt)? result;
-    (BigInt, BigInt)? addend = point;
+    var result = (BigInt.zero, BigInt.one, BigInt.zero);
+    var addend = (point.$1, point.$2, BigInt.one);
     var scalar = k;
     while (scalar > BigInt.zero) {
-      if (scalar.isOdd) result = _add(result, addend);
-      addend = _add(addend, addend);
+      if (scalar.isOdd) result = _jAdd(result, addend);
+      addend = _jDouble(addend);
       scalar >>= 1;
     }
-    return result!;
+    return _toAffine(result)!;
   }
 
   static BigInt _int(List<int> bytes) {

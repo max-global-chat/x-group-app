@@ -15,8 +15,8 @@ import 'nostr_event.dart';
 /// Encrypted (v2) envelope: {v:2, enc:1, id, from, dist, room,
 /// skm, ts, push} where skm is a Signal SenderKeyMessage.
 /// SyncEngine decrypts via SignalCrypto; parseObject alone files
-/// a locked placeholder (ciphertext kept for retry) instead of
-/// dropping the message.
+/// a pending placeholder (ciphertext kept for retry, shown only
+/// as "Receiving message…") instead of dropping the message.
 abstract final class Envelope {
   /// Sender-set disappearing expiry: accept only a plausible
   /// window after the message ts (timers are 24h/7d/90d; allow
@@ -320,7 +320,7 @@ abstract final class Envelope {
           id: id,
           chatId: room,
           sender: 'X Group user',
-          body: '🔒 Locked message',
+          body: Message.pendingBody,
           createdAt: _clampTs(ts),
           mine: from == myPubkey,
           status: MessageStatus.sent,

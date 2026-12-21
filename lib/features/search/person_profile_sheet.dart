@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 
 import '../../app/app_state.dart';
@@ -7,6 +5,7 @@ import '../../data/auth/profile_photo.dart';
 import '../../data/models.dart';
 import '../../data/p6_settings.dart';
 import '../home/home_screen.dart';
+import '../group/group_avatar.dart' show cachedDataUrlBytes;
 import '../privacy/report_dialog.dart';
 
 /// Tappable profile sheet for a person found in Search.
@@ -232,13 +231,9 @@ class _PersonProfileSheetState extends State<PersonProfileSheet> {
     );
     ImageProvider? photoImage;
     if (showPhoto) {
-      try {
-        photoImage = MemoryImage(
-          base64Decode(widget.photoDataUrl!.split(',').last),
-        );
-      } catch (_) {
-        photoImage = null; // undecodable -> initials, never crash
-      }
+      final bytes = cachedDataUrlBytes(widget.photoDataUrl!);
+      // Undecodable -> initials, never crash.
+      photoImage = bytes == null ? null : MemoryImage(bytes);
     }
     return SafeArea(
       child: SingleChildScrollView(

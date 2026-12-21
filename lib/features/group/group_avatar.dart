@@ -10,6 +10,37 @@ import 'package:flutter/material.dart';
 /// Never fetches a remote picture — a peer-chosen URL would
 /// ping that host. Decoded bytes are cached (bounded) so list
 /// scrolling does not re-decode base64 every frame.
+final Map<String, Uint8List> _dataUrlCache = {};
+
+/// Base64 bytes for a data URL, LRU-cached (bounded).
+///
+/// Decoding in build() — and handing MemoryImage a brand-new
+/// byte list each time, which misses Flutter's image cache —
+/// re-decoded the whole image on every rebuild. Returning the
+/// SAME Uint8List instance keeps both caches warm. Null when
+/// the data URL is malformed.
+Uint8List? cachedDataUrlBytes(String dataUrl) {
+  final cached = _dataUrlCache.remove(dataUrl);
+  if (cached != null) {
+    // Re-insert: map order is LRU order.
+    return _dataUrlCache[dataUrl] = cached;
+  }
+  final comma = dataUrl.indexOf(',');
+  if (comma <= 0) return null;
+  try {
+    final bytes = base64Decode(dataUrl.substring(comma + 1));
+    // Evict oldest only — clearing all at once made every
+    // visible avatar re-decode its (up to 200k-char) base64 on
+    // the next scroll frame.
+    while (_dataUrlCache.length >= 64) {
+      _dataUrlCache.remove(_dataUrlCache.keys.first);
+    }
+    return _dataUrlCache[dataUrl] = bytes;
+  } catch (_) {
+    return null;
+  }
+}
+
 class GroupAvatar extends StatelessWidget {
   const GroupAvatar({
     super.key,
@@ -24,22 +55,6 @@ class GroupAvatar extends StatelessWidget {
   final double radius;
   final bool pending;
 
-  static final Map<String, Uint8List> _cache = {};
-
-  static Uint8List? _bytesFor(String dataUrl) {
-    final cached = _cache[dataUrl];
-    if (cached != null) return cached;
-    final comma = dataUrl.indexOf(',');
-    if (comma <= 0) return null;
-    try {
-      final bytes = base64Decode(dataUrl.substring(comma + 1));
-      if (_cache.length >= 64) _cache.clear();
-      return _cache[dataUrl] = bytes;
-    } catch (_) {
-      return null;
-    }
-  }
-
   String get _initials {
     final parts = name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty);
     if (parts.isEmpty) return '?';
@@ -50,7 +65,7 @@ class GroupAvatar extends StatelessWidget {
   Widget build(BuildContext context) {
     final dataUrl = logo;
     final bytes = (dataUrl != null && dataUrl.startsWith('data:image/'))
-        ? _bytesFor(dataUrl)
+        ? cachedDataUrlBytes(dataUrl)
         : null;
     // Decorative: the surrounding row/tile names the person or
     // group; initials/photo must not be read out separately.

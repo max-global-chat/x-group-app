@@ -290,10 +290,10 @@ class AppStrings {
   String get addStickerToFavorites =>
       hindi ? 'स्टिकर पसंदीदा में जोड़ें' : 'Add sticker to favourites';
   String get e2eePill => hindi
-      ? 'संदेश एंड-टू-एंड एन्क्रिप्टेड हैं। लॉक संदेश भेजने वाले '
-            'की कुंजी का इंतज़ार कर रहे हैं।'
-      : "Messages are end-to-end encrypted. Locked messages are "
-            "waiting for the sender's key.";
+      ? 'संदेश एंड-टू-एंड एन्क्रिप्टेड हैं। कोई संदेश आ रहा हो तो '
+            'वह अपने आप पूरा हो जाता है।'
+      : 'Messages are end-to-end encrypted. A message that is '
+            'still receiving completes on its own.';
   String get noMessagesYet => hindi
       ? 'अभी कोई संदेश नहीं। नमस्ते कहें!'
       : 'No messages yet. Say hello!';

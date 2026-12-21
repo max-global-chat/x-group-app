@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:image/image.dart' as img;
 
 /// Profile photo (DP) processing, phase 5: centre square-crop,
@@ -25,6 +26,13 @@ class ProcessedPhoto {
 }
 
 abstract final class ProfilePhotoProcessor {
+  /// [process] on a background isolate (pure-Dart decode/crop/
+  /// WebP encode froze the UI on camera photos).
+  static Future<ProcessedPhoto?> processAsync(
+    List<int> input, {
+    int size = 512,
+  }) => compute(_profilePhotoJob, (Uint8List.fromList(input), size));
+
   static const minSize = 512;
   static const maxSize = 1024;
   static const maxBytes = 180 * 1024;
@@ -147,3 +155,7 @@ abstract final class UsernameChangePolicy {
       '• You cannot change again for $cooldownDays days.\n'
       '• Your chats, groups and encryption identity do not change.';
 }
+
+// Isolate entry point for compute().
+ProcessedPhoto? _profilePhotoJob((Uint8List, int) args) =>
+    ProfilePhotoProcessor.process(args.$1, size: args.$2);

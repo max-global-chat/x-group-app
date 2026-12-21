@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -20,6 +21,20 @@ import 'models.dart';
 abstract final class StickerMaker {
   static const maxBytes = 80000;
   static const size = 512;
+
+  /// [make] on a background isolate (pure-Dart decode/crop/WebP
+  /// encode froze the UI). Batch import runs the whole pack in
+  /// ONE isolate instead of spawning per sticker.
+  static Future<Uint8List?> makeAsync(List<int> input, {bool outline = true}) =>
+      compute(_stickerJob, (Uint8List.fromList(input), outline));
+
+  static Future<List<Uint8List?>> makeManyAsync(
+    List<List<int>> inputs, {
+    bool outline = true,
+  }) => compute(_stickerBatchJob, (
+    inputs.map(Uint8List.fromList).toList(),
+    outline,
+  ));
 
   /// Returns WebP bytes, or null when [input] is not a decodable
   /// image. [outline] adds the WhatsApp-style white border:
@@ -342,7 +357,7 @@ class StickerService {
     List<int> bytes, {
     bool outline = true,
   }) async {
-    final webp = StickerMaker.make(bytes, outline: outline);
+    final webp = await StickerMaker.makeAsync(bytes, outline: outline);
     if (webp == null) {
       throw const FormatException('That photo could not be read as an image.');
     }
@@ -357,9 +372,11 @@ class StickerService {
     if (images.length > StickerZip.maxEntries) {
       throw const FormatException('Pick at most 60 sticker images at once.');
     }
+    final made = await StickerMaker.makeManyAsync([
+      for (final (_, bytes) in images) bytes,
+    ]);
     final saved = <Sticker>[];
-    for (final (_, bytes) in images) {
-      final webp = StickerMaker.make(bytes);
+    for (final webp in made) {
       if (webp == null) continue; // skip unreadable, keep the rest
       saved.add(await _save(webp, pack: pack, source: 'imported'));
     }
@@ -404,7 +421,7 @@ class StickerService {
     // Already a sticker shape: keep as-is when small, else remake.
     final webp = bytes.length <= StickerMaker.maxBytes
         ? Uint8List.fromList(bytes)
-        : StickerMaker.make(bytes, outline: false);
+        : await StickerMaker.makeAsync(bytes, outline: false);
     if (webp == null) {
       throw const FormatException('That sticker could not be read.');
     }
@@ -437,3 +454,11 @@ class _CappedSink implements Sink<List<int>> {
   @override
   void close() {}
 }
+
+// Isolate entry points for compute().
+Uint8List? _stickerJob((Uint8List, bool) args) =>
+    StickerMaker.make(args.$1, outline: args.$2);
+
+List<Uint8List?> _stickerBatchJob((List<Uint8List>, bool) args) => [
+  for (final input in args.$1) StickerMaker.make(input, outline: args.$2),
+];

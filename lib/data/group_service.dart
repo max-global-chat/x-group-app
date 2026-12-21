@@ -1810,6 +1810,23 @@ class GroupService {
     return (page: page, total: total, hasMore: offset + page.length < total);
   }
 
+  /// Chat-header facts only (member count + am-I-admin): one meta
+  /// read instead of [load]'s full group-info assembly (members
+  /// twice, pending requests, changes, held messages — ~9 DB
+  /// queries). The chat screen reloads on every state change, so
+  /// paying full [load] there was a standing freeze tax. Declared
+  /// meta count is authoritative; the seen-roster fallback only
+  /// runs when meta declares none.
+  Future<({int memberCount, bool iAmAdmin})> headerInfo(String roomId) async {
+    final meta = await metaFor(roomId);
+    var count = memberCountOf(meta);
+    if (count == 0) {
+      final seen = await db.membersSeen(roomId);
+      count = memberCountOf(meta, seen.length + adminsOf(meta).length + 1);
+    }
+    return (memberCount: count, iAmAdmin: isAdmin(meta, myId));
+  }
+
   Future<GroupInfoData> load(String roomId) async {
     final chat = await db.chat(roomId);
     if (chat == null) throw StateError('Group not found on this phone.');

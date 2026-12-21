@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:image/image.dart' as img;
 
 import 'device_first.dart';
@@ -66,6 +67,31 @@ class CompressedImage {
 }
 
 abstract final class ImageCompressor {
+  /// [compress] on a background isolate. The pure-Dart decode /
+  /// resize / encode of a camera photo takes hundreds of ms to
+  /// seconds on a low-end phone; on the UI isolate that is a
+  /// frozen app. UI call sites must use the Async variants; the
+  /// sync ones remain for tests and tiny inputs.
+  static Future<CompressedImage?> compressAsync(
+    List<int> input,
+    ImageTarget target,
+  ) => compute(_compressJob, (
+    Uint8List.fromList(input),
+    target.maxDimension,
+    target.maxBytes,
+  ));
+
+  static Future<CompressedImage?> compressWebPAsync(
+    List<int> input,
+    AdaptiveQuality quality,
+  ) => compute(_compressWebPJob, (
+    Uint8List.fromList(input),
+    quality.label,
+    quality.maxDimension,
+    quality.maxBytes,
+    quality.webpQuality,
+  ));
+
   /// Decode, bake orientation, resize + JPEG-compress until the
   /// result fits [target]. Returns null only when the bytes are
   /// not a decodable image (caller then explains, never silent).
@@ -196,6 +222,20 @@ abstract final class AvatarRateLimit {
 }
 
 extension AvatarCompressor on ImageCompressor {
+  /// [squareAvatar] on a background isolate (see
+  /// [ImageCompressor.compressAsync]).
+  static Future<CompressedImage?> squareAvatarAsync(
+    List<int> input, {
+    required int maxBytes,
+    SquareCrop crop = const SquareCrop(),
+  }) => compute(_squareAvatarJob, (
+    Uint8List.fromList(input),
+    maxBytes,
+    crop.left,
+    crop.top,
+    crop.zoom,
+  ));
+
   /// DP/group logo pipeline: bake orientation, square crop,
   /// resize into 512..1024, WebP lossy stepping quality (then
   /// dimension toward 512) until [maxBytes] fits. Never rejects
@@ -258,3 +298,29 @@ extension AvatarCompressor on ImageCompressor {
     }
   }
 }
+
+// Isolate entry points for compute(): top-level, primitive args.
+CompressedImage? _compressJob((Uint8List, int, int) args) =>
+    ImageCompressor.compress(
+      args.$1,
+      ImageTarget(maxDimension: args.$2, maxBytes: args.$3),
+    );
+
+CompressedImage? _compressWebPJob((Uint8List, String, int, int, int) args) =>
+    ImageCompressor.compressWebP(
+      args.$1,
+      AdaptiveQuality(
+        label: args.$2,
+        maxDimension: args.$3,
+        maxBytes: args.$4,
+        webpQuality: args.$5,
+      ),
+    );
+
+CompressedImage? _squareAvatarJob(
+  (Uint8List, int, double, double, double) args,
+) => AvatarCompressor.squareAvatar(
+  args.$1,
+  maxBytes: args.$2,
+  crop: SquareCrop(left: args.$3, top: args.$4, zoom: args.$5),
+);

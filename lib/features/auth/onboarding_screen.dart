@@ -1,4 +1,4 @@
-import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -11,6 +11,7 @@ import '../../data/auth/profile_photo.dart';
 import '../../data/voice_help.dart';
 import '../privacy/discoverability_disclaimer.dart';
 import 'handle_card.dart';
+import '../group/group_avatar.dart' show cachedDataUrlBytes;
 import 'sign_in_screen.dart';
 import 'voice_guidance.dart';
 
@@ -167,7 +168,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               backgroundColor: _colors[_avatarColor],
               backgroundImage: photo == null
                   ? null
-                  : MemoryImage(base64Decode(photo.split(',').last)),
+                  : MemoryImage(cachedDataUrlBytes(photo) ?? Uint8List(0)),
               child: photo == null
                   ? Text(
                       _initials,
