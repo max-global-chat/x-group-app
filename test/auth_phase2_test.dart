@@ -457,6 +457,12 @@ void main() {
         MaterialApp(home: HelpScreen(state: sharedState)),
       );
       await tester.pump();
+      // Help is language-first: choose English, then questions.
+      await tester.tap(find.byKey(const Key('help-lang-en')));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 300)),
+      );
+      await tester.pump();
       expect(find.text('Do I need a phone number?'), findsOneWidget);
       await tester.enterText(
         find.byKey(const Key('faq-search')),

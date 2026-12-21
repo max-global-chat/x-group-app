@@ -8,15 +8,23 @@ import '../../app/app_version.dart';
 import '../../data/api_client.dart';
 import '../../data/auth/auth_models.dart';
 import '../../data/help_center.dart';
+import '../../data/help_questions.dart';
+import '../../data/voice_help.dart';
 import 'help_chat_screen.dart';
 import 'voice_help_screen.dart';
 
-/// Help: searchable FAQ + bug report with optional screenshot.
-/// Reports get a ticket number; the admin is emailed via the
-/// server queue (docs/AUTH.md).
+/// Help, language-first: opening Help asks Hindi or English
+/// (big cards) before anything else. Then the localized
+/// question list appears; tapping a question expands the
+/// written answer AND speaks it in the chosen language, with
+/// stop/replay. Help chat + voice-guided help sit below the
+/// questions. The chosen language persists as the app language.
 class HelpScreen extends StatefulWidget {
-  const HelpScreen({super.key, required this.state});
+  const HelpScreen({super.key, required this.state, this.tts});
   final AppState state;
+
+  /// Injectable for tests; defaults to offline system TTS.
+  final VoiceHelpTts? tts;
 
   @override
   State<HelpScreen> createState() => _HelpScreenState();
@@ -25,149 +33,369 @@ class HelpScreen extends StatefulWidget {
 class _HelpScreenState extends State<HelpScreen> {
   String _query = '';
 
+  /// Null until the user picks Hindi/English on this visit —
+  /// language choice always comes first, every time Help opens.
+  String? _language;
+  String? _expandedId;
+  String? _speakingId;
+  bool _voiceUnavailable = false;
+  int _speakRun = 0;
+
+  VoiceHelpTts get _tts => widget.tts ?? SystemVoiceHelpTts();
+  bool get _hindi => _language == 'hi';
+
+  @override
+  void dispose() {
+    _speakRun++;
+    _tts.stop();
+    super.dispose();
+  }
+
+  Future<void> _choose(String language) async {
+    await widget.state.setLanguage(language);
+    if (!mounted) return;
+    setState(() {
+      _language = language;
+      _expandedId = null;
+      _query = '';
+    });
+  }
+
+  Future<void> _speak(HelpQuestion q) async {
+    final language = _language ?? 'en';
+    final run = ++_speakRun;
+    await _tts.stop();
+    if (!mounted || run != _speakRun) return;
+    setState(() {
+      _speakingId = q.id;
+      _voiceUnavailable = false;
+    });
+    final ok = await _tts.speak(q.answer(language), ttsLocaleFor(language));
+    if (!mounted || run != _speakRun) return;
+    setState(() {
+      _speakingId = null;
+      _voiceUnavailable = !ok;
+    });
+  }
+
+  Future<void> _stop() async {
+    _speakRun++;
+    await _tts.stop();
+    if (mounted) setState(() => _speakingId = null);
+  }
+
+  Widget _languageCard({
+    required String keyName,
+    required String language,
+    required String title,
+    required String subtitle,
+  }) {
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        key: Key(keyName),
+        onTap: () => _choose(language),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+          child: Row(
+            children: [
+              const Icon(Icons.record_voice_over_outlined, size: 36),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(subtitle),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right, size: 28),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _languagePicker() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Text(
+          'Choose your language / अपनी भाषा चुनें',
+          key: const Key('help-language-title'),
+          style: Theme.of(context).textTheme.titleLarge,
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Questions and voice answers will be in this language.\n'
+          'सवाल और आवाज़ में जवाब इसी भाषा में होंगे।',
+        ),
+        const SizedBox(height: 20),
+        _languageCard(
+          keyName: 'help-lang-hi',
+          language: 'hi',
+          title: 'हिंदी',
+          subtitle: 'सवाल हिंदी में, जवाब सुनें हिंदी में',
+        ),
+        const SizedBox(height: 12),
+        _languageCard(
+          keyName: 'help-lang-en',
+          language: 'en',
+          title: 'English',
+          subtitle: 'Questions in English, answers spoken in English',
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final results = Faq.search(_query);
+    final language = _language;
     return Scaffold(
-      appBar: AppBar(title: const Text('Help & feedback')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          TextField(
-            key: const Key('faq-search'),
-            decoration: const InputDecoration(
-              labelText: 'Search help',
-              prefixIcon: Icon(Icons.search),
+      appBar: AppBar(
+        title: Text(
+          language == null
+              ? 'Help & feedback / सहायता'
+              : _hindi
+              ? 'सहायता और प्रतिक्रिया'
+              : 'Help & feedback',
+        ),
+        actions: [
+          if (language != null)
+            TextButton(
+              key: const Key('help-change-language'),
+              onPressed: () async {
+                await _stop();
+                if (mounted) setState(() => _language = null);
+              },
+              child: Text(_hindi ? 'English' : 'हिंदी'),
             ),
-            onChanged: (v) => setState(() => _query = v),
-          ),
-          const SizedBox(height: 12),
-          ListTile(
-            key: const Key('help-chat-tile'),
-            leading: const Icon(Icons.support_agent),
-            title: const Text('Help chat / सहायता चैट'),
-            subtitle: const Text(
-              'Choose Hindi or English, then pick or type your '
-              'issue — step-by-step help with voice.',
-            ),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => HelpChatScreen(state: widget.state),
-              ),
-            ),
-          ),
-          ListTile(
-            key: const Key('voice-help-tile'),
-            leading: const Icon(Icons.record_voice_over_outlined),
-            title: Text(
-              widget.state.effectiveLanguage == 'hi'
-                  ? 'आवाज़ से सहायता'
-                  : 'Voice-guided help',
-            ),
-            subtitle: Text(
-              widget.state.effectiveLanguage == 'hi'
-                  ? 'पासवर्ड, सूचनाएँ, ग्रुप आदि कदम-दर-कदम सुनें।'
-                  : 'Hear step-by-step help: password, notifications, groups…',
-            ),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => VoiceHelpScreen(state: widget.state),
-              ),
-            ),
-          ),
-          const Divider(height: 24),
-          if (results.isEmpty)
-            const Text('No matches. Try “password”, “Google” or “delete”.'),
-          for (final entry in results)
-            ExpansionTile(
-              title: Text(entry.question),
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(entry.answer),
-                  ),
-                ),
-              ],
-            ),
-          const Divider(height: 32),
-          ListTile(
-            leading: const Icon(Icons.bug_report_outlined),
-            title: const Text('Report a bug'),
-            subtitle: const Text(
-              'Add a screenshot if you can. You get a ticket number.',
-            ),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => BugReportScreen(state: widget.state),
-              ),
-            ),
-          ),
-          ListTile(
-            leading: const Icon(Icons.feedback_outlined),
-            title: const Text('Send feedback'),
-            subtitle: const Text(
-              'Ideas and suggestions. You get a ticket number.',
-            ),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) =>
-                    BugReportScreen(state: widget.state, feedback: true),
-              ),
-            ),
-          ),
-          ListTile(
-            leading: const Icon(Icons.flag_outlined),
-            title: const Text('Report a channel, group or user'),
-            subtitle: const Text('Spam, scams, harassment, impersonation…'),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => ChannelReportScreen(state: widget.state),
-              ),
-            ),
-          ),
-          const Divider(height: 32),
-          ListTile(
-            leading: const Icon(Icons.privacy_tip_outlined),
-            title: const Text(HelpCenterContent.privacyTitle),
-            subtitle: const Text(
-              'What stays on your phone, what the server sees.',
-            ),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => const LegalDocScreen(
-                  title: HelpCenterContent.privacyTitle,
-                  sections: HelpCenterContent.privacy,
-                ),
-              ),
-            ),
-          ),
-          ListTile(
-            leading: const Icon(Icons.description_outlined),
-            title: const Text(HelpCenterContent.termsTitle),
-            subtitle: const Text('Fair use, business tools and payments.'),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => const LegalDocScreen(
-                  title: HelpCenterContent.termsTitle,
-                  sections: HelpCenterContent.terms,
-                ),
-              ),
-            ),
-          ),
-          ListTile(
-            leading: const Icon(Icons.info_outline),
-            title: const Text('App info'),
-            subtitle: const Text(AppVersion.label),
-            onTap: () => Navigator.of(
-              context,
-            ).push(MaterialPageRoute(builder: (_) => const AppInfoScreen())),
-          ),
         ],
       ),
+      body: language == null ? _languagePicker() : _questions(language),
+    );
+  }
+
+  Widget _questions(String language) {
+    final results = helpQuestions.where((q) => q.matches(_query)).toList();
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        TextField(
+          key: const Key('faq-search'),
+          decoration: InputDecoration(
+            labelText: _hindi ? 'सहायता खोजें' : 'Search help',
+            prefixIcon: const Icon(Icons.search),
+          ),
+          onChanged: (v) => setState(() => _query = v),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          _hindi
+              ? 'किसी सवाल पर दबाएँ — जवाब खुलेगा और हिंदी में सुनाई देगा।'
+              : 'Tap a question — the answer opens and is spoken in English.',
+          key: const Key('help-tap-hint'),
+        ),
+        if (_voiceUnavailable) ...[
+          const SizedBox(height: 8),
+          Text(
+            _hindi
+                ? 'इस फ़ोन पर हिंदी आवाज़ उपलब्ध नहीं है — जवाब नीचे पढ़ सकते हैं।'
+                : 'No English voice on this phone — you can read the answer below.',
+            key: const Key('help-voice-unavailable'),
+          ),
+        ],
+        const SizedBox(height: 12),
+        if (results.isEmpty)
+          Text(
+            _hindi
+                ? 'कोई मेल नहीं। “पासवर्ड”, “Google” या “हटाएँ” आज़माएँ।'
+                : 'No matches. Try “password”, “Google” or “delete”.',
+          ),
+        for (final q in results) ...[
+          ListTile(
+            key: Key('help-q-${q.id}'),
+            contentPadding: EdgeInsets.zero,
+            title: Text(q.question(language)),
+            trailing: Icon(
+              _expandedId == q.id
+                  ? Icons.keyboard_arrow_up
+                  : Icons.keyboard_arrow_down,
+            ),
+            onTap: () {
+              if (_expandedId == q.id) {
+                setState(() => _expandedId = null);
+                _stop();
+              } else {
+                setState(() => _expandedId = q.id);
+                _speak(q);
+              }
+            },
+          ),
+          if (_expandedId == q.id)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(0, 0, 0, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(q.answer(language)),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      FilledButton.tonalIcon(
+                        key: Key('help-replay-${q.id}'),
+                        onPressed: () => _speak(q),
+                        icon: const Icon(Icons.replay),
+                        label: Text(_hindi ? 'फिर सुनें' : 'Replay'),
+                      ),
+                      const SizedBox(width: 12),
+                      OutlinedButton.icon(
+                        key: Key('help-stop-${q.id}'),
+                        onPressed: _speakingId == q.id ? _stop : null,
+                        icon: const Icon(Icons.stop),
+                        label: Text(_hindi ? 'रोकें' : 'Stop'),
+                      ),
+                      if (_speakingId == q.id) ...[
+                        const SizedBox(width: 12),
+                        const Icon(Icons.volume_up, size: 20),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+        ],
+        const Divider(height: 32),
+        ListTile(
+          key: const Key('help-chat-tile'),
+          leading: const Icon(Icons.support_agent),
+          title: Text(_hindi ? 'सहायता चैट' : 'Help chat'),
+          subtitle: Text(
+            _hindi
+                ? 'अपनी समस्या चुनें या लिखें — कदम-दर-कदम मदद आवाज़ के साथ।'
+                : 'Pick or type your issue — step-by-step help with voice.',
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => HelpChatScreen(state: widget.state),
+            ),
+          ),
+        ),
+        ListTile(
+          key: const Key('voice-help-tile'),
+          leading: const Icon(Icons.record_voice_over_outlined),
+          title: Text(_hindi ? 'आवाज़ से सहायता' : 'Voice-guided help'),
+          subtitle: Text(
+            _hindi
+                ? 'पासवर्ड, सूचनाएँ, ग्रुप आदि कदम-दर-कदम सुनें।'
+                : 'Hear step-by-step help: password, notifications, groups…',
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => VoiceHelpScreen(state: widget.state),
+            ),
+          ),
+        ),
+        const Divider(height: 32),
+        ListTile(
+          leading: const Icon(Icons.bug_report_outlined),
+          title: Text(_hindi ? 'त्रुटि की रिपोर्ट करें' : 'Report a bug'),
+          subtitle: Text(
+            _hindi
+                ? 'हो सके तो स्क्रीनशॉट जोड़ें। आपको टिकट नंबर मिलेगा।'
+                : 'Add a screenshot if you can. You get a ticket number.',
+          ),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => BugReportScreen(state: widget.state),
+            ),
+          ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.feedback_outlined),
+          title: Text(_hindi ? 'प्रतिक्रिया भेजें' : 'Send feedback'),
+          subtitle: Text(
+            _hindi
+                ? 'विचार और सुझाव। आपको टिकट नंबर मिलेगा।'
+                : 'Ideas and suggestions. You get a ticket number.',
+          ),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) =>
+                  BugReportScreen(state: widget.state, feedback: true),
+            ),
+          ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.flag_outlined),
+          title: Text(
+            _hindi
+                ? 'चैनल, ग्रुप या उपयोगकर्ता की रिपोर्ट करें'
+                : 'Report a channel, group or user',
+          ),
+          subtitle: Text(
+            _hindi
+                ? 'स्पैम, धोखाधड़ी, परेशानी, नकल…'
+                : 'Spam, scams, harassment, impersonation…',
+          ),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => ChannelReportScreen(state: widget.state),
+            ),
+          ),
+        ),
+        const Divider(height: 32),
+        ListTile(
+          leading: const Icon(Icons.privacy_tip_outlined),
+          title: const Text(HelpCenterContent.privacyTitle),
+          subtitle: Text(
+            _hindi
+                ? 'क्या आपके फ़ोन पर रहता है, सर्वर क्या देखता है।'
+                : 'What stays on your phone, what the server sees.',
+          ),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => const LegalDocScreen(
+                title: HelpCenterContent.privacyTitle,
+                sections: HelpCenterContent.privacy,
+              ),
+            ),
+          ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.description_outlined),
+          title: const Text(HelpCenterContent.termsTitle),
+          subtitle: Text(
+            _hindi
+                ? 'उचित उपयोग, व्यवसाय उपकरण और भुगतान।'
+                : 'Fair use, business tools and payments.',
+          ),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => const LegalDocScreen(
+                title: HelpCenterContent.termsTitle,
+                sections: HelpCenterContent.terms,
+              ),
+            ),
+          ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.info_outline),
+          title: Text(_hindi ? 'ऐप जानकारी' : 'App info'),
+          subtitle: const Text(AppVersion.label),
+          onTap: () => Navigator.of(
+            context,
+          ).push(MaterialPageRoute(builder: (_) => const AppInfoScreen())),
+        ),
+      ],
     );
   }
 }
