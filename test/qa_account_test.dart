@@ -86,8 +86,15 @@ void main() {
   });
 
   test('version single source matches pubspec', () {
+    // Derive the expected version from pubspec.yaml (never hardcode a
+    // version literal here — it goes stale on every release bump).
     final pubspec = File('pubspec.yaml').readAsStringSync();
-    expect(pubspec, contains('version: ${AppVersion.full}'));
+    final match = RegExp(
+      r'^version:\s*(\S+)\s*$',
+      multiLine: true,
+    ).firstMatch(pubspec);
+    expect(match, isNotNull, reason: 'pubspec.yaml has no version: line');
+    expect(AppVersion.full, match!.group(1));
   });
 
   test('corrupt stored identity is never overwritten', () async {
