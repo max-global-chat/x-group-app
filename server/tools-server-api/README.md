@@ -65,6 +65,29 @@ before deploying — someone changed the live tree after staging.
   it rides the immediate fanout in publish-request memory
   only. Cron/retry/overflow sends are generic. Legacy stored
   previews are ignored and swept to NULL.
+- **Mandatory discoverability** (21 Dec 2026, supersedes the
+  opt-in directory): every directory row and every active
+  @username is searchable via `GET /people/search` (name
+  contains, @username prefix, exact code only — no code-prefix
+  or username-substring harvest), including username-only
+  identities with no directory row yet. Search-only: no list
+  endpoint (`/people`, `/people/list`, `/directory/list` 404;
+  `GET /directory` needs an exact code), minimum 3-char query,
+  cap 10, layered anti-enumeration rate limits (30/min/IP,
+  200/hour/IP, 10/min/IP per normalized query, 20/min/IP per
+  2-char query prefix, 12/min/IP for minimum-length queries;
+  exact-code lookup 30/min/IP). `DELETE /directory` is
+  rejected `403 directory_mandatory` after proof verification
+  (never silently ignored), as is a publish with
+  `findable:false`; removal is account deletion only
+  (`DELETE /auth/account` now also deletes the bound pubkey's
+  directory row) or the 180-day stale-row cron. Publish accepts
+  both the canonical top-level shape and the shipped native
+  `{proof, profile:{...}, findable:true}` shape so mandatory
+  publishing works on installed builds. Web patch:
+  `web/discoverability/` (disclaimer copy, toggle removal,
+  search gate). Contract tests:
+  `server/tools-server-api/tests/discoverability_contract.php`.
 - **View-once `pub` proof**: `GET /messages?pub=` is honoured
   only with a fresh signed proof (`X-XG-Proof` base64 header
   or `?proof=`); otherwise anonymous and view-once withheld.
@@ -81,6 +104,12 @@ before deploying — someone changed the live tree after staging.
 - Group visibility writes must sign normalized category/slug/
   description. Upload/messages-ack callers must send the new
   proofs. View-once needs the pub proof.
+- Mandatory discoverability: clients must remove any findable
+  toggle/opt-out copy, show the disclaimer, publish the
+  directory row on creation/profile change/open, gate people
+  search at 3+ characters, and never call `DELETE /directory`
+  (403 `directory_mandatory`). Native lib + web patch ship
+  with/before this server change.
 - Proof contents: `web/qa-interop/README.md` §7.
 
 ## Deploy order (reviewed, separate step)
