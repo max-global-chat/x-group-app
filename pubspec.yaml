@@ -1,7 +1,7 @@
 name: x_group_app
 description: "X Group — genuine native chat app (Flutter)"
 publish_to: 'none'
-version: 1.2.0+13
+version: 1.2.1+14
 
 environment:
   sdk: ^3.10.4
@@ -51,3 +51,4 @@ flutter:
   uses-material-design: true
   assets:
     - assets/logo.png
+    - assets/i18n/

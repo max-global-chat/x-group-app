@@ -106,12 +106,14 @@ void main() {
       'Notifications',
       'Appearance',
       'Updates',
-      'Business & creator tools',
     ]) {
       await tester.scrollUntilVisible(find.text(label), 300);
       await tester.pump();
       expect(find.text(label), findsWidgets, reason: label);
     }
+    // Phase 7: Business tools live in bottom Tools tab +
+    // Account > Business Platform only, not a Settings tile.
+    expect(find.text('Business & creator tools'), findsNothing);
     expect(find.text('Account, devices & email'), findsNothing);
     expect(find.text('Profile, bio & invite link'), findsNothing);
     // Updates tile opens the Updates screen (status/channels).

@@ -11,11 +11,16 @@ import 'tools_common.dart';
 /// phone; payments are manual records only (no gateway, no
 /// money movement — see [BusinessToolsPolicy]).
 class ToolsScreen extends StatefulWidget {
-  ToolsScreen({super.key, AppState? state, BusinessToolsStore? store})
-    : store =
-          store ??
-          BusinessToolsStore(get: state!.db.setting, set: state.db.setSetting);
+  ToolsScreen({
+    super.key,
+    AppState? state,
+    BusinessToolsStore? store,
+    this.embedded = false,
+  }) : store =
+           store ??
+           BusinessToolsStore(get: state!.db.setting, set: state.db.setSetting);
   final BusinessToolsStore store;
+  final bool embedded;
 
   @override
   State<ToolsScreen> createState() => _ToolsScreenState();
@@ -39,7 +44,9 @@ class _ToolsScreenState extends State<ToolsScreen>
   Widget build(BuildContext context) {
     final d = data;
     return Scaffold(
-      appBar: AppBar(title: const Text('Business & creator tools')),
+      appBar: widget.embedded
+          ? null
+          : AppBar(title: const Text('Business & creator tools')),
       body: d == null
           ? loadingBody()
           : ListView(

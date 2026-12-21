@@ -1,5 +1,41 @@
 import 'package:intl/intl.dart';
 
+part 'core_translations.dart';
+
+class LanguageOption {
+  const LanguageOption(this.code, this.englishName, this.nativeName);
+  final String code;
+  final String englishName;
+  final String nativeName;
+}
+
+const appLanguages = <LanguageOption>[
+  LanguageOption('en', 'English', 'English'),
+  LanguageOption('hi', 'Hindi', 'हिन्दी'),
+  LanguageOption('mr', 'Marathi', 'मराठी'),
+  LanguageOption('gu', 'Gujarati', 'ગુજરાતી'),
+  LanguageOption('ta', 'Tamil', 'தமிழ்'),
+  LanguageOption('bn', 'Bangla', 'বাংলা'),
+  LanguageOption('te', 'Telugu', 'తెలుగు'),
+  LanguageOption('kn', 'Kannada', 'ಕನ್ನಡ'),
+  LanguageOption('ml', 'Malayalam', 'മലയാളം'),
+  LanguageOption('pa', 'Punjabi', 'ਪੰਜਾਬੀ'),
+  LanguageOption('ur', 'Urdu', 'اردو'),
+];
+const supportedLanguageCodes = {
+  'en',
+  'hi',
+  'mr',
+  'gu',
+  'ta',
+  'bn',
+  'te',
+  'kn',
+  'ml',
+  'pa',
+  'ur',
+};
+
 /// App strings, English + Hindi (slice 8). Key UI surfaces are
 /// localized; long-tail copy falls back to English until
 /// translated — never machine-mangled. Language choice persists
@@ -10,8 +46,10 @@ class AppStrings {
   final String language; // 'en' | 'hi'
 
   bool get hindi => language == 'hi';
+  String core(String key, String fallback) =>
+      coreTranslations[language]?[key] ?? fallback;
 
-  String get settings => hindi ? 'सेटिंग्स' : 'Settings';
+  String get settings => core('settings', hindi ? 'सेटिंग्स' : 'Settings');
   String get findPeople => hindi ? 'लोग खोजें' : 'Find people';
   String get newGroup => hindi ? 'नया ग्रुप' : 'New group';
   String get joinWithLink =>
@@ -20,7 +58,7 @@ class AppStrings {
       ? 'नया ग्रुप या इनवाइट लिंक से जुड़ें'
       : 'New group or join with invite link';
   String get groupName => hindi ? 'ग्रुप का नाम' : 'Group name';
-  String get cancel => hindi ? 'रद्द करें' : 'Cancel';
+  String get cancel => core('cancel', hindi ? 'रद्द करें' : 'Cancel');
   String get create => hindi ? 'बनाएँ' : 'Create';
   String get noChats => hindi
       ? 'अभी कोई चैट नहीं — शुरू करने के लिए + दबाएँ।'
@@ -35,24 +73,31 @@ class AppStrings {
   String unreadLabel(int count) =>
       hindi ? '$count अपठित संदेश' : '$count unread messages';
   String get appearance => hindi ? 'रूप' : 'Appearance';
-  String get languageLabel => hindi ? 'भाषा' : 'Language';
+  String get languageLabel => core('language', hindi ? 'भाषा' : 'Language');
   String get english => 'English';
   String get hindiName => 'हिन्दी';
-  String get notifications => hindi ? 'सूचनाएँ' : 'Notifications';
+  String get tools => core('tools', 'Tools');
+  String get notifications =>
+      core('notifications', hindi ? 'सूचनाएँ' : 'Notifications');
   String get showPreview => hindi
       ? 'सूचनाओं में संदेश का पूर्वावलोकन दिखाएँ'
       : 'Show message preview in notifications';
   String get sound => hindi ? 'ध्वनि' : 'Sound';
   String get vibrate => hindi ? 'कंपन' : 'Vibrate';
-  String get privacy => hindi ? 'गोपनीयता' : 'Privacy';
+  String get privacy => core('privacy', hindi ? 'गोपनीयता' : 'Privacy');
   String get accountRecovery =>
       hindi ? 'खाता और पुनर्प्राप्ति' : 'Account & recovery';
   String get encryption => hindi ? 'एन्क्रिप्शन' : 'Encryption';
-  String get helpFeedback =>
-      hindi ? 'सहायता और प्रतिक्रिया' : 'Help & feedback';
-  String get about => hindi ? 'X Group के बारे में' : 'About X Group';
-  String get enterIsSend =>
-      hindi ? 'Enter दबाने से संदेश भेजें' : 'Enter is send';
+  String get helpFeedback => core(
+    'help_feedback',
+    hindi ? 'सहायता और प्रतिक्रिया' : 'Help & feedback',
+  );
+  String get about =>
+      core('about', hindi ? 'X Group के बारे में' : 'About X Group');
+  String get enterIsSend => core(
+    'enter_is_send',
+    hindi ? 'Enter दबाने से संदेश भेजें' : 'Enter is send',
+  );
   String get systemDefault => hindi ? 'सिस्टम डिफ़ॉल्ट' : 'System default';
   String get light => hindi ? 'हल्का' : 'Light';
   String get dark => hindi ? 'गहरा' : 'Dark';
@@ -62,7 +107,7 @@ class AppStrings {
       : 'Works together with your phone setting';
 
   // Chat UI (composer / attach sheet / wallpaper).
-  String get message => hindi ? 'संदेश' : 'Message';
+  String get message => core('message', hindi ? 'संदेश' : 'Message');
   String get searchChats => hindi ? 'चैट खोजें' : 'Search chats';
   String get attach => hindi ? 'संलग्न करें' : 'Attach';
   String get emoji => hindi ? 'इमोजी' : 'Emoji';
@@ -81,17 +126,17 @@ class AppStrings {
   String get wallpaperMarigold => hindi ? 'गेंदा' : 'Marigold';
   String get today => hindi ? 'आज' : 'Today';
   String get yesterday => hindi ? 'कल' : 'Yesterday';
-  String get members => hindi ? 'सदस्य' : 'Members';
-  String get media => hindi ? 'मीडिया' : 'Media';
+  String get members => core('members', hindi ? 'सदस्य' : 'Members');
+  String get media => core('media', hindi ? 'मीडिया' : 'Media');
 
   // ---- Main flows (nav / chips / menus / banners / actions).
   // Hindi covers these surfaces end to end; long-tail copy
   // (admin, diagnostics, help articles) still falls back.
-  String get chats => hindi ? 'चैट' : 'Chats';
-  String get status => hindi ? 'स्टेटस' : 'Status';
+  String get chats => core('chats', hindi ? 'चैट' : 'Chats');
+  String get status => core('status', hindi ? 'स्टेटस' : 'Status');
   String get all => hindi ? 'सभी' : 'All';
   String get unread => hindi ? 'अपठित' : 'Unread';
-  String get groups => hindi ? 'ग्रुप' : 'Groups';
+  String get groups => core('groups', hindi ? 'ग्रुप' : 'Groups');
   String get dms => hindi ? 'सीधे संदेश' : 'DMs';
   String get favorites => hindi ? 'पसंदीदा' : 'Favorites';
   String get archived => hindi ? 'संग्रहित' : 'Archived';
@@ -118,7 +163,7 @@ class AppStrings {
   String get newFolderHint => hindi
       ? 'नए फ़ोल्डर का नाम (जैसे परिवार, काम)'
       : 'New folder name (e.g. Family, Work)';
-  String get save => hindi ? 'सहेजें' : 'Save';
+  String get save => core('save', hindi ? 'सहेजें' : 'Save');
   String get close => hindi ? 'बंद करें' : 'Close';
   String get done => hindi ? 'हो गया' : 'Done';
   String get retry => hindi ? 'फिर कोशिश करें' : 'Retry';
@@ -163,7 +208,7 @@ class AppStrings {
   String get textStatus => hindi ? 'टेक्स्ट स्टेटस' : 'Text status';
   String get photoStatus => hindi ? 'फ़ोटो स्टेटस' : 'Photo status';
   // Updates tab (Phase 6): status row + channels + events.
-  String get updates => hindi ? 'अपडेट' : 'Updates';
+  String get updates => core('updates', hindi ? 'अपडेट' : 'Updates');
   String get channels => hindi ? 'चैनल' : 'Channels';
   String get events => hindi ? 'इवेंट' : 'Events';
   String get statusPrivacy => hindi ? 'स्टेटस गोपनीयता' : 'Status privacy';
@@ -183,7 +228,7 @@ class AppStrings {
   String hoursAgo(int n) => hindi ? '$n घंटे पहले' : '${n}h ago';
 
   // Search
-  String get search => hindi ? 'खोजें' : 'Search';
+  String get search => core('search', hindi ? 'खोजें' : 'Search');
   String get people => hindi ? 'लोग' : 'People';
   String get messages => hindi ? 'संदेश' : 'Messages';
   String get links => hindi ? 'लिंक' : 'Links';

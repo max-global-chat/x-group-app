@@ -15,6 +15,7 @@ import '../auth/sign_in_screen.dart';
 import '../group/group_avatar.dart';
 import '../privacy/lock_screen.dart';
 import '../privacy/privacy_settings_screen.dart';
+import '../tools/tools_screen.dart';
 
 /// Phase 6 Settings > Account hub: profile QR + username
 /// reserve/edit, linked devices, passkey capability, password /
@@ -145,6 +146,41 @@ class _AccountHubScreenState extends State<AccountHubScreen> {
             const Divider(),
             _sectionTitle('Alerts & profile type'),
             ..._alertTiles(context),
+            const Divider(),
+            _sectionTitle('Business'),
+            ListTile(
+              leading: const Icon(Icons.storefront_outlined),
+              title: const Text('Business Platform'),
+              subtitle: const Text(
+                'Profile, catalog, lists, quick replies and manual orders — same as the Tools tab',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ToolsScreen(state: state),
+                ),
+              ),
+            ),
+            SwitchListTile(
+              secondary: const Icon(Icons.subscriptions_outlined),
+              title: const Text('Subscriptions'),
+              subtitle: Text(
+                state.p6.subscriptionsEnabled
+                    ? 'Section on. No paid plans are offered and nothing is charged.'
+                    : 'Optional section, off by default. No payments.',
+              ),
+              value: state.p6.subscriptionsEnabled,
+              onChanged: (v) =>
+                  state.updateP6(state.p6.copyWith(subscriptionsEnabled: v)),
+            ),
+            if (state.p6.subscriptionsEnabled)
+              const ListTile(
+                leading: Icon(Icons.info_outline),
+                title: Text('No subscriptions available'),
+                subtitle: Text(
+                  'X Group is free. This only shows the section; there is no checkout or recurring charge.',
+                ),
+              ),
             const Divider(),
             _sectionTitle('Your information'),
             ..._infoTiles(context),

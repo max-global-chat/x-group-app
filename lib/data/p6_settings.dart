@@ -87,7 +87,7 @@ class P6Settings {
     this.stickerSuggestions = true,
     this.showRecentMedia = true,
     this.keepArchived = true,
-    this.backupFrequency = 'always',
+    this.backupFrequency = 'off',
     this.accent = 'marigold',
     this.highContrast = false,
     this.animations = 'on',
@@ -104,6 +104,11 @@ class P6Settings {
     this.autoDownloadMaxMbWifi = 0,
     this.autoDownloadMaxMbMobile = 25,
     this.autoDownloadMaxMbRoaming = 5,
+    this.proxyEnabled = false,
+    this.proxyHost = '',
+    this.proxyPort = 0,
+    this.cloudStorageEnabled = false,
+    this.subscriptionsEnabled = false,
   });
 
   // ---- Privacy audiences ----
@@ -172,6 +177,16 @@ class P6Settings {
   final int autoDownloadMaxMbMobile;
   final int autoDownloadMaxMbRoaming;
 
+  /// Phase 7: optional HTTP proxy (restricted networks), off
+  /// by default; cloud storage preference (encrypted identity
+  /// backup only — chats/media stay device-first), off by
+  /// default; subscriptions section opt-in, off, no payments.
+  final bool proxyEnabled;
+  final String proxyHost;
+  final int proxyPort;
+  final bool cloudStorageEnabled;
+  final bool subscriptionsEnabled;
+
   static const defaults = P6Settings();
   static const storageKey = 'p6_settings_v1';
 
@@ -210,6 +225,11 @@ class P6Settings {
     int? autoDownloadMaxMbWifi,
     int? autoDownloadMaxMbMobile,
     int? autoDownloadMaxMbRoaming,
+    bool? proxyEnabled,
+    String? proxyHost,
+    int? proxyPort,
+    bool? cloudStorageEnabled,
+    bool? subscriptionsEnabled,
   }) => P6Settings(
     lastSeen: lastSeen ?? this.lastSeen,
     profilePhoto: profilePhoto ?? this.profilePhoto,
@@ -245,6 +265,11 @@ class P6Settings {
         autoDownloadMaxMbMobile ?? this.autoDownloadMaxMbMobile,
     autoDownloadMaxMbRoaming:
         autoDownloadMaxMbRoaming ?? this.autoDownloadMaxMbRoaming,
+    proxyEnabled: proxyEnabled ?? this.proxyEnabled,
+    proxyHost: proxyHost ?? this.proxyHost,
+    proxyPort: proxyPort ?? this.proxyPort,
+    cloudStorageEnabled: cloudStorageEnabled ?? this.cloudStorageEnabled,
+    subscriptionsEnabled: subscriptionsEnabled ?? this.subscriptionsEnabled,
   );
 
   Map<String, dynamic> toJson() => {
@@ -280,6 +305,11 @@ class P6Settings {
     'autoDownloadMaxMbWifi': autoDownloadMaxMbWifi,
     'autoDownloadMaxMbMobile': autoDownloadMaxMbMobile,
     'autoDownloadMaxMbRoaming': autoDownloadMaxMbRoaming,
+    'proxyEnabled': proxyEnabled,
+    'proxyHost': proxyHost,
+    'proxyPort': proxyPort,
+    'cloudStorageEnabled': cloudStorageEnabled,
+    'subscriptionsEnabled': subscriptionsEnabled,
   };
 
   String encode() => jsonEncode(toJson());
@@ -431,6 +461,27 @@ class P6Settings {
         'autoDownloadMaxMbRoaming',
         defaults.autoDownloadMaxMbRoaming,
       ),
+      proxyEnabled: flag('proxyEnabled', false),
+      proxyHost:
+          j['proxyHost'] is String && (j['proxyHost'] as String).length <= 255
+          ? j['proxyHost'] as String
+          : '',
+      proxyPort: j['proxyPort'] is num
+          ? (j['proxyPort'] as num).toInt().clamp(0, 65535)
+          : 0,
+      // Migration: pre-Phase-7 rows with auto backup on were
+      // already using encrypted cloud backup; preserve that.
+      cloudStorageEnabled: j['cloudStorageEnabled'] is bool
+          ? j['cloudStorageEnabled'] as bool
+          : pick('backupFrequency', const {
+                  'always',
+                  'daily',
+                  'weekly',
+                  'monthly',
+                  'off',
+                }, defaults.backupFrequency) !=
+                'off',
+      subscriptionsEnabled: flag('subscriptionsEnabled', false),
     );
   }
 

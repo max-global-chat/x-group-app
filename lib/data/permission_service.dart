@@ -11,7 +11,8 @@ enum AppPermission {
   camera('Camera', 'Take photos and videos in chat'),
   microphone('Microphone', 'Record voice notes'),
   location('Location', 'Share your location in chat'),
-  battery('Battery unrestricted', 'Let notifications arrive while closed');
+  battery('Battery unrestricted', 'Let notifications arrive while closed'),
+  contacts('Contacts', 'Add group members to phone contacts');
 
   const AppPermission(this.label, this.why);
   final String label;
@@ -104,6 +105,7 @@ class _PluginGateway implements PermissionGateway {
     AppPermission.microphone => ph.Permission.microphone,
     AppPermission.location => ph.Permission.locationWhenInUse,
     AppPermission.battery => ph.Permission.ignoreBatteryOptimizations,
+    AppPermission.contacts => ph.Permission.contacts,
   };
 
   PermissionState _state(ph.PermissionStatus s) {

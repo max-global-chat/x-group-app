@@ -18,6 +18,8 @@ import '../features/updates/updates_screen.dart';
 import '../features/permissions/permission_flow_screen.dart';
 import '../features/search/search_screen.dart';
 import '../features/settings/settings_screen.dart';
+import '../features/tools/tools_screen.dart';
+import '../core/strings.dart' show appLanguages;
 import 'app_state.dart';
 import 'deep_link.dart';
 
@@ -32,7 +34,7 @@ class XGroupApp extends StatelessWidget {
       builder: (context, _) => MaterialApp(
         title: 'X Group',
         locale: Locale(state.effectiveLanguage),
-        supportedLocales: const [Locale('en'), Locale('hi')],
+        supportedLocales: [for (final l in appLanguages) Locale(l.code)],
         localizationsDelegates: const [
           GlobalMaterialLocalizations.delegate,
           GlobalWidgetsLocalizations.delegate,
@@ -100,7 +102,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
   bool _restored = false;
   bool? _needsPermissions;
   bool _setupDone = false;
-  int _tab = 0; // 0 chats, 1 updates
+  int _tab = 0; // 0 chats, 1 updates, 2 tools
   static const _deepLinkChannel = MethodChannel('dev.xgroup.app/deep_link');
   DeepLink? _pendingLink;
   bool _handlingLink = false;
@@ -450,7 +452,11 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
                 child: Image.asset('assets/logo.png', width: 36, height: 36),
               ),
               const SizedBox(width: 10),
-              Text(_tab == 1 ? widget.state.strings.updates : 'X Group'),
+              Text(switch (_tab) {
+                1 => widget.state.strings.updates,
+                2 => widget.state.strings.tools,
+                _ => 'X Group',
+              }),
             ],
           ),
           actions: [
@@ -483,12 +489,16 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
             ),
           ],
         ),
-        body: _tab == 1
-            ? UpdatesScreen(state: widget.state)
-            : HomeScreen(
-                state: widget.state,
-                onOpenChat: (chat) => openChat(context, widget.state, chat),
-              ),
+        body: switch (_tab) {
+          1 => UpdatesScreen(state: widget.state),
+          // Single Tools route: bottom tab and Account >
+          // Business Platform both land on this same screen.
+          2 => ToolsScreen(state: widget.state, embedded: true),
+          _ => HomeScreen(
+            state: widget.state,
+            onOpenChat: (chat) => openChat(context, widget.state, chat),
+          ),
+        },
         bottomNavigationBar: NavigationBar(
           selectedIndex: _tab,
           onDestinationSelected: (i) => setState(() => _tab = i),
@@ -516,9 +526,14 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
               selectedIcon: const Icon(Icons.donut_large),
               label: widget.state.strings.updates,
             ),
+            NavigationDestination(
+              icon: const Icon(Icons.storefront_outlined),
+              selectedIcon: const Icon(Icons.storefront),
+              label: widget.state.strings.tools,
+            ),
           ],
         ),
-        floatingActionButton: _tab == 1
+        floatingActionButton: _tab != 0
             ? null
             : FloatingActionButton(
                 onPressed: _newChatSheet,

@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/strings.dart';
 import '../../core/theme.dart';
@@ -318,29 +319,47 @@ class ChatComposer extends StatelessWidget {
                       tooltip: strings.emoji,
                     ),
                     Expanded(
-                      child: TextField(
-                        key: const ValueKey('composer-field'),
-                        controller: controller,
-                        enabled: enabled,
-                        minLines: 1,
-                        maxLines: 5,
-                        textInputAction: enterIsSend
-                            ? TextInputAction.send
-                            : TextInputAction.newline,
-                        onSubmitted: enterIsSend ? (_) => onSend() : null,
-                        decoration: InputDecoration(
-                          hintText: enabled
-                              ? strings.message
-                              : (disabledHint ?? strings.message),
-                          hintMaxLines: 1,
-                          filled: false,
-                          isDense: true,
-                          contentPadding: const EdgeInsets.symmetric(
-                            vertical: 14,
+                      child: Focus(
+                        onKeyEvent: (node, event) {
+                          if (!enterIsSend || !enabled) {
+                            return KeyEventResult.ignored;
+                          }
+                          final isEnter =
+                              event.logicalKey == LogicalKeyboardKey.enter ||
+                              event.logicalKey ==
+                                  LogicalKeyboardKey.numpadEnter;
+                          if (isEnter &&
+                              event is KeyDownEvent &&
+                              !HardwareKeyboard.instance.isShiftPressed) {
+                            onSend();
+                            return KeyEventResult.handled;
+                          }
+                          return KeyEventResult.ignored;
+                        },
+                        child: TextField(
+                          key: const ValueKey('composer-field'),
+                          controller: controller,
+                          enabled: enabled,
+                          minLines: 1,
+                          maxLines: 5,
+                          textInputAction: enterIsSend
+                              ? TextInputAction.send
+                              : TextInputAction.newline,
+                          onSubmitted: enterIsSend ? (_) => onSend() : null,
+                          decoration: InputDecoration(
+                            hintText: enabled
+                                ? strings.message
+                                : (disabledHint ?? strings.message),
+                            hintMaxLines: 1,
+                            filled: false,
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 14,
+                            ),
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
                           ),
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
                         ),
                       ),
                     ),

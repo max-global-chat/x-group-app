@@ -9,6 +9,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.ContactsContract
+import android.content.ContentProviderOperation
 import android.provider.CalendarContract
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -97,6 +99,40 @@ class MainActivity : FlutterFragmentActivity() {
                 } catch (e: Exception) {
                     result.success(false)
                 }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.xgroup.app/contacts")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "insertContacts") { result.notImplemented(); return@setMethodCallHandler }
+                try {
+                    val people = call.argument<List<Map<String, String>>>("people") ?: emptyList()
+                    var inserted = 0
+                    for (person in people) {
+                        val name = person["name"]?.trim().orEmpty()
+                        if (name.isEmpty()) continue
+                        val ops = arrayListOf<ContentProviderOperation>()
+                        ops.add(ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+                            .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                            .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null).build())
+                        ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                            .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                            .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, name).build())
+                        val note = person["note"]?.trim().orEmpty()
+                        if (note.isNotEmpty()) ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                            .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE)
+                            .withValue(ContactsContract.CommonDataKinds.Note.NOTE, note).build())
+                        val url = person["url"]?.trim().orEmpty()
+                        if (url.isNotEmpty()) ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                            .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Website.CONTENT_ITEM_TYPE)
+                            .withValue(ContactsContract.CommonDataKinds.Website.URL, url).build())
+                        contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+                        inserted++
+                    }
+                    result.success(inserted)
+                } catch (e: Exception) { result.success(0) }
             }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.xgroup.app/gallery")
             .setMethodCallHandler { call, result ->

@@ -11,6 +11,7 @@ import '../explore/explore_screen.dart';
 import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
 import '../../data/permission_service.dart';
+import '../../core/strings.dart' show appLanguages;
 import '../account/account_hub_screen.dart';
 import '../auth/sign_in_screen.dart';
 import '../group/avatar_crop.dart';
@@ -18,7 +19,6 @@ import '../group/group_avatar.dart';
 import '../privacy/privacy_settings_screen.dart';
 import 'p6_sections.dart';
 import '../help/help_screen.dart';
-import '../tools/tools_screen.dart';
 import '../updates/updates_screen.dart';
 import '../../core/theme.dart';
 import '../chat/chat_ui.dart';
@@ -173,19 +173,6 @@ class SettingsScreen extends StatelessWidget {
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                   builder: (_) => ExploreScreen(state: state),
-                ),
-              ),
-            ),
-            ListTile(
-              leading: const Icon(Icons.storefront_outlined),
-              title: const Text('Business & creator tools'),
-              subtitle: const Text(
-                'Profile, hours, catalog, quick replies, lists, '
-                'manual orders. No online payments.',
-              ),
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => ToolsScreen(state: state),
                 ),
               ),
             ),
@@ -976,41 +963,58 @@ class _AppearanceSection extends StatelessWidget {
           ],
         ),
       ),
-      SwitchListTile(
-        title: Text(state.strings.enterIsSend),
-        value: state.enterSend,
-        onChanged: state.setEnterSend,
-      ),
       ListTile(
         leading: const Icon(Icons.language),
         title: Text(state.strings.languageLabel),
-        subtitle: Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: SegmentedButton<String>(
-                segments: [
-                  ButtonSegment(
-                    value: 'system',
-                    label: Text(state.strings.systemDefault),
+        subtitle: Text(
+          state.language == 'system'
+              ? state.strings.systemDefault
+              : appLanguages
+                        .where((l) => l.code == state.language)
+                        .map((l) => '${l.nativeName} · ${l.englishName}')
+                        .firstOrNull ??
+                    state.language,
+        ),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () async {
+          final choice = await showModalBottomSheet<String>(
+            context: context,
+            isScrollControlled: true,
+            builder: (context) => SafeArea(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  ListTile(
+                    title: Text(
+                      state.strings.languageLabel,
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: const Text(
+                      'Core screens translate now; long-tail text falls back to English/Hindi.',
+                    ),
                   ),
-                  ButtonSegment(
-                    value: 'en',
-                    label: Text(state.strings.english),
+                  ListTile(
+                    title: Text(state.strings.systemDefault),
+                    trailing: state.language == 'system'
+                        ? const Icon(Icons.check)
+                        : null,
+                    onTap: () => Navigator.pop(context, 'system'),
                   ),
-                  ButtonSegment(
-                    value: 'hi',
-                    label: Text(state.strings.hindiName),
-                  ),
+                  for (final l in appLanguages)
+                    ListTile(
+                      title: Text(l.nativeName),
+                      subtitle: Text(l.englishName),
+                      trailing: state.language == l.code
+                          ? const Icon(Icons.check)
+                          : null,
+                      onTap: () => Navigator.pop(context, l.code),
+                    ),
                 ],
-                selected: {state.language},
-                onSelectionChanged: (v) => state.setLanguage(v.first),
               ),
             ),
-          ),
-        ),
+          );
+          if (choice != null) await state.setLanguage(choice);
+        },
       ),
       ListTile(
         leading: const Icon(Icons.text_fields),

@@ -11,6 +11,7 @@ import '../../core/theme.dart';
 import '../../data/media_store.dart';
 import '../../data/models.dart';
 import '../../data/p6_settings.dart';
+import '../../data/proxy_config.dart';
 
 /// Phase-6 settings sections: Chats, Appearance extras,
 /// Notifications extras, Storage & data extras. Kept in one
@@ -116,6 +117,15 @@ class P6ChatsSection extends StatelessWidget {
             'mono': 'Monospace',
           },
           onChanged: (v) => state.updateP6(p6.copyWith(fontFamily: v)),
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.keyboard_return),
+          title: Text(state.strings.enterIsSend),
+          subtitle: const Text(
+            'On: Enter sends. Off: Enter adds a new line. Hardware keyboards follow the same rule.',
+          ),
+          value: state.enterSend,
+          onChanged: state.setEnterSend,
         ),
         SwitchListTile(
           secondary: const Icon(Icons.emoji_emotions_outlined),
@@ -564,6 +574,66 @@ class _P6StorageExtrasState extends State<P6StorageExtras> {
     if (mounted) setState(() => _usage = usage);
   }
 
+  Future<ProxyConfig?> _proxyDialog(BuildContext context, P6Settings p6) async {
+    final host = TextEditingController(text: p6.proxyHost);
+    final port = TextEditingController(
+      text: p6.proxyPort == 0 ? '' : '${p6.proxyPort}',
+    );
+    String? error;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setLocal) => AlertDialog(
+          title: const Text('Proxy'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'HTTP proxy for restricted networks. Applies to server/media/WebSocket relay traffic; MQTT remains direct fallback. No proxy is provided by X Group.',
+              ),
+              TextField(
+                controller: host,
+                autocorrect: false,
+                decoration: const InputDecoration(labelText: 'Proxy host'),
+              ),
+              TextField(
+                controller: port,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(
+                  labelText: 'Port',
+                  errorText: error,
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                error = ProxyConfig.validate(host.text, port.text);
+                if (error != null) {
+                  setLocal(() {});
+                  return;
+                }
+                Navigator.pop(context, true);
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return null;
+    return ProxyConfig(
+      enabled: true,
+      host: host.text.trim(),
+      port: int.parse(port.text.trim()),
+    );
+  }
+
   static const _capOptions = <String, String>{
     '0': 'No limit',
     '5': 'Up to 5 MB',
@@ -640,6 +710,68 @@ class _P6StorageExtrasState extends State<P6StorageExtras> {
             p6.copyWith(autoDownloadMaxMbMobile: int.parse(v)),
           ),
         ),
+        const Divider(),
+        SwitchListTile(
+          secondary: const Icon(Icons.cloud_outlined),
+          title: const Text('Cloud storage'),
+          subtitle: Text(
+            p6.cloudStorageEnabled
+                ? 'On: encrypted identity/account backup only. Chats and media stay on this phone; server is a temporary relay.'
+                : 'Off by default. Chats and media stay on this phone; server disk stays minimal.',
+          ),
+          value: p6.cloudStorageEnabled,
+          onChanged: (v) => state.updateP6(
+            p6.copyWith(
+              cloudStorageEnabled: v,
+              backupFrequency: v
+                  ? (p6.backupFrequency == 'off'
+                        ? 'always'
+                        : p6.backupFrequency)
+                  : 'off',
+            ),
+          ),
+        ),
+        SwitchListTile(
+          secondary: const Icon(Icons.vpn_lock_outlined),
+          title: const Text('Proxy'),
+          subtitle: Text(
+            p6.proxyEnabled
+                ? 'On: ${p6.proxyHost}:${p6.proxyPort} for HTTP/WebSocket relay traffic. MQTT stays direct as fallback.'
+                : 'For restricted networks. Off by default.',
+          ),
+          value: p6.proxyEnabled,
+          onChanged: (v) async {
+            if (!v) {
+              await state.updateP6(p6.copyWith(proxyEnabled: false));
+              return;
+            }
+            final cfg = await _proxyDialog(context, p6);
+            if (cfg != null) {
+              await state.updateP6(
+                p6.copyWith(
+                  proxyEnabled: true,
+                  proxyHost: cfg.host,
+                  proxyPort: cfg.port,
+                ),
+              );
+            }
+          },
+        ),
+        if (p6.proxyHost.isNotEmpty)
+          ListTile(
+            leading: const Icon(Icons.settings_ethernet),
+            title: const Text('Proxy settings'),
+            subtitle: Text('${p6.proxyHost}:${p6.proxyPort}'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () async {
+              final cfg = await _proxyDialog(context, p6);
+              if (cfg != null) {
+                await state.updateP6(
+                  p6.copyWith(proxyHost: cfg.host, proxyPort: cfg.port),
+                );
+              }
+            },
+          ),
         P6ChoiceTile(
           title: 'When roaming',
           value: '${p6.autoDownloadMaxMbRoaming}',

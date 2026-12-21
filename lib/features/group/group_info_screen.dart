@@ -7,6 +7,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../../app/app_state.dart';
 import '../../core/theme.dart';
@@ -17,6 +18,8 @@ import '../../data/group_roles.dart';
 import '../../data/group_service.dart';
 import '../../data/image_compressor.dart';
 import '../../data/media_store.dart';
+import '../../data/member_contacts.dart';
+import '../../data/permission_service.dart';
 import '../../data/models.dart';
 import '../home/home_screen.dart';
 import '../privacy/report_dialog.dart';
@@ -532,8 +535,21 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         ),
       const Divider(),
       ListTile(
+        leading: const Icon(Icons.contacts_outlined),
+        title: const Text('Add members to contacts'),
+        subtitle: const Text(
+          'Save selected members to phone contacts, or export a vCard file',
+        ),
+        onTap: () => _addToContactsSheet(data),
+      ),
+      ListTile(
         leading: const Icon(Icons.history),
         title: const Text('View member changes'),
+        subtitle: Text(
+          data.changes.isEmpty
+              ? 'Joins, leaves, roles, removals and bans recorded on this phone'
+              : '${data.changes.length} change(s) recorded on this phone',
+        ),
         onTap: () => _memberChangesSheet(data),
       ),
       if (data.can(GroupPerm.viewAudit))
@@ -1350,6 +1366,146 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         ),
       ),
     );
+  }
+
+  Future<void> _addToContactsSheet(GroupInfoData data) async {
+    final candidates = data.members.where((m) => !m.isMe).toList();
+    if (candidates.isEmpty) {
+      _snack('No other members seen on this phone yet.');
+      return;
+    }
+    final selected = candidates.map((m) => m.id).toSet();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setLocal) => SafeArea(
+          child: SizedBox(
+            height: MediaQuery.sizeOf(context).height * 0.75,
+            child: Column(
+              children: [
+                const ListTile(
+                  title: Text('Add members to contacts'),
+                  subtitle: Text(
+                    'Only name, @username, code and profile link are saved. X Group has no phone numbers. This may create duplicates if already saved.',
+                  ),
+                ),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: candidates.length,
+                    itemBuilder: (context, i) {
+                      final m = candidates[i];
+                      return CheckboxListTile(
+                        value: selected.contains(m.id),
+                        title: Text(m.name),
+                        subtitle: Text(
+                          [
+                            if (m.username != null) '@${m.username}',
+                            if (m.code != null) m.code!,
+                          ].join(' · '),
+                        ),
+                        onChanged: (v) => setLocal(
+                          () => v == true
+                              ? selected.add(m.id)
+                              : selected.remove(m.id),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: selected.isEmpty
+                              ? null
+                              : () async {
+                                  Navigator.pop(context);
+                                  await _exportVCard(
+                                    candidates
+                                        .where((m) => selected.contains(m.id))
+                                        .toList(),
+                                  );
+                                },
+                          child: const Text('Export vCard'),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FilledButton(
+                          onPressed: selected.isEmpty
+                              ? null
+                              : () async {
+                                  Navigator.pop(context);
+                                  await _insertContacts(
+                                    candidates
+                                        .where((m) => selected.contains(m.id))
+                                        .toList(),
+                                  );
+                                },
+                          child: const Text('Add to contacts'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _exportVCard(List<GroupMember> members) async {
+    try {
+      final dir = await getTemporaryDirectory();
+      final file = File(
+        '${dir.path}/x-group-members-${DateTime.now().millisecondsSinceEpoch}.vcf',
+      );
+      await file.writeAsString(MemberContacts.vCards(members));
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [XFile(file.path, mimeType: 'text/vcard')],
+          text: 'X Group members vCard',
+        ),
+      );
+    } catch (_) {
+      _snack('vCard export failed.');
+    }
+  }
+
+  Future<void> _insertContacts(List<GroupMember> members) async {
+    final perm = await state.permissions.request(AppPermission.contacts);
+    if (!perm.usable) {
+      _snack('Contacts permission not allowed — exporting a vCard instead.');
+      await _exportVCard(members);
+      return;
+    }
+    try {
+      const channel = MethodChannel('dev.xgroup.app/contacts');
+      final inserted = await channel.invokeMethod<int>('insertContacts', {
+        'people': [
+          for (final m in members)
+            {
+              'name': m.name,
+              'note': MemberContacts.noteFor(m),
+              'url': MemberContacts.profileUrl(m),
+            },
+        ],
+      });
+      if (inserted != null && inserted > 0) {
+        _snack('Added $inserted member(s) to phone contacts.');
+      } else {
+        _snack('Could not write contacts here — exporting a vCard instead.');
+        await _exportVCard(members);
+      }
+    } catch (_) {
+      _snack('Could not write contacts here — exporting a vCard instead.');
+      await _exportVCard(members);
+    }
   }
 
   Future<void> _memberChangesSheet(GroupInfoData data) async {

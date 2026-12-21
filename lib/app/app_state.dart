@@ -32,6 +32,7 @@ import '../data/models.dart';
 import '../data/permission_service.dart';
 import '../data/notification_service.dart';
 import '../data/p6_settings.dart';
+import '../data/proxy_config.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import '../data/privacy/app_lock_service.dart';
 import '../data/privacy/privacy_database.dart';
@@ -138,15 +139,20 @@ class AppState extends ChangeNotifier {
   /// Settings parity (slice 7), persisted on-device.
   String themeMode = 'system'; // system|light|dark
   String chatWallpaper = 'doodle'; // doodle|plain|marigold
-  String language = 'en'; // system|en|hi
+  String language = 'en'; // system|en|hi|mr|gu|ta|bn|te|kn|ml|pa|ur
   double textScale = 1.0; // accessibility, 0.85–1.4
 
   /// Resolved UI language: 'system' follows the phone locale
   /// (Hindi phones get Hindi, everything else English — the two
   /// shipped translations; never a guessed third language).
-  String get effectiveLanguage => language == 'system'
-      ? (PlatformDispatcher.instance.locale.languageCode == 'hi' ? 'hi' : 'en')
-      : language;
+  String get effectiveLanguage {
+    if (language != 'system') {
+      return supportedLanguageCodes.contains(language) ? language : 'en';
+    }
+    final sys = PlatformDispatcher.instance.locale.languageCode;
+    return supportedLanguageCodes.contains(sys) ? sys : 'en';
+  }
+
   AppStrings get strings => AppStrings(effectiveLanguage);
 
   /// Phase-6 settings (privacy audiences, chats, appearance,
@@ -1859,7 +1865,9 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> setLanguage(String value) async {
-    language = const {'system', 'hi'}.contains(value) ? value : 'en';
+    language = value == 'system' || supportedLanguageCodes.contains(value)
+        ? value
+        : 'en';
     await db.setSetting('language', language);
     notifyListeners();
   }
@@ -1895,6 +1903,13 @@ class AppState extends ChangeNotifier {
       statusTone: p6.statusTone,
     );
     sync?.p6 = p6;
+    installProxy(
+      ProxyConfig(
+        enabled: p6.proxyEnabled,
+        host: p6.proxyHost,
+        port: p6.proxyPort,
+      ),
+    );
   }
 
   /// Persist + apply a phase-6 settings change everywhere it is
@@ -4071,7 +4086,9 @@ class AppState extends ChangeNotifier {
     }
     final lang = raw['language'];
     if (lang == 'en' || lang == 'hi' || lang == 'system') {
-      language = lang as String;
+      language = lang == 'system' || supportedLanguageCodes.contains(lang)
+          ? lang as String
+          : 'en';
       await db.setSetting('language', language);
     }
     final wallpaper = raw['chat_wallpaper'];
