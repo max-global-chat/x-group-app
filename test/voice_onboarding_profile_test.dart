@@ -94,7 +94,7 @@ Future<void> _show(WidgetTester tester, Finder finder) async {
 void main() {
   group('voice-guided create account', () {
     testWidgets('language first, Hindi steps spoken, focus/mute/replay/skip, '
-        'ack gates create + Google', (tester) async {
+        'ack gates create, Google tap = agree', (tester) async {
       _bigSurface(tester);
       late AppState state;
       await tester.runAsync(() async => state = await _makeState());
@@ -106,20 +106,18 @@ void main() {
       );
       await tester.pump();
 
-      // Sign-in: Google gated by disclaimer ack, password not.
+      // Sign-in: Google asks nothing — enabled without any ack
+      // checkbox; tap = agree, stated under the button.
       final google = tester.widget<FilledButton>(
         find.byKey(const Key('google-sign-in')),
       );
-      expect(google.onPressed, isNull);
-      expect(find.byKey(const Key('signin-disclaimer-ack')), findsOneWidget);
-      // Compact on sign-in: full disclaimer behind Read.
-      await tester.ensureVisible(find.byKey(const Key('disclaimer-read')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('disclaimer-read')));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('always find you'), findsOneWidget);
-      await tester.tap(find.text('OK'));
-      await tester.pumpAndSettle();
+      expect(google.onPressed, isNotNull);
+      expect(find.byKey(const Key('signin-disclaimer-ack')), findsNothing);
+      expect(find.byKey(const Key('google-tap-agree')), findsOneWidget);
+      expect(
+        find.textContaining('By continuing with Google you agree'),
+        findsOneWidget,
+      );
 
       // Create mode: language cards before any field/Google.
       await _show(tester, find.text('New here? Create account'));
@@ -168,7 +166,8 @@ void main() {
       await _settle(tester);
       expect(tts.spoken.last.$1, contains('खोजकर आपको हमेशा'));
 
-      // Create + Google stay disabled until ack ticked.
+      // Create stays disabled until ack ticked (Google remains
+      // tap = agree, no ack needed).
       await _show(tester, find.byKey(const Key('auth-submit')));
       expect(
         tester
