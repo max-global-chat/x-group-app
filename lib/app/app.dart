@@ -8,8 +8,8 @@ import '../core/theme.dart';
 import '../data/notification_service.dart';
 import '../data/group_meta.dart';
 import '../data/models.dart';
-import '../features/auth/onboarding_screen.dart';
 import '../features/auth/sign_in_screen.dart';
+import '../features/auth/welcome_screen.dart';
 import '../features/explore/explore_screen.dart';
 import '../features/group/join_screen.dart';
 import '../features/home/home_screen.dart';
@@ -522,7 +522,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
       );
     }
     if (!_setupDone && widget.state.needsIdentitySetup) {
-      return SetupIdScreen(
+      return WelcomeScreen(
         state: widget.state,
         onDone: () {
           if (!mounted) return;

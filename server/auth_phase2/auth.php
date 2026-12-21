@@ -1540,8 +1540,9 @@ function xg_auth2_handle($method, $parts) {
 
     /* POST /auth/v2/google — primary sign-in. ID token verified
        against Google JWKS; audience allow-list from private
-       config. First time: needsUsername (no session minted)
-       unless a username is supplied. Links by google_sub, then
+       config. First time: a unique username is auto-generated
+       from the Google name/email and claimed silently —
+       the user is never asked (21 Dec). Links by google_sub, then
        by verified email. Releases the Google-wrap secret only
        to this authenticated session when the user opted in. */
     if ($method === 'POST' && $route === 'google') {
@@ -1614,17 +1615,14 @@ function xg_auth2_handle($method, $parts) {
         if (!$account) {
             $username = xg_auth2_normalize_username($body['username'] ?? '');
             if ($username === '') {
-                /* No session yet. suggestedUsername (from the
-                   Google display name, else email local-part) is
-                   DB-checked free, as is every suggestion. */
+                /* Auto-claim: DB-checked free username from the
+                   Google display name, else email local-part.
+                   No prompt; editable later in Settings. The
+                   taken/race paths below still return fresh
+                   suggestions and the client retries silently. */
                 $pick = xg_auth2_google_username_suggestion(
                     $pdo, $claims['name'] ?? '', $email);
-                xg_json(array('ok' => true, 'needsUsername' => true,
-                    'email' => $email,
-                    'emailVerified' => true,
-                    'displayName' => $claims['name'] ?? '',
-                    'suggestedUsername' => $pick['suggestedUsername'],
-                    'suggestions' => $pick['suggestions']));
+                $username = $pick['suggestedUsername'];
             }
             if (xg_auth2_username_reason($username) !== null) {
                 $pick = xg_auth2_google_username_suggestion(

@@ -837,7 +837,15 @@ class AppState extends ChangeNotifier {
   }
 
   @override
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
   void dispose() {
+    _disposed = true;
     _backupTimer?.cancel();
     _backupDebounce?.cancel();
     _gapTimer?.cancel();
@@ -5056,13 +5064,11 @@ class AppState extends ChangeNotifier {
   /// Google primary sign-in: one-tap account picker -> ID token
   /// -> server JWKS verification ([ApiClient.googleLogin]).
   ///
-  /// First time (server replies needsUsername, or the supplied
-  /// username is taken) this throws [GoogleUsernameNeeded] with
-  /// an auto-generated username from the Google display name /
-  /// email local part, availability-checked with numeric
-  /// suffixes; the UI prefills it editable and calls again with
-  /// the confirmed [username] — the pending Google identity is
-  /// held in memory only, so the picker does not re-open.
+  /// First time the unique username is auto-generated from the
+  /// Google display name / email local part and claimed
+  /// silently (server suggestion first, numeric suffixes on
+  /// collision) — the user is never asked for a name or
+  /// username and lands straight in chats.
   ///
   /// Google sign-in enables Google backup (google-wrap) BY
   /// DEFAULT and auto-backs-up right after login, so deleting /
@@ -5072,33 +5078,48 @@ class AppState extends ChangeNotifier {
   /// tap; it can be turned off in Account settings. A backup
   /// this device cannot open is never overwritten to do this.
   Future<String> signInWithGoogle({String? username}) async {
-    final wanted = username == null ? null : Usernames.normalize(username);
+    var wanted = username == null ? null : Usernames.normalize(username);
     // Confirming a username reuses the pending picker result;
     // a fresh tap (no username) always shows the picker.
     final google = (wanted != null && _pendingGoogle != null)
         ? _pendingGoogle!
         : await googleGateway.signIn();
     _pendingGoogle = google;
-    final AuthResult result;
-    try {
-      result = await api.googleLogin(
-        google.idToken,
-        username: wanted,
-        deviceId: identity.deviceId,
-        deviceLabel: 'This phone',
-        pubkey: identity.publicKeyHex,
-      );
-    } on ApiException catch (e) {
-      if (e.code == 'username_taken' || e.code == 'bad_username') {
-        throw await _googleUsernameNeeded(
+    // Google asks for NOTHING else (21 Dec): a first sign-in
+    // auto-claims the server-suggested unique username (or a
+    // locally generated one on an old server), retrying the
+    // next suggestion if one was just taken. No name/username
+    // prompt ever reaches the UI; both stay editable in
+    // Settings afterwards.
+    final tried = <String>{};
+    late AuthResult result;
+    while (true) {
+      try {
+        result = await api.googleLogin(
+          google.idToken,
+          username: wanted,
+          deviceId: identity.deviceId,
+          deviceLabel: 'This phone',
+          pubkey: identity.publicKeyHex,
+        );
+      } on ApiException catch (e) {
+        if (e.code != 'username_taken' && e.code != 'bad_username') {
+          rethrow;
+        }
+        if (wanted != null) tried.add(wanted);
+        final needed = await _googleUsernameNeeded(
           google,
           serverSuggestions: e.suggestions,
         );
+        wanted = needed.suggestions.firstWhere(
+          (u) => !tried.contains(u),
+          orElse: () => '',
+        );
+        if (wanted.isEmpty) rethrow;
+        continue;
       }
-      rethrow;
-    }
-    if (result.needsUsername) {
-      throw await _googleUsernameNeeded(
+      if (!result.needsUsername) break;
+      final needed = await _googleUsernameNeeded(
         google,
         serverSuggestions: [
           if (result.suggestedUsername != null &&
@@ -5107,6 +5128,11 @@ class AppState extends ChangeNotifier {
           ...result.usernameSuggestions,
         ],
       );
+      wanted = needed.suggestions.firstWhere(
+        (u) => !tried.contains(u),
+        orElse: () => needed.suggestedUsername,
+      );
+      tried.add(wanted);
     }
     _pendingGoogle = null;
     final outcome = await _applyAuthResult(
@@ -5116,6 +5142,17 @@ class AppState extends ChangeNotifier {
     if (result.username.isNotEmpty) {
       await _adoptAccountUsername(result.username);
     }
+    // Auto display name from Google (never asked); a restored
+    // or user-chosen name always wins. Editable in Settings.
+    final googleName = google.displayName?.trim() ?? '';
+    if (googleName.isNotEmpty &&
+        (profile.displayName.trim().isEmpty || profile.displayName == 'You')) {
+      try {
+        await setDisplayName(googleName);
+      } catch (_) {}
+    }
+    await ensureProfileCode();
+    await markIdentitySetupDone();
     // Default-on Google backup + immediate auto-backup. Failure
     // never fails the sign-in; it is reported honestly instead.
     String? backupNote;

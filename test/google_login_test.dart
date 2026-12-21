@@ -14,6 +14,7 @@ import 'package:x_group_app/data/database.dart';
 import 'package:x_group_app/data/identity_service.dart';
 import 'package:x_group_app/data/notification_service.dart';
 import 'package:x_group_app/features/auth/sign_in_screen.dart';
+import 'package:x_group_app/features/auth/welcome_screen.dart';
 
 class FakeNotifications extends NotificationService {
   @override
@@ -230,8 +231,8 @@ void main() {
   });
 
   group('google sign-in flow (fake server)', () {
-    test('needsUsername prefill -> confirm -> google-wrap on by '
-        'default + auto-backup; reinstall restores identity', () async {
+    test('needsUsername auto-claims silently -> google-wrap on '
+        'by default + auto-backup; reinstall restores', () async {
       const googleSecret = 'pepperhex.google-sub-123';
       String? uploadedBundle;
       var bundleUploads = 0;
@@ -287,27 +288,16 @@ void main() {
         }),
       );
 
-      // First install: picker -> needsUsername with prefill.
+      // First install: picker -> needsUsername auto-claimed
+      // with NO prompt; name from Google, setup done.
       final gateway = FakeGoogleGateway();
       final first = await makeState(fakeApi(returning: false), gateway);
       addTearDown(first.dispose);
-      GoogleUsernameNeeded? needed;
-      try {
-        await first.signInWithGoogle();
-      } on GoogleUsernameNeeded catch (e) {
-        needed = e;
-      }
-      expect(needed, isNotNull);
-      expect(needed!.suggestedUsername, 'sahil_khan1');
-      expect(needed.suggestions, contains('sahil_khan2'));
-      expect(gateway.calls, 1);
-
-      // Confirm (editable prefill): no second picker, wrap on,
-      // backup uploaded and openable only via the google secret.
-      final outcome = await first.signInWithGoogle(
-        username: needed.suggestedUsername,
-      );
+      final outcome = await first.signInWithGoogle();
       expect(gateway.calls, 1, reason: 'picker must not re-open');
+      expect(first.profile.displayName, 'Sahil Khan');
+      expect(first.identitySetupDone, isTrue);
+      expect(first.needsIdentitySetup, isFalse);
       expect(outcome, contains('Google backup is on'));
       expect(first.googleWrapEnabled, isTrue);
       expect(first.accountUsername, 'sahil_khan1');
@@ -346,7 +336,8 @@ void main() {
       );
     });
 
-    test('local generation when server sends no suggestions', () async {
+    test('local generation auto-claims when server sends no '
+        'suggestions', () async {
       final api = ApiClient(
         client: MockClient((request) async {
           final path = request.url.path;
@@ -354,10 +345,33 @@ void main() {
               ? <String, dynamic>{}
               : jsonDecode(request.body) as Map<String, dynamic>;
           if (path.endsWith('/auth/v2/google')) {
+            if (body['username'] == null) {
+              return http.Response(
+                jsonEncode({'ok': true, 'needsUsername': true}),
+                200,
+              );
+            }
             return http.Response(
-              jsonEncode({'ok': true, 'needsUsername': true}),
+              jsonEncode({
+                'ok': true,
+                'username': body['username'],
+                'token': 'access-token',
+                'refreshToken': 'refresh-token',
+                'email': 'sahil.khan@example.com',
+                'emailVerified': true,
+                'hasPassword': false,
+              }),
               200,
             );
+          }
+          if (path.endsWith('/auth/v2/google-wrap/enable')) {
+            return http.Response(
+              jsonEncode({'ok': true, 'googleSecret': 'pepper.sub'}),
+              200,
+            );
+          }
+          if (path.endsWith('/auth/v2/bundle')) {
+            return http.Response(jsonEncode({'ok': true}), 200);
           }
           if (path.endsWith('/auth/v2/availability')) {
             // sahil_khan taken -> numeric suffix wins.
@@ -375,48 +389,108 @@ void main() {
       );
       final state = await makeState(api, FakeGoogleGateway());
       addTearDown(state.dispose);
-      await expectLater(
-        state.signInWithGoogle(),
-        throwsA(
-          isA<GoogleUsernameNeeded>().having(
-            (e) => e.suggestedUsername,
-            'suggestedUsername',
-            'sahil_khan1',
-          ),
-        ),
-      );
+      await state.signInWithGoogle();
+      expect(state.accountUsername, 'sahil_khan1');
+      expect(state.profile.displayName, 'Sahil Khan');
     });
   });
 
-  group('google sign-in screen', () {
-    testWidgets('disclaimer ack gates Google; needsUsername '
-        'prefills editable username with trade-off text', (tester) async {
+  group('welcome + google sign-in screen', () {
+    testWidgets('fresh first screen is welcome/login, not Create ID; '
+        'Google tap needs no name/username prompt', (tester) async {
       final api = ApiClient(
         client: MockClient((request) async {
           final path = request.url.path;
+          final body = request.body.isEmpty
+              ? <String, dynamic>{}
+              : jsonDecode(request.body) as Map<String, dynamic>;
           if (path.endsWith('/auth/v2/google')) {
+            if (body['username'] == null) {
+              return http.Response(
+                jsonEncode({
+                  'ok': true,
+                  'needsUsername': true,
+                  'suggestedUsername': 'sahil_khan1',
+                  'suggestions': ['sahil_khan1', 'sahil_khan2'],
+                }),
+                200,
+              );
+            }
             return http.Response(
               jsonEncode({
                 'ok': true,
-                'needsUsername': true,
-                'suggestedUsername': 'sahil_khan1',
-                'suggestions': ['sahil_khan1', 'sahil_khan2'],
+                'username': body['username'],
+                'token': 'access-token',
+                'refreshToken': 'refresh-token',
+                'email': 'sahil.khan@example.com',
+                'emailVerified': true,
+                'hasPassword': false,
               }),
               200,
             );
           }
-          if (path.endsWith('/auth/v2/availability')) {
+          if (path.endsWith('/auth/v2/google-wrap/enable')) {
+            // Backup crypto is covered by flow tests above;
+            // fail fast here so the widget test stays quick.
             return http.Response(
-              jsonEncode({
-                'ok': true,
-                'usernameAvailable': true,
-                'suggestions': <String>[],
-              }),
-              200,
+              jsonEncode({'ok': false, 'error': 'unavailable'}),
+              503,
             );
           }
           return http.Response(jsonEncode({'ok': true}), 200);
         }),
+      );
+      late AppState state;
+      await tester.runAsync(
+        () async => state = await makeState(api, FakeGoogleGateway()),
+      );
+      addTearDown(state.dispose);
+      expect(state.needsIdentitySetup, isTrue);
+      tester.view.physicalSize = const Size(900, 6000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      var done = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WelcomeScreen(state: state, onDone: () => done = true),
+        ),
+      );
+      await tester.pump();
+      // Welcome/login first: Google primary, email, create-ID
+      // secondary. No name/username fields anywhere.
+      expect(find.byKey(const Key('welcome-google')), findsOneWidget);
+      expect(find.byKey(const Key('welcome-email')), findsOneWidget);
+      expect(find.byKey(const Key('welcome-create-id')), findsOneWidget);
+      expect(find.byKey(const Key('welcome-disclaimer')), findsOneWidget);
+      expect(find.text('Create your ID'), findsNothing);
+      expect(find.byType(TextField), findsNothing);
+      final google = tester.widget<FilledButton>(
+        find.byKey(const Key('welcome-google')),
+      );
+      expect(google.onPressed, isNotNull, reason: 'tap = agree, no checkbox');
+
+      await tester.tap(find.byKey(const Key('welcome-google')));
+      // Google-wrap backup crypto is slow; wait for completion.
+      for (var i = 0; i < 60 && !done; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(seconds: 1)),
+        );
+        await tester.pump();
+      }
+      await tester.pump();
+      expect(done, isTrue, reason: 'straight to chats');
+      expect(find.byKey(const Key('google-username')), findsNothing);
+      expect(state.accountUsername, 'sahil_khan1');
+      expect(state.profile.displayName, 'Sahil Khan');
+    });
+
+    testWidgets('sign-in Google button tap = agree, no checkbox gate', (
+      tester,
+    ) async {
+      final api = ApiClient(
+        client: MockClient(
+          (request) async => http.Response(jsonEncode({'ok': true}), 200),
+        ),
       );
       late AppState state;
       await tester.runAsync(
@@ -428,50 +502,12 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(MaterialApp(home: SignInScreen(state: state)));
       await tester.pump();
-
-      FilledButton googleButton() =>
-          tester.widget(find.byKey(const Key('google-sign-in')));
-      // No ack -> Google disabled; trade-off stated before tap.
-      expect(googleButton().onPressed, isNull);
+      final google = tester.widget<FilledButton>(
+        find.byKey(const Key('google-sign-in')),
+      );
+      expect(google.onPressed, isNotNull);
+      expect(find.byKey(const Key('google-tap-agree')), findsOneWidget);
       expect(find.byKey(const Key('google-backup-tradeoff')), findsOneWidget);
-      expect(
-        find.textContaining('Google backup turns on by default'),
-        findsOneWidget,
-      );
-
-      await tester.ensureVisible(
-        find.byKey(const Key('signin-disclaimer-ack')),
-      );
-      await tester.tap(find.byKey(const Key('signin-disclaimer-ack')));
-      await tester.pump();
-      expect(googleButton().onPressed, isNotNull);
-
-      await tester.ensureVisible(find.byKey(const Key('google-sign-in')));
-      await tester.tap(find.byKey(const Key('google-sign-in')));
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 500)),
-      );
-      await tester.pump();
-
-      // Prefilled, editable, suggestions offered.
-      final field = find.byKey(const Key('google-username'));
-      expect(field, findsOneWidget);
-      expect(tester.widget<TextField>(field).controller!.text, 'sahil_khan1');
-      expect(find.text('@sahil_khan2'), findsOneWidget);
-      await tester.enterText(field, 'my_own_name');
-      await tester.pump();
-      expect(tester.widget<TextField>(field).controller!.text, 'my_own_name');
-
-      // Un-ticking the disclaimer re-gates Continue.
-      FilledButton submit() =>
-          tester.widget(find.byKey(const Key('auth-submit')));
-      expect(submit().onPressed, isNotNull);
-      await tester.ensureVisible(
-        find.byKey(const Key('signin-disclaimer-ack')),
-      );
-      await tester.tap(find.byKey(const Key('signin-disclaimer-ack')));
-      await tester.pump();
-      expect(submit().onPressed, isNull);
     });
   });
 }
