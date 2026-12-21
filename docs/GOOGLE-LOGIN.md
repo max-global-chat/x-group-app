@@ -13,13 +13,17 @@
   Release SHA-1: `BD:CB:4F:A9:D5:A1:36:5E:CB:52:47:1F:B9:DF:8A:58:E8:BF:9C:26`
   SHA-256: `2D:D8:33:C2:11:08:C8:A7:56:55:6E:30:B7:D0:07:8D:E0:12:F9:B7:C8:7B:4F:26:B3:FF:ED:1C:07:F7:F0:61`
   CI prints the fingerprint each build to catch key changes.
+- ✅ **Android** OAuth client created for `dev.xgroup.app` +
+  the upload SHA-1 above (public ID):
+  `417257532249-e9mt9rmj5t7f9712rcv7ggc2cam4heff.apps.googleusercontent.com`
+  — in `server/auth_phase2/config.php.example`, and the
+  refreshed `android/app/google-services.json` (now carrying
+  both Android + Web OAuth clients) is committed.
 - ⏳ Still needed: (1) set the four GitHub secrets below so CI
   signs with this key (until then builds are debug-signed with
   an unstable SHA-1 and the Google picker fails);
-  (2) create the **Android** OAuth client with the SHA-1
-  above (step 4) and put its ID in server config;
-  (3) server deploy with the web client ID in private
-  `config.php`; (4) publish consent screen before launch.
+  (2) server deploy with both client IDs in private
+  `config.php`; (3) publish consent screen before launch.
 
 GitHub repo → Settings → Secrets and variables → Actions:
 
@@ -124,7 +128,7 @@ Server — private `public_html/api/config.php` only (template:
 
 ```php
 'google_web_client_id'     => '417257532249-gclrke1hh09vntrsde744j05q13293ee.apps.googleusercontent.com',
-'google_android_client_id' => 'REPLACE-WITH-ANDROID-CLIENT-ID.apps.googleusercontent.com',
+'google_android_client_id' => '417257532249-e9mt9rmj5t7f9712rcv7ggc2cam4heff.apps.googleusercontent.com',
 'google_ios_client_id'     => '', // later, with iOS
 ```
 
