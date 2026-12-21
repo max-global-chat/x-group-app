@@ -9,7 +9,9 @@ import '../../data/p6_settings.dart';
 import '../../data/privacy/app_lock_service.dart';
 import '../../data/privacy/privacy_models.dart';
 import '../../data/privacy/two_step_service.dart';
+import '../../data/discoverability.dart';
 import '../home/home_screen.dart' show openChat, openLockedChats;
+import 'discoverability_disclaimer.dart';
 import 'lock_screen.dart';
 
 /// Privacy & security: app lock, locked chats, ghost mode,
@@ -444,23 +446,37 @@ class _PrivacySettingsScreenState extends State<PrivacySettingsScreen> {
                     ? null
                     : (v) => state.setPrivacy(readReceiptsValue: v),
               ),
-              SwitchListTile(
+              // Mandatory discoverability: always-on info, no
+              // switch. The publish state stays honest.
+              ListTile(
+                leading: const Icon(Icons.person_search),
                 title: const Text('Findable in people search'),
-                subtitle: Text(switch (state.directoryPublishState) {
-                  'published' =>
-                    'On — people can find you by name, @username '
-                        'or code',
-                  'pending' => 'On — publishing to people search…',
-                  'pending-server' =>
-                    'On — waiting for the server to accept the '
-                        'listing; people cannot find you yet',
-                  _ =>
-                    'Off by default — nobody can find you in '
-                        'people search',
-                }),
-                value: state.directoryFindable,
-                onChanged: (v) => state.setPrivacy(findable: v),
+                subtitle: Text(
+                  '${switch (state.directoryPublishState) {
+                    'published' => 'On — people can find you by name, '
+                        '@username or code.',
+                    'pending-server' => 'On — waiting for the server to accept '
+                        'the listing; people cannot find you yet.',
+                    _ => 'On — publishing to people search…',
+                  }}\n'
+                  '${DiscoverabilityDisclaimer.alwaysOn(state.effectiveLanguage)}',
+                ),
+                trailing: const Chip(label: Text('Always on')),
               ),
+              if (!state.discoverabilityDisclaimerAcked)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: DiscoverabilityDisclaimerCard(
+                    language: state.effectiveLanguage,
+                    checked: false,
+                    onChanged: (v) async {
+                      if (v) {
+                        await state.acknowledgeDiscoverabilityDisclaimer();
+                        if (mounted) setState(() {});
+                      }
+                    },
+                  ),
+                ),
               _AudienceTile(
                 state: state,
                 settingId: 'lastSeen',
