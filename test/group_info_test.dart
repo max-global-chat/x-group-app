@@ -726,7 +726,7 @@ void main() {
     expect(find.text('Share'), findsOneWidget);
     expect(find.text('Search'), findsOneWidget);
     expect(find.text('Members'), findsOneWidget);
-    expect(find.text('Media'), findsOneWidget);
+    expect(find.text('Media'), findsNothing); // no Media tab
     expect(find.text('Settings'), findsOneWidget);
     expect(find.text('Add group description'), findsOneWidget);
     await tester.scrollUntilVisible(
@@ -768,12 +768,15 @@ void main() {
     );
     expect(find.textContaining('Group created by Asha'), findsOneWidget);
 
-    await tester.tap(find.text('Media'));
-    await tester.pumpAndSettle();
+    // Members/Settings tabs only: Media + Disappearing live
+    // in Settings now.
+    await tester.scrollUntilVisible(
+      find.text('Disappearing messages'),
+      -200,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('Disappearing messages'), findsOneWidget);
-    // Encryption/notifications/media-visibility live in Settings.
-    await tester.tap(find.text('Settings'));
-    await tester.pumpAndSettle();
+    expect(find.text('Media'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('Encryption'),
       200,

@@ -23,6 +23,7 @@ import '../group/group_avatar.dart';
 import 'chat_ui.dart';
 import '../group/group_info_screen.dart';
 import 'chat_gallery_screen.dart';
+import 'contact_info_screen.dart';
 import 'attach_cards.dart';
 import '../privacy/report_dialog.dart';
 import '../../data/privacy/app_lock_service.dart';
@@ -1200,233 +1201,51 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _dmInfo() async {
-    final safety = await widget.state.safetyNumber(_chat);
-    final changed = await widget.state.identityChangedFor(_chat);
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(_chat.title),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (_chat.username != null) Text('@${_chat.username}'),
-            if (_chat.code != null) Text('Code ${_chat.code}'),
-            const SizedBox(height: 12),
-            if (changed)
-              const Text(
-                '⚠️ Safety number changed — confirm with this person '
-                'that this is still their device.',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-            const SizedBox(height: 8),
-            const Text('Safety number'),
-            SelectableText(
-              safety ??
-                  'Waiting for their encryption key. It appears once '
-                      'you exchange messages.',
-              style: const TextStyle(fontFamily: 'monospace'),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Compare it with the other person to be sure you are '
-              'talking to the right device.',
-            ),
-            const Divider(),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.timer_outlined),
-              title: const Text('Disappearing messages'),
-              subtitle: Text(
-                GroupMetaProtocol.disappearLabel(_chat.disappearMs),
-              ),
-              onTap: () async {
-                Navigator.pop(context);
-                await _disappearSheet();
-              },
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(_chat.lockedChat ? Icons.lock_open : Icons.lock),
-              title: Text(_chat.lockedChat ? 'Unlock chat' : 'Lock chat'),
-              onTap: () async {
-                Navigator.pop(context);
-                try {
-                  await widget.state.setChatLocked(_chat, !_chat.lockedChat);
-                } on StateError catch (e) {
-                  _snack(e.message);
-                }
-                await _load();
-              },
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.photo_library_outlined),
-              title: const Text('Media visibility'),
-              subtitle: Text(switch (_chat.mediaVisibility) {
-                'show' => 'Show in gallery',
-                'hide' => 'Keep only in X Group',
-                _ => 'Use app default',
-              }),
-              onTap: () async {
-                Navigator.pop(context);
-                await _mediaSettingsSheet();
-              },
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.download_outlined),
-              title: const Text('Auto-download media'),
-              subtitle: Text(switch (_chat.autoDownload) {
-                'always' => 'Always',
-                'never' => 'Never — tap to download',
-                _ => 'Use app default',
-              }),
-              onTap: () async {
-                Navigator.pop(context);
-                await _mediaSettingsSheet();
-              },
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.block),
-              title: Text(
-                widget.state.isBlockedChat(_chat) ? 'Unblock' : 'Block',
-              ),
-              onTap: () async {
-                Navigator.pop(context);
-                await confirmBlock(context, widget.state, _chat);
-                await _load();
-              },
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.report_outlined),
-              title: Text(widget.state.strings.report),
-              onTap: () async {
-                Navigator.pop(context);
-                await showReportDialog(context, widget.state, chat: _chat);
-                await _load();
-              },
-            ),
-          ],
-        ),
-        actions: [
-          if (changed)
-            TextButton(
-              onPressed: () async {
-                await widget.state.confirmIdentity(_chat);
-                if (context.mounted) Navigator.pop(context);
-              },
-              child: const Text('Confirm identity'),
-            ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Close'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _mediaSettingsSheet() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setSheetState) => SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const ListTile(title: Text('Media in this chat')),
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16),
-                child: Text('Gallery visibility'),
-              ),
-              RadioGroup<String>(
-                groupValue: _chat.mediaVisibility,
-                onChanged: (v) async {
-                  await widget.state.setMediaVisibility(_chat, v!);
-                  setSheetState(() {});
-                  await _load();
-                },
-                child: Column(
-                  children: [
-                    for (final (value, label) in const [
-                      ('default', 'Use app default'),
-                      ('show', 'Show in gallery'),
-                      ('hide', 'Keep only in X Group'),
-                    ])
-                      RadioListTile<String>(value: value, title: Text(label)),
-                  ],
-                ),
-              ),
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16),
-                child: Text('Auto-download'),
-              ),
-              RadioGroup<String>(
-                groupValue: _chat.autoDownload,
-                onChanged: (v) async {
-                  await widget.state.setChatAutoDownload(_chat, v!);
-                  setSheetState(() {});
-                  await _load();
-                },
-                child: Column(
-                  children: [
-                    for (final (value, label) in const [
-                      ('default', 'Use app default'),
-                      ('always', 'Always'),
-                      ('never', 'Never — tap to download'),
-                    ])
-                      RadioListTile<String>(value: value, title: Text(label)),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ContactInfoScreen(state: widget.state, chat: _chat),
       ),
     );
     await _load();
   }
 
-  Future<void> _disappearSheet() async {
-    final choice = await showModalBottomSheet<int>(
-      context: context,
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const ListTile(
-              title: Text('Disappearing messages'),
-              subtitle: Text(
-                'New messages disappear after the timer. '
-                'Older messages stay.',
-              ),
-            ),
-            for (final ms in GroupMetaProtocol.disappearValues)
-              ListTile(
-                title: Text(GroupMetaProtocol.disappearLabel(ms)),
-                trailing: _chat.disappearMs == ms
-                    ? const Icon(Icons.check)
-                    : null,
-                onTap: () => Navigator.pop(context, ms),
-              ),
-          ],
+  /// Tap a group sender's name/avatar: open their full
+  /// contact-info profile directly.
+  Future<void> _openSenderProfile(Message m) async {
+    final pubkey = m.senderPubkey;
+    if (pubkey == null || pubkey.isEmpty) {
+      _snack('Profile is not available for this sender yet.');
+      return;
+    }
+    try {
+      // Resolve @username/code from the group roster when known.
+      Person person = Person(pubkey: pubkey, name: m.sender);
+      try {
+        final data = await widget.state.groups.load(_chat.id);
+        for (final member in data.members) {
+          if (member.pubkey == pubkey) {
+            person = Person(
+              pubkey: pubkey,
+              name: member.name,
+              username: member.username,
+              code: member.code,
+              country: member.country,
+            );
+            break;
+          }
+        }
+      } catch (_) {}
+      final chat = await widget.state.openDm(person);
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ContactInfoScreen(state: widget.state, chat: chat),
         ),
-      ),
-    );
-    if (choice == null || choice == _chat.disappearMs) return;
-    await widget.state.setDmDisappear(_chat, choice);
-    _snack(
-      choice == 0
-          ? 'Disappearing messages off.'
-          : 'New messages will disappear after '
-                '${GroupMetaProtocol.disappearLabel(choice)}.',
-    );
-    await _load();
+      );
+      await _load();
+    } catch (_) {
+      _snack('Could not open this profile.');
+    }
   }
 
   Future<void> _sendPicked(
@@ -2536,14 +2355,27 @@ class _ChatScreenState extends State<ChatScreen> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (!m.mine && widget.chat.kind == ChatKind.group)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 2),
-                    child: Text(
-                      m.sender,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: _senderColor(m.sender, dark),
+                  InkWell(
+                    onTap: () => _openSenderProfile(m),
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          GroupAvatar(name: m.sender, radius: 9),
+                          const SizedBox(width: 5),
+                          Flexible(
+                            child: Text(
+                              m.sender,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: _senderColor(m.sender, dark),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),

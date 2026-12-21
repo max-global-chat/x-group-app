@@ -25,6 +25,7 @@ import '../home/home_screen.dart';
 import '../privacy/report_dialog.dart';
 import '../search/search_screen.dart';
 import '../status/status_screen.dart';
+import '../chat/contact_info_screen.dart';
 import 'avatar_crop.dart';
 import 'group_avatar.dart';
 
@@ -65,7 +66,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 3, vsync: this);
+    _tabs = TabController(length: 2, vsync: this);
     state.addListener(_load);
     unawaited(_load());
   }
@@ -398,7 +399,6 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
                       ],
                     ),
                   ),
-                  Tab(text: state.strings.media),
                   Tab(text: state.strings.settings),
                 ],
               ),
@@ -407,16 +407,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         ],
         body: TabBarView(
           controller: _tabs,
-          children: [
-            _membersTab(data),
-            _MediaTab(
-              state: state,
-              data: data,
-              onChanged: _load,
-              snack: _snack,
-            ),
-            _settingsTab(data),
-          ],
+          children: [_membersTab(data), _settingsTab(data)],
         ),
       ),
     );
@@ -526,10 +517,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         ),
       if (filtered.length > visible.length)
         ListTile(
-          title: Text(
-            'Show more members '
-            '(${visible.length} of ${filtered.length})',
-          ),
+          title: Text('See all (${filtered.length - visible.length} more)'),
           trailing: const Icon(Icons.expand_more),
           onTap: () => setState(() => _memberPages++),
         ),
@@ -623,8 +611,45 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
               backgroundColor: XColors.sendGreen.withValues(alpha: 0.22),
             )
           : null,
-      onTap: () => _memberSheet(data, member),
+      onTap: () => _openMemberProfile(data, member),
     );
+  }
+
+  /// Member tap opens their full contact-info profile
+  /// directly; admin actions stay one tap away inside it.
+  /// Self / unknown-pubkey members keep the actions sheet.
+  Future<void> _openMemberProfile(
+    GroupInfoData data,
+    GroupMember member,
+  ) async {
+    if (member.isMe || member.pubkey == null || member.pubkey!.isEmpty) {
+      await _memberSheet(data, member);
+      return;
+    }
+    try {
+      final chat = await state.openDm(
+        Person(
+          pubkey: member.pubkey!,
+          name: member.name,
+          username: member.username,
+          code: member.code,
+          country: member.country,
+        ),
+      );
+      if (!mounted) return;
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ContactInfoScreen(
+            state: state,
+            chat: chat,
+            onGroupActions: () => _memberSheet(data, member),
+          ),
+        ),
+      );
+      await _load();
+    } catch (_) {
+      _snack('Could not open this profile.');
+    }
   }
 
   Future<void> _memberSheet(GroupInfoData data, GroupMember member) async {
@@ -1654,6 +1679,32 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
           ),
         ),
         ListTile(
+          leading: const Icon(Icons.perm_media_outlined),
+          title: Text(state.strings.media),
+          subtitle: const Text('Photos, storage and auto-download'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => Scaffold(
+                appBar: AppBar(title: Text(state.strings.media)),
+                body: _MediaTab(
+                  state: state,
+                  data: data,
+                  onChanged: _load,
+                  snack: _snack,
+                ),
+              ),
+            ),
+          ),
+        ),
+        ListTile(
+          leading: const Icon(Icons.timer_outlined),
+          title: const Text('Disappearing messages'),
+          subtitle: Text(GroupMetaProtocol.disappearLabel(chat.disappearMs)),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _disappearSheet(data),
+        ),
+        ListTile(
           leading: const Icon(Icons.lock),
           title: Text(state.strings.encryption),
           subtitle: Text(
@@ -1930,6 +1981,50 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
         ),
         const SizedBox(height: 24),
       ],
+    );
+  }
+
+  Future<void> _disappearSheet(GroupInfoData data) async {
+    final canChange = data.iAmAdmin || data.admins.isEmpty;
+    final choice = await showModalBottomSheet<int>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text('Disappearing messages'),
+              subtitle: Text(
+                'While a timer is on, every new message '
+                'disappears after that time. It never deletes '
+                'messages sent before the change.',
+              ),
+            ),
+            for (final value in GroupMetaProtocol.disappearValues)
+              ListTile(
+                title: Text(GroupMetaProtocol.disappearLabel(value)),
+                trailing: data.chat.disappearMs == value
+                    ? const Icon(Icons.check)
+                    : null,
+                enabled: canChange,
+                onTap: () => Navigator.pop(context, value),
+              ),
+            if (!canChange)
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: Text('Only group admins can change the timer.'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || choice == data.chat.disappearMs) return;
+    await _guard(
+      () => state.groups.setDisappear(data.chat.id, choice),
+      choice == 0
+          ? 'Disappearing messages off.'
+          : 'New messages will disappear after '
+                '${GroupMetaProtocol.disappearLabel(choice)}.',
     );
   }
 
