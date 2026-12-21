@@ -3,8 +3,8 @@
 /// agree) — Settings/About/bug reports must never drift apart
 /// again (they showed 1.0.3 / 1.0.4 / 1.0.7 at once).
 abstract final class AppVersion {
-  static const version = '1.2.2';
-  static const build = 15;
+  static const version = '1.2.3';
+  static const build = 16;
   static const full = '$version+$build';
   static const label = 'Version $version';
 }

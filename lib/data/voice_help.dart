@@ -33,6 +33,25 @@ class VoiceHelpTopic {
 
 const voiceHelpTopics = <VoiceHelpTopic>[
   VoiceHelpTopic(
+    id: 'reset-password',
+    titleEn: 'Reset password (forgot it)',
+    titleHi: 'पासवर्ड रीसेट करें (भूल गए हैं)',
+    stepsEn: [
+      'On the sign-in screen, tap Forgot password below the fields.',
+      'Enter your username or email. You will get a reset link or 6-digit code by email, valid for 15 minutes. Check Spam, or tap Resend after 60 seconds.',
+      'Set a new password of at least 8 characters.',
+      'Important: email reset changes your login password only. To open your encrypted backup and restore your identity, you also need your recovery code. Nobody, including us, can see or show that code here.',
+      'Lost both password and recovery code? The old backup cannot be opened. Sign in with Google if you used it, or continue without an account and create a new one.',
+    ],
+    stepsHi: [
+      'साइन-इन स्क्रीन पर, फ़ील्ड के नीचे पासवर्ड भूल गए पर दबाएँ।',
+      'अपना यूज़रनेम या ईमेल लिखें। ईमेल पर रीसेट लिंक या 6 अंकों का कोड आएगा, जो 15 मिनट तक चलेगा। स्पैम फ़ोल्डर देखें, या 60 सेकंड बाद फिर भेजें दबाएँ।',
+      'कम से कम 8 अक्षरों का नया पासवर्ड बनाएँ।',
+      'ध्यान दें: ईमेल रीसेट से सिर्फ लॉगिन पासवर्ड बदलता है। एन्क्रिप्टेड बैकअप खोलने और पहचान वापस पाने के लिए रिकवरी कोड भी चाहिए। वह कोड यहाँ कोई नहीं दिखा सकता, हम भी नहीं।',
+      'पासवर्ड और रिकवरी कोड दोनों खो गए? पुराना बैकअप नहीं खुलेगा। अगर Google से साइन इन किया था तो उसी से करें, या बिना खाते के आगे बढ़कर नया खाता बनाएँ।',
+    ],
+  ),
+  VoiceHelpTopic(
     id: 'change-password',
     titleEn: 'Change your password',
     titleHi: 'अपना पासवर्ड बदलें',

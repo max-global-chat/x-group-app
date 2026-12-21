@@ -24,9 +24,72 @@ import '../updates/updates_screen.dart';
 import '../../core/theme.dart';
 import '../chat/chat_ui.dart';
 
-class SettingsScreen extends StatelessWidget {
-  const SettingsScreen({super.key, required this.state});
+/// Sections a help deep-link can scroll straight to.
+enum SettingsSection {
+  profile,
+  account,
+  password,
+  recovery,
+  privacy,
+  notifications,
+  storage,
+  resetCode,
+}
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key, required this.state, this.focusSection});
   final AppState state;
+  final SettingsSection? focusSection;
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  AppState get state => widget.state;
+  final _sectionKeys = {for (final s in SettingsSection.values) s: GlobalKey()};
+  final _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final focus = widget.focusSection;
+    if (focus != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        // Sections below the fold are not built yet in a lazy
+        // ListView; scroll in steps until the target exists.
+        for (var i = 0; i < 12; i++) {
+          if (!mounted) return;
+          final ctx = _sectionKeys[focus]?.currentContext;
+          if (ctx != null && ctx.mounted) {
+            await Scrollable.ensureVisible(
+              ctx,
+              duration: const Duration(milliseconds: 300),
+              alignment: 0.05,
+            );
+            return;
+          }
+          if (!mounted || !_scroll.hasClients) return;
+          final pos = _scroll.position;
+          await pos.animateTo(
+            (pos.pixels + 600).clamp(0, pos.maxScrollExtent),
+            duration: const Duration(milliseconds: 120),
+            curve: Curves.easeOut,
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+        }
+      });
+    }
+  }
+
+  Widget _section(SettingsSection section, Widget child) =>
+      KeyedSubtree(key: _sectionKeys[section], child: child);
 
   @override
   Widget build(BuildContext context) {
@@ -35,64 +98,71 @@ class SettingsScreen extends StatelessWidget {
       body: AnimatedBuilder(
         animation: state,
         builder: (context, _) => ListView(
+          controller: _scroll,
           children: [
-            ListTile(
-              leading: GroupAvatar(
-                name: state.profile.displayName,
-                logo: state.profile.photo,
-                radius: 26,
-                pending: state.pendingAvatars.contains('profile'),
+            _section(
+              SettingsSection.profile,
+              ListTile(
+                leading: GroupAvatar(
+                  name: state.profile.displayName,
+                  logo: state.profile.photo,
+                  radius: 26,
+                  pending: state.pendingAvatars.contains('profile'),
+                ),
+                title: Text(state.profile.displayName),
+                subtitle: Text(
+                  [
+                    if (state.effectiveUsername != null)
+                      '@${state.effectiveUsername}'
+                          '${state.usernameStatus == 'saved' ? '' : ' (${state.usernameStatus})'}',
+                    if (state.profile.code != null) state.profile.code!,
+                    'ID ${state.identity.fingerprint}',
+                  ].join(' · '),
+                ),
+                trailing: const Icon(Icons.edit),
+                onTap: () => _editProfile(context),
               ),
-              title: Text(state.profile.displayName),
-              subtitle: Text(
-                [
-                  if (state.effectiveUsername != null)
-                    '@${state.effectiveUsername}'
-                        '${state.usernameStatus == 'saved' ? '' : ' (${state.usernameStatus})'}',
-                  if (state.profile.code != null) state.profile.code!,
-                  'ID ${state.identity.fingerprint}',
-                ].join(' · '),
-              ),
-              trailing: const Icon(Icons.edit),
-              onTap: () => _editProfile(context),
             ),
             const Divider(),
-            ListTile(
-              leading: const Icon(Icons.account_circle),
-              title: Text(
-                state.accountUsername == null
-                    ? state.strings.accountRecovery
-                    : 'Signed in as ${state.accountUsername}',
-              ),
-              subtitle: Text(
-                state.accountUsername == null
-                    ? 'Optional — Google, or username/email + password. '
-                          'No phone number.'
-                    : 'Tap to sign out',
-              ),
-              onTap: () async {
-                if (state.accountUsername == null) {
-                  await Navigator.of(context).push<bool>(
-                    MaterialPageRoute(
-                      builder: (_) => SignInScreen(state: state),
-                    ),
-                  );
-                } else {
-                  try {
-                    await state.signOut();
-                    if (context.mounted) _snack(context, 'Signed out.');
-                  } catch (e) {
-                    if (context.mounted) {
-                      _snack(
-                        context,
-                        'Signed out on this phone. The server '
-                        'session may still be active — sign out '
-                        'other devices after signing in again.',
-                      );
+            _section(
+              SettingsSection.account,
+              ListTile(
+                leading: const Icon(Icons.account_circle),
+                title: Text(
+                  state.accountUsername == null
+                      ? state.strings.accountRecovery
+                      : 'Signed in as ${state.accountUsername}',
+                ),
+                subtitle: Text(
+                  state.accountUsername == null
+                      ? 'Optional — Google, or username/email + password. '
+                            'No phone number.'
+                      : 'Tap to sign out',
+                ),
+                onTap: () async {
+                  if (state.accountUsername == null) {
+                    await Navigator.of(context).push<bool>(
+                      MaterialPageRoute(
+                        builder: (_) => SignInScreen(state: state),
+                      ),
+                    );
+                  } else {
+                    try {
+                      await state.signOut();
+                      if (context.mounted) _snack(context, 'Signed out.');
+                    } catch (e) {
+                      if (context.mounted) {
+                        _snack(
+                          context,
+                          'Signed out on this phone. The server '
+                          'session may still be active — sign out '
+                          'other devices after signing in again.',
+                        );
+                      }
                     }
                   }
-                }
-              },
+                },
+              ),
             ),
             ListTile(
               leading: const Icon(Icons.manage_accounts_outlined),
@@ -110,32 +180,38 @@ class SettingsScreen extends StatelessWidget {
               ),
             ),
             if (state.accountUsername != null) ...[
-              ListTile(
-                leading: const Icon(Icons.password),
-                title: Text(
-                  state.hasPassword == false
-                      ? 'Set a password'
-                      : 'Change password',
+              _section(
+                SettingsSection.password,
+                ListTile(
+                  leading: const Icon(Icons.password),
+                  title: Text(
+                    state.hasPassword == false
+                        ? 'Set a password'
+                        : 'Change password',
+                  ),
+                  subtitle: state.hasPassword == false
+                      ? const Text(
+                          'Google-only account: add a password + '
+                          'recovery code as a backup sign-in.',
+                        )
+                      : null,
+                  onTap: () => _changePassword(context),
                 ),
-                subtitle: state.hasPassword == false
-                    ? const Text(
-                        'Google-only account: add a password + '
-                        'recovery code as a backup sign-in.',
-                      )
-                    : null,
-                onTap: () => _changePassword(context),
               ),
-              ListTile(
-                leading: const Icon(Icons.key),
-                title: Text(
-                  state.hasRecoveryCode == true
-                      ? 'New recovery code'
-                      : 'Create recovery code',
+              _section(
+                SettingsSection.recovery,
+                ListTile(
+                  leading: const Icon(Icons.key),
+                  title: Text(
+                    state.hasRecoveryCode == true
+                        ? 'New recovery code'
+                        : 'Create recovery code',
+                  ),
+                  subtitle: const Text(
+                    'Needed if you forget your password. Shown once.',
+                  ),
+                  onTap: () => _regenCode(context),
                 ),
-                subtitle: const Text(
-                  'Needed if you forget your password. Shown once.',
-                ),
-                onTap: () => _regenCode(context),
               ),
               ListTile(
                 leading: const Icon(Icons.delete_outline),
@@ -147,13 +223,19 @@ class SettingsScreen extends StatelessWidget {
                 onTap: () => _deleteAccount(context),
               ),
             ],
-            _PrivacySection(state: state),
+            _section(SettingsSection.privacy, _PrivacySection(state: state)),
             P6ChatsSection(state: state),
-            _NotificationsSection(state: state),
+            _section(
+              SettingsSection.notifications,
+              _NotificationsSection(state: state),
+            ),
             _AppearanceSection(state: state),
             _PermissionsSection(state: state),
-            _StorageSection(state: state),
-            SettingsResetSection(state: state),
+            _section(SettingsSection.storage, _StorageSection(state: state)),
+            _section(
+              SettingsSection.resetCode,
+              SettingsResetSection(state: state),
+            ),
             ListTile(
               leading: const Icon(Icons.donut_large_outlined),
               title: Text(state.strings.updates),
