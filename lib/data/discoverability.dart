@@ -69,11 +69,13 @@ abstract final class DiscoverabilityDisclaimer {
 
   /// One-time notice rule for existing users: anyone who
   /// already has an identity on this phone (setup done, a
-  /// @username/account, or existing chats) and has not yet
-  /// acknowledged sees the notice once. Brand-new users
-  /// acknowledge inside ID setup instead, so they are not
-  /// gated twice; if they skip setup, they become "existing"
-  /// and the notice applies.
+  /// confirmed @username/account, or existing chats) and has
+  /// not yet acknowledged sees the notice once, at that gate
+  /// on open. A username draft being typed is not an existing
+  /// identity and must never trigger it mid-entry. Brand-new
+  /// users acknowledge inside ID setup instead, so they are
+  /// not gated twice; if they skip setup, they become
+  /// "existing" and the notice applies.
   static bool needsOneTimeNotice({
     required bool acknowledged,
     required bool hasExistingIdentity,

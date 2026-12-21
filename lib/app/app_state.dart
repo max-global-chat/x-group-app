@@ -182,9 +182,15 @@ class AppState extends ChangeNotifier {
   /// existing users get the one-time notice on open.
   bool discoverabilityDisclaimerAcked = false;
 
+  /// A username *draft* (usernamePending, saved on every
+  /// keystroke so it is never re-asked) is NOT an existing
+  /// identity. Counting it here made the one-time disclaimer
+  /// gate replace the setup screen after the first character
+  /// was typed, so a full username could never be entered.
+  /// Only a confirmed @username counts.
   bool get _hasExistingIdentity =>
       identitySetupDone ||
-      effectiveUsername != null ||
+      profile.username != null ||
       accountUsername != null ||
       chats.any((c) => c.kind != ChatKind.saved);
 
@@ -361,11 +367,14 @@ class AppState extends ChangeNotifier {
   /// Notifications denied after the first-open flow (home banner).
   bool notificationsDenied = false;
 
+  /// A saved username draft does not finish setup: typing the
+  /// first character must never swap the setup form (and its
+  /// inline disclaimer ack) for another gate mid-entry. The
+  /// draft is prefilled here until Create/Skip is tapped.
   bool get needsIdentitySetup =>
       ready &&
       !identitySetupDone &&
       profile.username == null &&
-      usernamePending == null &&
       accountUsername == null &&
       chats.where((c) => c.kind != ChatKind.saved).isEmpty;
 
@@ -936,7 +945,18 @@ class AppState extends ChangeNotifier {
   /// so it is always prefilled and never re-asked.
   Future<void> saveUsernameDraft(String raw) async {
     final draft = Usernames.normalize(raw);
-    if (draft.isEmpty) return;
+    if (draft.isEmpty) {
+      // Clearing the field clears the draft too, so a stale
+      // one-character draft is never resurrected as prefill.
+      // A confirmed @username is untouched.
+      if (usernamePending != null) {
+        await _persistUsername(
+          null,
+          profile.username != null ? 'saved' : 'none',
+        );
+      }
+      return;
+    }
     final valid = Usernames.validate(draft) == null;
     await _persistUsername(draft, valid ? 'pending' : 'invalid');
   }
