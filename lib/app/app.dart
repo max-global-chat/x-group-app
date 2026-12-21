@@ -12,6 +12,7 @@ import '../features/auth/onboarding_screen.dart';
 import '../features/explore/explore_screen.dart';
 import '../features/group/join_screen.dart';
 import '../features/home/home_screen.dart';
+import '../features/privacy/discoverability_disclaimer.dart';
 import '../features/privacy/lock_screen.dart';
 import '../features/updates/channel_screen.dart';
 import '../features/updates/updates_screen.dart';
@@ -188,6 +189,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
       widget.state.ready &&
       _needsPermissions == false &&
       (_setupDone || !widget.state.needsIdentitySetup) &&
+      !widget.state.needsDiscoverabilityNotice &&
       !widget.state.appLock.locked;
 
   /// Deep link wins over last-chat restore, but only after
@@ -438,6 +440,18 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
         onDone: () {
           if (!mounted) return;
           setState(() => _setupDone = true);
+          unawaited(_maybeHandlePending());
+        },
+      );
+    }
+    // Existing users who predate mandatory discoverability:
+    // one-time disclaimer notice, then never again.
+    if (widget.state.needsDiscoverabilityNotice) {
+      return DiscoverabilityNoticeScreen(
+        state: widget.state,
+        onDone: () {
+          if (!mounted) return;
+          setState(() {});
           unawaited(_maybeHandlePending());
         },
       );

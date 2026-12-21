@@ -8,6 +8,7 @@ import 'dart:async';
 import '../../app/app_state.dart';
 import '../../data/account_service.dart';
 import '../../data/auth/profile_photo.dart';
+import '../privacy/discoverability_disclaimer.dart';
 import 'handle_card.dart';
 
 /// Post-signup onboarding: photo or avatar, bio, invite link/QR.
@@ -24,6 +25,7 @@ class OnboardingScreen extends StatefulWidget {
 class _OnboardingScreenState extends State<OnboardingScreen> {
   final _bio = TextEditingController();
   int _avatarColor = 0;
+  bool _disclaimerAcked = false;
   static const _colors = [
     Colors.deepOrange,
     Colors.teal,
@@ -38,6 +40,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     super.initState();
     _bio.text = widget.state.profile.bio ?? '';
     _avatarColor = widget.state.avatarColorIndex;
+    _disclaimerAcked = widget.state.discoverabilityDisclaimerAcked;
     _bio.addListener(() => setState(() {})); // bio preview is live
   }
 
@@ -74,7 +77,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   }
 
   Future<void> _finish() async {
+    if (!_disclaimerAcked) return;
     try {
+      await widget.state.acknowledgeDiscoverabilityDisclaimer();
       await widget.state.setBio(_bio.text);
       await widget.state.setAvatarColorIndex(_avatarColor);
       await widget.state.markOnboardingDone();
@@ -179,12 +184,26 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
             ),
           ],
           const SizedBox(height: 16),
-          FilledButton(onPressed: _finish, child: const Text('Done')),
+          DiscoverabilityDisclaimerCard(
+            language: widget.state.effectiveLanguage,
+            checked: _disclaimerAcked,
+            onChanged: widget.state.discoverabilityDisclaimerAcked
+                ? null
+                : (v) => setState(() => _disclaimerAcked = v),
+          ),
+          const SizedBox(height: 16),
+          FilledButton(
+            onPressed: _disclaimerAcked ? _finish : null,
+            child: const Text('Done'),
+          ),
           TextButton(
-            onPressed: () async {
-              await widget.state.markOnboardingDone();
-              if (context.mounted) Navigator.of(context).pop(false);
-            },
+            onPressed: _disclaimerAcked
+                ? () async {
+                    await widget.state.acknowledgeDiscoverabilityDisclaimer();
+                    await widget.state.markOnboardingDone();
+                    if (context.mounted) Navigator.of(context).pop(false);
+                  }
+                : null,
             child: const Text('Skip for now'),
           ),
         ],
@@ -194,8 +213,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
 }
 
 /// First-open one-tap ID: name + @username (live check) +
-/// generated 4-char code. Skippable — Home keeps a banner
-/// until an ID exists. No account, no phone number.
+/// generated 4-char code. The mandatory-discoverability
+/// disclaimer must be acknowledged to create or skip.
+/// No account, no phone number.
 class SetupIdScreen extends StatefulWidget {
   const SetupIdScreen({super.key, required this.state, required this.onDone});
   final AppState state;
@@ -209,7 +229,7 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
   final _username = TextEditingController();
   Timer? _debounce;
   bool _busy = false;
-  bool _findable = false;
+  bool _disclaimerAcked = false;
   bool? _available;
   String? _error;
   String? _code;
@@ -220,6 +240,7 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
     final profile = widget.state.profile;
     if (profile.displayName != 'You') _name.text = profile.displayName;
     _username.text = widget.state.effectiveUsername ?? '';
+    _disclaimerAcked = widget.state.discoverabilityDisclaimerAcked;
     unawaited(
       widget.state.ensureProfileCode().then((code) {
         if (mounted) setState(() => _code = code);
@@ -272,6 +293,13 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
 
   Future<void> _create() async {
     if (_busy) return;
+    if (!_disclaimerAcked) {
+      setState(
+        () => _error =
+            'Please acknowledge that everyone on X Group can find you.',
+      );
+      return;
+    }
     final name = _name.text.trim();
     final username = Usernames.normalize(_username.text);
     if (name.isEmpty) {
@@ -300,7 +328,7 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
           ).showSnackBar(SnackBar(content: Text(e.message)));
         }
       }
-      await widget.state.setPrivacy(findable: _findable);
+      await widget.state.acknowledgeDiscoverabilityDisclaimer();
       await widget.state.markIdentitySetupDone();
       if (mounted) widget.onDone();
     } catch (e) {
@@ -317,6 +345,8 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
   }
 
   Future<void> _skip() async {
+    if (!_disclaimerAcked) return;
+    await widget.state.acknowledgeDiscoverabilityDisclaimer();
     await widget.state.markIdentitySetupDone();
     if (mounted) widget.onDone();
   }
@@ -372,14 +402,12 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
               title: Text('Your code: ${_code ?? '····'}'),
               subtitle: const Text('Share it so friends can find you.'),
             ),
-            SwitchListTile(
-              title: const Text('Findable by search'),
-              subtitle: const Text(
-                'Let people find you by name, @username or code. '
-                'Off means only people with your link can reach you.',
-              ),
-              value: _findable,
-              onChanged: (v) => setState(() => _findable = v),
+            DiscoverabilityDisclaimerCard(
+              language: widget.state.effectiveLanguage,
+              checked: _disclaimerAcked,
+              onChanged: widget.state.discoverabilityDisclaimerAcked
+                  ? null
+                  : (v) => setState(() => _disclaimerAcked = v),
             ),
             if (_error != null) ...[
               const SizedBox(height: 8),
@@ -390,11 +418,11 @@ class _SetupIdScreenState extends State<SetupIdScreen> {
             ],
             const SizedBox(height: 20),
             FilledButton(
-              onPressed: _busy ? null : _create,
+              onPressed: _busy || !_disclaimerAcked ? null : _create,
               child: Text(_busy ? 'Creating…' : 'Create my ID'),
             ),
             TextButton(
-              onPressed: _busy ? null : _skip,
+              onPressed: _busy || !_disclaimerAcked ? null : _skip,
               child: const Text('Skip for now'),
             ),
           ],

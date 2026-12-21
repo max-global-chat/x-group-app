@@ -40,8 +40,10 @@ abstract final class HelpCenterContent {
       'Your identity',
       'Normal use needs no account: your identity is a key on '
           'your phone, with a display name, a unique @username '
-          'and a short code. You appear in people search only '
-          'if you choose to be findable. An optional account '
+          'and a short code. Everyone on X Group can find '
+          'you in people search by name, @username or code — '
+          'this is always on and cannot be turned off. '
+          'An optional account '
           '(Google, or username/email + password) backs up your '
           'identity encrypted on your phone before upload, so '
           'the server cannot read that backup. Message history '

@@ -19,6 +19,7 @@ import '../data/database.dart';
 import '../data/feature_gaps.dart';
 import '../data/translator.dart';
 import '../data/device_first.dart';
+import '../data/discoverability.dart';
 import '../data/identity_service.dart';
 import '../data/group_meta.dart';
 import '../data/group_roles.dart';
@@ -169,7 +170,32 @@ class AppState extends ChangeNotifier {
   P6Settings p6 = P6Settings.defaults;
   bool notifSound = true;
   bool notifVibrate = true;
-  bool directoryFindable = false;
+
+  /// Mandatory discoverability: every identity is listed in
+  /// people search. Always true — there is no opt-out, and no
+  /// code path (toggle, reset, backup/restore, migration) may
+  /// turn it off. A getter, not a field, so it cannot drift.
+  bool get directoryFindable => true;
+
+  /// One-time disclaimer acknowledgement (see
+  /// discoverability.dart). New users ack in ID setup;
+  /// existing users get the one-time notice on open.
+  bool discoverabilityDisclaimerAcked = false;
+
+  bool get _hasExistingIdentity =>
+      identitySetupDone ||
+      effectiveUsername != null ||
+      accountUsername != null ||
+      chats.any((c) => c.kind != ChatKind.saved);
+
+  /// Existing users who predate mandatory discoverability see
+  /// the disclaimer once; brand-new users ack inside setup.
+  bool get needsDiscoverabilityNotice =>
+      ready &&
+      DiscoverabilityDisclaimer.needsOneTimeNotice(
+        acknowledged: discoverabilityDisclaimerAcked,
+        hasExistingIdentity: _hasExistingIdentity,
+      );
   bool hideOnline = false;
 
   /// Privacy (worker6): ghost mode hides online + typing + read
@@ -279,8 +305,12 @@ class AppState extends ChangeNotifier {
   /// First-open ID setup finished/skipped on this device.
   bool identitySetupDone = false;
 
-  /// Directory publish state: off|pending|published|pending-server.
-  String directoryPublishState = 'off';
+  /// Directory publish state: pending|published|pending-server.
+  /// Never 'off': listing is mandatory, so the only honest
+  /// states are published or not-yet-published.
+  String directoryPublishState = 'pending';
+  bool _directoryPublishInFlight = false;
+  bool _directoryPublishQueued = false;
 
   /// Persisted avatar colour choice (onboarding picker).
   int avatarColorIndex = 0;
@@ -435,10 +465,29 @@ class AppState extends ChangeNotifier {
     p6 = P6Settings.decode(await db.setting(P6Settings.storageKey));
     _applyP6ToServices();
     wireLineStore(db, notifications);
-    directoryFindable = (await db.setting('directory_findable')) == '1';
+    // Mandatory discoverability migration: a stored opt-out
+    // ('0', or never set) is forced on, and a stale 'off'
+    // publish state becomes 'pending' so the listing is
+    // (re)published on this open.
+    if (await db.setting(DiscoverabilityDisclaimer.findableSettingKey) != '1') {
+      await db.setSetting(DiscoverabilityDisclaimer.findableSettingKey, '1');
+    }
+    final storedPublishState = await db.setting(
+      DiscoverabilityDisclaimer.publishStateSettingKey,
+    );
     directoryPublishState =
-        await db.setting('directory_publish_state') ??
-        (directoryFindable ? 'pending' : 'off');
+        storedPublishState == 'published' ||
+            storedPublishState == 'pending-server'
+        ? storedPublishState!
+        : 'pending';
+    if (storedPublishState != directoryPublishState) {
+      await db.setSetting(
+        DiscoverabilityDisclaimer.publishStateSettingKey,
+        directoryPublishState,
+      );
+    }
+    discoverabilityDisclaimerAcked =
+        (await db.setting(DiscoverabilityDisclaimer.ackSettingKey)) == '1';
     identitySetupDone = (await db.setting('identity_setup_done')) == '1';
     avatarColorIndex =
         (int.tryParse(await db.setting('avatar_color') ?? '') ?? 0).clamp(0, 5);
@@ -515,6 +564,10 @@ class AppState extends ChangeNotifier {
       unawaited(claimUsername(usernamePending!).then((_) {}, onError: (_) {}));
     }
     if (enableSync) {
+      // Mandatory discoverability: (re)publish the people-
+      // search listing on every open, so migrated/opted-out
+      // and stale listings heal without any user action.
+      _queueDirectoryPublish();
       // Persistent session: rotate the stored refresh token.
       // Failure (offline/expired) never blocks chat or identity.
       unawaited(restoreSession().then((_) {}, onError: (_) {}));
@@ -729,6 +782,19 @@ class AppState extends ChangeNotifier {
     identitySetupDone = true;
     await db.setSetting('identity_setup_done', '1');
     notifyListeners();
+    _queueDirectoryPublish();
+  }
+
+  /// Persist the one-time discoverability disclaimer
+  /// acknowledgement. Idempotent; also (re)publishes the
+  /// listing, since ack is an identity milestone.
+  Future<void> acknowledgeDiscoverabilityDisclaimer() async {
+    if (!discoverabilityDisclaimerAcked) {
+      discoverabilityDisclaimerAcked = true;
+      await db.setSetting(DiscoverabilityDisclaimer.ackSettingKey, '1');
+    }
+    notifyListeners();
+    _queueDirectoryPublish();
   }
 
   Future<void> setAvatarColorIndex(int index) async {
@@ -1516,6 +1582,8 @@ class AppState extends ChangeNotifier {
     );
     await db.setSetting('display_name', profile.displayName);
     notifyListeners();
+    // The directory listing carries the display name.
+    _queueDirectoryPublish();
   }
 
   Future<void> setSmartLargeGroups(bool value) async {
@@ -2170,14 +2238,20 @@ class AppState extends ChangeNotifier {
     bool? readReceiptsValue,
   }) async {
     if (findable != null) {
-      directoryFindable = findable;
-      await db.setSetting('directory_findable', findable ? '1' : '0');
-      directoryPublishState = findable ? 'pending' : 'off';
-      await db.setSetting('directory_publish_state', directoryPublishState);
+      // Mandatory discoverability: `findable` is accepted for
+      // call-site compatibility but ignored — false cannot opt
+      // out. The stored flag is forced on and the listing is
+      // (re)published.
+      await db.setSetting(DiscoverabilityDisclaimer.findableSettingKey, '1');
+      if (directoryPublishState == 'off') {
+        directoryPublishState = 'pending';
+        await db.setSetting(
+          DiscoverabilityDisclaimer.publishStateSettingKey,
+          directoryPublishState,
+        );
+      }
       notifyListeners();
-      // Actually publish (or unpublish) — the toggle alone must
-      // never claim people can find you. Honest state either way.
-      unawaited(_publishDirectory());
+      _queueDirectoryPublish();
     }
     if (hideOnlineValue != null) {
       hideOnline = hideOnlineValue;
@@ -2198,11 +2272,42 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Publish/unpublish the directory profile with a signed
-  /// proof. No server route yet -> 'pending-server' (honest),
-  /// retried on next toggle/claim; never shown as live.
+  /// Queue a directory publish, coalescing bursts (open +
+  /// identity + ack can all fire together). A request made
+  /// while one is in flight re-runs once afterwards, so a
+  /// profile change mid-flight is never lost.
+  void _queueDirectoryPublish() {
+    if (_directoryPublishInFlight) {
+      _directoryPublishQueued = true;
+      return;
+    }
+    unawaited(_publishDirectory());
+  }
+
+  /// Publish the directory profile with a signed proof.
+  /// Listing is mandatory: this only ever publishes, never
+  /// removes. No server route yet -> 'pending-server'
+  /// (honest), retried on next open/identity change; never
+  /// shown as live.
   Future<void> _publishDirectory() async {
-    final want = directoryFindable;
+    if (_directoryPublishInFlight) {
+      _directoryPublishQueued = true;
+      return;
+    }
+    _directoryPublishInFlight = true;
+    try {
+      await _publishDirectoryOnce();
+    } finally {
+      _directoryPublishInFlight = false;
+      if (_directoryPublishQueued) {
+        _directoryPublishQueued = false;
+        _queueDirectoryPublish();
+      }
+    }
+  }
+
+  Future<void> _publishDirectoryOnce() async {
+    const want = true; // mandatory — see directoryFindable
     try {
       await identity.ensureIdentity();
       final proof = await NostrEvent.sign(
@@ -2212,7 +2317,7 @@ class AppState extends ChangeNotifier {
           ['c', 'directory'],
         ],
         content: jsonEncode({
-          'action': want ? 'directory-publish' : 'directory-remove',
+          'action': 'directory-publish',
           'findable': want,
           'name': profile.displayName,
           'username': effectiveUsername,
@@ -2231,15 +2336,18 @@ class AppState extends ChangeNotifier {
           'findable': want,
         },
       );
-      directoryPublishState = !want
-          ? 'off'
-          : ok
-          ? 'published'
-          : 'pending-server';
+      directoryPublishState = ok ? 'published' : 'pending-server';
     } catch (_) {
-      directoryPublishState = want ? 'pending' : 'off';
+      // Keep a previously confirmed listing as published (the
+      // server copy still exists); anything else is pending.
+      if (directoryPublishState != 'published') {
+        directoryPublishState = 'pending';
+      }
     }
-    await db.setSetting('directory_publish_state', directoryPublishState);
+    await db.setSetting(
+      DiscoverabilityDisclaimer.publishStateSettingKey,
+      directoryPublishState,
+    );
     notifyListeners();
   }
 
@@ -2615,6 +2723,8 @@ class AppState extends ChangeNotifier {
   /// storage/gallery/auto-download, proxy/cloud/subscriptions.
   /// Identity, username, account, chats, groups, media, app
   /// lock, two-step, recovery code and E2EE keys are untouched.
+  /// Mandatory discoverability and its disclaimer ack are also
+  /// preserved: reset can never opt out or re-show the notice.
   Future<void> resetSettingsToDefaults() async {
     themeMode = 'system';
     chatWallpaper = 'doodle';
@@ -2629,8 +2739,9 @@ class AppState extends ChangeNotifier {
     digestNotifications = false;
     enterSend = true;
     mentionsOnlyLargeGroups = true;
-    directoryFindable = false;
-    directoryPublishState = 'off';
+    if (directoryPublishState == 'off') {
+      directoryPublishState = 'pending';
+    }
     hideOnline = false;
     ghostMode = false;
     hideTyping = false;
@@ -2653,7 +2764,6 @@ class AppState extends ChangeNotifier {
       'digest_notifications',
       'enter_send',
       'mentions_only_large_groups',
-      'directory_findable',
       'hide_online',
       'ghost_mode',
       'hide_typing',
@@ -2664,7 +2774,11 @@ class AppState extends ChangeNotifier {
     for (final key in keys) {
       await db.setSetting(key, null);
     }
-    await db.setSetting('directory_publish_state', 'off');
+    await db.setSetting(DiscoverabilityDisclaimer.findableSettingKey, '1');
+    await db.setSetting(
+      DiscoverabilityDisclaimer.publishStateSettingKey,
+      directoryPublishState,
+    );
     await db.setSetting(
       'device_first_settings',
       jsonEncode(deviceFirst.toJson()),
@@ -2680,6 +2794,7 @@ class AppState extends ChangeNotifier {
     _applyP6ToServices();
     await notifications.setBadge(await db.totalUnread());
     notifyListeners();
+    _queueDirectoryPublish();
   }
 
   /// Avatar scopes with a change currently publishing
@@ -2814,6 +2929,7 @@ class AppState extends ChangeNotifier {
     final username = Usernames.normalize(raw);
     if (profile.username == username) {
       await _persistUsername(null, 'saved');
+      _queueDirectoryPublish();
       return username;
     }
     // Save immediately, before any network call.
@@ -2862,7 +2978,7 @@ class AppState extends ChangeNotifier {
     );
     await db.setSetting('username', username);
     await _persistUsername(null, 'saved');
-    if (directoryFindable) unawaited(_publishDirectory());
+    _queueDirectoryPublish();
     return username;
   }
 
@@ -3569,7 +3685,10 @@ class AppState extends ChangeNotifier {
         'gc_notif_v1': showPreview ? '1' : '0',
         'gc_enter_send_v1': enterSend ? '1' : '0',
         'gc_auto_download_v1': autoDownloadMedia ? '1' : '0',
-        'gc_directory_findable_v1': directoryFindable ? '1' : '0',
+        'gc_directory_findable_v1': '1',
+        'discoverability_disclaimer_ack_v1': discoverabilityDisclaimerAcked
+            ? '1'
+            : '0',
         'gc_hide_online_v1': hideOnline ? '1' : '0',
         'language': language,
         'chat_wallpaper': chatWallpaper,
@@ -3978,7 +4097,11 @@ class AppState extends ChangeNotifier {
   /// the profile @username claim (pending offline, never lost).
   Future<void> _adoptAccountUsername(String username) async {
     final u = Usernames.normalize(username);
-    if (u.isEmpty || profile.username == u) return;
+    if (u.isEmpty) return;
+    if (profile.username == u) {
+      _queueDirectoryPublish();
+      return;
+    }
     await _persistUsername(u, 'pending');
     unawaited(claimUsername(u).then((_) {}, onError: (_) {}));
   }
@@ -4158,13 +4281,33 @@ class AppState extends ChangeNotifier {
     }
     lastBundleWarnings = warnings;
     await reloadChats();
+    // Restored identity is listed in people search at once.
+    _queueDirectoryPublish();
     unawaited(sync?.syncNow() ?? Future.value());
     unawaited(push?.register() ?? Future.value());
     return warnings;
   }
 
   Future<void> _applyBundleSettings(Object? raw) async {
+    // Mandatory discoverability survives restore even when the
+    // backup predates it or recorded an opt-out: force the
+    // flag on and mark the listing for (re)publish. A restored
+    // disclaimer ack is honoured; a missing/'0' ack never
+    // clears a local acknowledgement.
+    await db.setSetting(DiscoverabilityDisclaimer.findableSettingKey, '1');
+    if (directoryPublishState == 'off') {
+      directoryPublishState = 'pending';
+    }
+    await db.setSetting(
+      DiscoverabilityDisclaimer.publishStateSettingKey,
+      directoryPublishState,
+    );
     if (raw is! Map) return;
+    if (raw['discoverability_disclaimer_ack_v1'] == '1' &&
+        !discoverabilityDisclaimerAcked) {
+      discoverabilityDisclaimerAcked = true;
+      await db.setSetting(DiscoverabilityDisclaimer.ackSettingKey, '1');
+    }
     bool? flag(String k) => raw[k] == '1'
         ? true
         : raw[k] == '0'
@@ -4210,11 +4353,9 @@ class AppState extends ChangeNotifier {
       'auto_download_media',
       (v) => autoDownloadMedia = v,
     );
-    await applyFlag(
-      'gc_directory_findable_v1',
-      'directory_findable',
-      (v) => directoryFindable = v,
-    );
+    // gc_directory_findable_v1 is deliberately not applied:
+    // a backup recorded under the old opt-out cannot hide a
+    // restored identity. Forced on above.
     await applyFlag('gc_hide_online_v1', 'hide_online', (v) => hideOnline = v);
     await applyFlag('ghost_mode', 'ghost_mode', (v) => ghostMode = v);
     await applyFlag('hide_typing', 'hide_typing', (v) => hideTyping = v);
@@ -4268,6 +4409,7 @@ class AppState extends ChangeNotifier {
     accountUsername = result.username;
     hasRecoveryCode = result.hasRecoveryCode;
     await db.setSetting('account_username', result.username);
+    _queueDirectoryPublish();
     final bundleText = result.bundle;
     if (bundleText is String && bundleText.isNotEmpty) {
       try {

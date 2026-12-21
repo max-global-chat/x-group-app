@@ -606,13 +606,16 @@ List<PrivacyCheckItem> privacyCheckup({
         ? 'New chats disappear automatically.'
         : 'New chats keep messages until deleted.',
   ),
-  PrivacyCheckItem(
+  // Mandatory discoverability: always listed, no opt-out, so
+  // this is information, not an unsafe state to fix. The
+  // findableInSearch argument is kept for call-site
+  // compatibility and ignored.
+  const PrivacyCheckItem(
     'findable',
-    'People search',
-    !findableInSearch,
-    findableInSearch
-        ? 'People can find you by name, @username or code.'
-        : 'You are not listed in people search.',
+    'People search (always on)',
+    true,
+    'Everyone on X Group can find you by name, @username or '
+        'code. This cannot be turned off.',
   ),
   PrivacyCheckItem(
     'linkPreviews',
