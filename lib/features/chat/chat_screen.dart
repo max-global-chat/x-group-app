@@ -1219,7 +1219,11 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     try {
       // Resolve @username/code from the group roster when known.
-      Person person = Person(pubkey: pubkey, name: m.sender);
+      Person person = Person(
+        pubkey: pubkey,
+        name: m.sender,
+        username: m.senderUsername,
+      );
       try {
         final data = await widget.state.groups.load(_chat.id);
         for (final member in data.members) {
@@ -2375,6 +2379,17 @@ class _ChatScreenState extends State<ChatScreen> {
                               ),
                             ),
                           ),
+                          if (m.senderUsername != null &&
+                              m.senderUsername!.isNotEmpty) ...[
+                            const SizedBox(width: 12),
+                            Text(
+                              '@${m.senderUsername}',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: metaColor,
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),

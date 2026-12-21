@@ -86,7 +86,7 @@ class AppStrings {
   String get vibrate => hindi ? 'कंपन' : 'Vibrate';
   String get privacy => core('privacy', hindi ? 'गोपनीयता' : 'Privacy');
   String get accountRecovery =>
-      hindi ? 'खाता और पुनर्प्राप्ति' : 'Account & recovery';
+      hindi ? 'साइन इन' : 'Sign in';
   String get encryption => hindi ? 'एन्क्रिप्शन' : 'Encryption';
   String get helpFeedback => core(
     'help_feedback',

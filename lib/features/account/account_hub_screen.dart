@@ -552,7 +552,7 @@ class _AccountHubScreenState extends State<AccountHubScreen> {
         title: Text(
           _signedIn
               ? 'Signed in as ${state.accountUsername}'
-              : 'Account & recovery (optional)',
+              : 'Sign in',
         ),
         subtitle: Text(
           _signedIn
@@ -614,24 +614,11 @@ class _AccountHubScreenState extends State<AccountHubScreen> {
           ),
           subtitle: Text(
             state.hasPassword == false
-                ? 'Google-only account: add a password + recovery '
-                      'code as a backup sign-in.'
+                ? 'Google account: optionally add a password.'
                 : 'Changing it signs out other devices.',
           ),
           trailing: const Icon(Icons.chevron_right),
           onTap: _busy ? null : _changePassword,
-        ),
-        ListTile(
-          leading: const Icon(Icons.key),
-          title: Text(
-            state.hasRecoveryCode == true
-                ? 'New recovery code'
-                : 'Create recovery code',
-          ),
-          subtitle: const Text(
-            'Needed if you forget your password. Shown once.',
-          ),
-          onTap: _busy ? null : _regenCode,
         ),
         ListTile(
           leading: const Icon(Icons.email_outlined),
@@ -767,33 +754,6 @@ class _AccountHubScreenState extends State<AccountHubScreen> {
         content: SelectableText(
           '$recoveryCode\n\nSave it somewhere safe. It is shown '
           'once and opens your encrypted backup.',
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('I saved it'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _regenCode() async {
-    if (!await confirmTwoStep(context, state)) return;
-    String? code;
-    await _run(() async {
-      code = await state.regenerateRecoveryCode();
-    }, 'New recovery code created.');
-    if (!mounted || code == null) return;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('Your recovery code'),
-        content: SelectableText(
-          '$code\n\nSave it somewhere safe. It is shown once. '
-          'Without your password AND this code, your backup '
-          'cannot be opened.',
         ),
         actions: [
           FilledButton(

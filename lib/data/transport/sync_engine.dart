@@ -1129,7 +1129,24 @@ class SyncEngine {
   Future<Inbound?> _ingestEvent(Map<String, dynamic> raw, String room) async {
     final event = NostrEvent.tryParse(raw);
     if (event == null || event.kind != 1) return null;
-    if (event.tag('c') != 'messages' || event.tag('g') != room) return null;
+    if (event.tag('g') != room) return null;
+    final chan = event.tag('c');
+    if (chan == 'keybundle' || chan == 'keydist' || chan == 'keyreq') {
+      // Durable server/relay pull carries key exchange too:
+      // a first-contact keydist missed live must still heal.
+      Object? decoded;
+      try {
+        decoded = jsonDecode(event.content);
+      } catch (_) {
+        return null;
+      }
+      if (decoded is Map<String, dynamic>) {
+        await ingestChannel(room, chan!, decoded, authorPubkey: event.pubkey);
+        await retryLocked(room: room);
+      }
+      return null;
+    }
+    if (chan != 'messages') return null;
     if (!await event.verify()) return null;
     Object? content;
     try {
@@ -1162,6 +1179,7 @@ class SyncEngine {
       'from': _pubkey,
       'fromId': _deviceId,
       'name': p.displayName,
+      'username': p.username ?? '',
       'code': p.code ?? '',
       'prov': false,
       'country': '',
@@ -1212,16 +1230,34 @@ class SyncEngine {
       return; // blocked: no room, no hello reply, nothing
     }
     final existing = await db.chat(room);
+    final name = (hello['name'] as String?)?.trim();
+    final uname = (hello['username'] as String?)?.trim();
     if (existing == null) {
-      final name = (hello['name'] as String?)?.trim();
       await db.insertChatIfAbsent(
         Chat(
           id: room,
           kind: ChatKind.dm,
-          title: (name == null || name.isEmpty) ? 'Someone' : name,
+          title: (name == null || name.isEmpty)
+              ? (uname == null || uname.isEmpty ? 'Someone' : uname)
+              : name,
+          username: (uname == null || uname.isEmpty) ? null : uname,
           code: hello['code'] as String?,
           peerPubkey: from,
           lastAt: ts.toInt(),
+        ),
+      );
+      onChanged?.call();
+    } else if (existing.username == null ||
+        existing.title == 'X Group user' ||
+        existing.title == 'Someone') {
+      await db.upsertChat(
+        existing.copyWith(
+          title: (name != null && name.isNotEmpty) ? name : existing.title,
+          username: (uname == null || uname.isEmpty)
+              ? existing.username
+              : uname,
+          code: (hello['code'] as String?) ?? existing.code,
+          peerPubkey: from,
         ),
       );
       onChanged?.call();
@@ -1390,6 +1426,15 @@ class SyncEngine {
     await retryLocked(requestKeys: true, room: room);
     await pullRoom(room, notify: notify);
     await retryLocked(room: room);
+    // First-contact race: hello/keybundle/keydist may land just
+    // after the pull. One delayed re-ask + retry unlocks the
+    // existing locked placeholder without reopening the chat.
+    if ((await db.lockedMessages(chatId: room)).isNotEmpty) {
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      await retryLocked(requestKeys: true, room: room);
+      await pullRoom(room, notify: notify);
+      await retryLocked(room: room);
+    }
   }
 
   /// One push wake (foreground FCM or background isolate):
@@ -1553,6 +1598,7 @@ class SyncEngine {
           chatId: message.chatId,
           sender: inbound.message.sender,
           senderId: inbound.message.senderId,
+          senderUsername: inbound.message.senderUsername,
           body: inbound.message.body,
           createdAt: message.createdAt,
           mine: false,
@@ -1733,6 +1779,27 @@ class SyncEngine {
       unawaited(nostr?.subscribeRooms([room]) ?? Future.value());
       unawaited(crypto.publishBundle(room));
     }
+    // DM identity: never leave 'X Group user' when the envelope
+    // carries name/@username/code (locked placeholders included
+    // via hello; decrypted inners carry all three).
+    if (Rooms.isDm(room) && !message.mine) {
+      final chatNow = await db.chat(room);
+      if (chatNow != null &&
+          (chatNow.username == null ||
+              chatNow.title == 'X Group user' ||
+              chatNow.title == 'Someone')) {
+        await db.upsertChat(
+          chatNow.copyWith(
+            title: message.sender != 'X Group user'
+                ? message.sender
+                : chatNow.title,
+            username: inbound.senderUsername ?? chatNow.username,
+            code: inbound.senderCode ?? chatNow.code,
+            peerPubkey: message.senderPubkey ?? chatNow.peerPubkey,
+          ),
+        );
+      }
+    }
     // Orphan DM peer backfill: first-contact chat created
     // without a peer learns it from the envelope author.
     if (Rooms.isDm(room) && message.senderPubkey != null) {
@@ -1843,7 +1910,10 @@ class SyncEngine {
         // Re-check at show time: a coalesced pull may have been
         // read/muted/opened since filing.
         final fresh = await db.chat(room);
-        if (fresh == null || await _isMutedNow(fresh) || fresh.left) {
+        if (fresh == null ||
+            fresh.unread == 0 ||
+            await _isMutedNow(fresh) ||
+            fresh.left) {
           return;
         }
         if (openChatId?.call() == room) return;

@@ -213,6 +213,11 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
 
   bool _wasLocked = false;
   void _onStateForLock() {
+    if (widget.state.signedOut && _setupDone) {
+      _setupDone = false;
+      _restored = false;
+      if (mounted) setState(() {});
+    }
     final locked = widget.state.appLock.locked;
     if (_wasLocked && !locked && _splashDone) {
       // Just unlocked: now deep-link/last-chat restore may run.
@@ -511,6 +516,20 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
         ),
       );
     }
+    if (!_setupDone && widget.state.needsIdentitySetup) {
+      return WelcomeScreen(
+        state: widget.state,
+        onDone: () {
+          if (!mounted) return;
+          // Login first, permissions after: the permission
+          // flow below runs only once welcome is done.
+          setState(() => _setupDone = true);
+          if (_needsPermissions != true) {
+            unawaited(_maybeHandlePending());
+          }
+        },
+      );
+    }
     if (_needsPermissions == true) {
       return PermissionFlowScreen(
         state: widget.state,
@@ -518,16 +537,6 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
           if (!mounted) return;
           setState(() => _needsPermissions = false);
           await _maybeHandlePending();
-        },
-      );
-    }
-    if (!_setupDone && widget.state.needsIdentitySetup) {
-      return WelcomeScreen(
-        state: widget.state,
-        onDone: () {
-          if (!mounted) return;
-          setState(() => _setupDone = true);
-          unawaited(_maybeHandlePending());
         },
       );
     }

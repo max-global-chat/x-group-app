@@ -130,38 +130,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 leading: const Icon(Icons.account_circle),
                 title: Text(
                   state.accountUsername == null
-                      ? state.strings.accountRecovery
+                      ? 'Sign in'
                       : 'Signed in as ${state.accountUsername}',
                 ),
                 subtitle: Text(
                   state.accountUsername == null
-                      ? 'Optional — Google, or username/email + password. '
-                            'No phone number.'
-                      : 'Tap to sign out',
+                      ? 'Google or email. No phone number.'
+                      : state.accountEmail ?? 'Google / email account',
                 ),
-                onTap: () async {
-                  if (state.accountUsername == null) {
-                    await Navigator.of(context).push<bool>(
-                      MaterialPageRoute(
-                        builder: (_) => SignInScreen(state: state),
-                      ),
-                    );
-                  } else {
-                    try {
-                      await state.signOut();
-                      if (context.mounted) _snack(context, 'Signed out.');
-                    } catch (e) {
-                      if (context.mounted) {
-                        _snack(
-                          context,
-                          'Signed out on this phone. The server '
-                          'session may still be active — sign out '
-                          'other devices after signing in again.',
-                        );
-                      }
-                    }
-                  }
-                },
+                onTap: state.accountUsername == null
+                    ? () => Navigator.of(context).push<bool>(
+                        MaterialPageRoute(
+                          builder: (_) => SignInScreen(state: state),
+                        ),
+                      )
+                    : null,
               ),
             ),
             ListTile(
@@ -191,26 +174,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   subtitle: state.hasPassword == false
                       ? const Text(
-                          'Google-only account: add a password + '
-                          'recovery code as a backup sign-in.',
+                          'Google account: optionally add a password.',
                         )
                       : null,
                   onTap: () => _changePassword(context),
-                ),
-              ),
-              _section(
-                SettingsSection.recovery,
-                ListTile(
-                  leading: const Icon(Icons.key),
-                  title: Text(
-                    state.hasRecoveryCode == true
-                        ? 'New recovery code'
-                        : 'Create recovery code',
-                  ),
-                  subtitle: const Text(
-                    'Needed if you forget your password. Shown once.',
-                  ),
-                  onTap: () => _regenCode(context),
                 ),
               ),
               ListTile(
@@ -305,10 +272,57 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               onTap: () => _about(context),
             ),
+            const Divider(),
+            ListTile(
+              key: const Key('settings-logout'),
+              leading: const Icon(Icons.logout, color: Colors.red),
+              title: const Text(
+                'Logout',
+                style: TextStyle(color: Colors.red),
+              ),
+              subtitle: const Text(
+                'Chats stay on this phone. Sign in again with '
+                'the same Google/email to restore your account.',
+              ),
+              onTap: () => _logout(context),
+            ),
           ],
         ),
       ),
     );
+  }
+
+  Future<void> _logout(BuildContext context) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Logout?'),
+        content: const Text(
+          'Chats stay on this phone. Sign in again with the '
+          'same Google or email account to restore.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('logout-confirm'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Logout'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await state.signOut();
+    } catch (_) {
+      // Local session always clears in signOut's finally.
+    }
+    if (context.mounted) {
+      Navigator.of(context).popUntil((r) => r.isFirst);
+    }
   }
 
   void _snack(BuildContext context, String text) {
@@ -567,32 +581,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
               .replaceFirst('Invalid argument(s): ', ''),
         );
       }
-    }
-  }
-
-  Future<void> _regenCode(BuildContext context) async {
-    try {
-      final code = await state.regenerateRecoveryCode();
-      if (!context.mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Your recovery code'),
-          content: SelectableText(
-            '$code\n\nSave it somewhere safe. It is shown once. '
-            'Without your password AND this code, your backup '
-            'cannot be opened.',
-          ),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('I saved it'),
-            ),
-          ],
-        ),
-      );
-    } catch (e) {
-      if (context.mounted) _snack(context, '$e');
     }
   }
 
@@ -898,7 +886,7 @@ class _DiagnosticsSectionState extends State<_DiagnosticsSection> {
           'Last wake: ${state.lastWakeResult ?? 'none yet — close the app and have someone message you'}\n'
           'This phone identity: ${state.profile.displayName}, $who\n'
           'Note: messages sent to a different @username/identity '
-          'will not wake this phone. Sign in (Account & recovery) '
+          'will not wake this phone. Sign in '
           'to restore that identity here.\n'
           'Keep battery Unrestricted for X Group so alerts are '
           'not delayed. If alerts still arrive only when you '

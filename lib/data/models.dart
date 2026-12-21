@@ -154,6 +154,9 @@ class Chat {
 
   Chat copyWith({
     String? title,
+    String? username,
+    String? code,
+    String? peerPubkey,
     String? lastMessage,
     int? lastAt,
     int? unread,
@@ -180,9 +183,9 @@ class Chat {
     id: id,
     kind: kind,
     title: title ?? this.title,
-    username: username,
-    code: code,
-    peerPubkey: peerPubkey,
+    username: username ?? this.username,
+    code: code ?? this.code,
+    peerPubkey: peerPubkey ?? this.peerPubkey,
     lastMessage: lastMessage ?? this.lastMessage,
     lastAt: lastAt ?? this.lastAt,
     unread: unread ?? this.unread,
@@ -217,6 +220,7 @@ class Message {
     this.locked = false,
     this.senderPubkey,
     this.senderId,
+    this.senderUsername,
     this.deleted = false,
     this.deletedBy,
     this.mediaPath,
@@ -273,6 +277,7 @@ class Message {
   /// Sender device id (PWA fromId) — author identity for
   /// delete-for-everyone; null for legacy rows.
   final String? senderId;
+  final String? senderUsername;
 
   /// Disappearing-messages expiry (ms epoch), set by the sender
   /// when the chat timer was on at send time (PWA expiresAt).
@@ -372,6 +377,7 @@ class Message {
     'locked': locked ? 1 : 0,
     'sender_pubkey': senderPubkey,
     'sender_id': senderId,
+    'sender_username': senderUsername,
     'deleted': deleted ? 1 : 0,
     'deleted_by': deletedBy,
     'media_path': mediaPath,
@@ -422,6 +428,7 @@ class Message {
     locked: ((m['locked'] as int?) ?? 0) == 1,
     senderPubkey: m['sender_pubkey'] as String?,
     senderId: m['sender_id'] as String?,
+    senderUsername: m['sender_username'] as String?,
     deleted: ((m['deleted'] as int?) ?? 0) == 1,
     deletedBy: m['deleted_by'] as String?,
     mediaPath: m['media_path'] as String?,

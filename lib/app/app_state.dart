@@ -361,6 +361,10 @@ class AppState extends ChangeNotifier {
   /// First-open ID setup finished/skipped on this device.
   bool identitySetupDone = false;
 
+  /// Explicit Logout: back to Welcome (chats stay on phone;
+  /// re-login with same Google/email restores the account).
+  bool signedOut = false;
+
   /// Directory publish state: pending|published|pending-server.
   /// Never 'off': listing is mandatory, so the only honest
   /// states are published or not-yet-published.
@@ -380,10 +384,11 @@ class AppState extends ChangeNotifier {
   /// draft is prefilled here until Create/Skip is tapped.
   bool get needsIdentitySetup =>
       ready &&
-      !identitySetupDone &&
+      (signedOut ||
+          (!identitySetupDone &&
       profile.username == null &&
       accountUsername == null &&
-      chats.where((c) => c.kind != ChatKind.saved).isEmpty;
+          chats.where((c) => c.kind != ChatKind.saved).isEmpty));
 
   bool get showIdentityBanner =>
       ready && effectiveUsername == null && accountUsername == null;
@@ -631,6 +636,7 @@ class AppState extends ChangeNotifier {
     discoverabilityDisclaimerAcked =
         (await db.setting(DiscoverabilityDisclaimer.ackSettingKey)) == '1';
     identitySetupDone = (await db.setting('identity_setup_done')) == '1';
+    signedOut = (await db.setting('signed_out')) == '1';
     avatarColorIndex =
         (int.tryParse(await db.setting('avatar_color') ?? '') ?? 0).clamp(0, 5);
     accountEmail = await db.setting('account_email');
@@ -932,6 +938,8 @@ class AppState extends ChangeNotifier {
 
   Future<void> markIdentitySetupDone() async {
     identitySetupDone = true;
+    signedOut = false;
+    await db.setSetting('signed_out', null);
     await db.setSetting('identity_setup_done', '1');
     await _persistProfileSnapshot();
     notifyListeners();
@@ -1061,7 +1069,7 @@ class AppState extends ChangeNotifier {
         'This phone identity: ${profile.displayName}, $who\n'
         '${sync?.cryptoDiagnostics ?? 'E2EE: sync not started'}\n'
         'Note: messages sent to a different @username/identity '
-        'will not wake this phone. Sign in (Account & recovery) '
+        'will not wake this phone. Sign in '
         'to restore that identity here.';
   }
 
@@ -4665,6 +4673,9 @@ class AppState extends ChangeNotifier {
       }
     } finally {
       await _clearLocalAccount();
+      signedOut = true;
+      await db.setSetting('signed_out', '1');
+      notifyListeners();
     }
   }
 

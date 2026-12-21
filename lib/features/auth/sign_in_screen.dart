@@ -120,7 +120,7 @@ class _SignInScreenState extends State<SignInScreen> {
   String? _error;
   String? _info;
   String _mode = 'signin';
-  bool _forgotByEmail = true;
+  final bool _forgotByEmail = true;
 
   /// Voice guidance for create mode (+ verify/recovery).
   /// Language is chosen before any create field is shown.
@@ -848,29 +848,13 @@ class _SignInScreenState extends State<SignInScreen> {
             ),
             const SizedBox(height: 12),
             if (_mode == 'forgot') ...[
-              SegmentedButton<bool>(
-                segments: const [
-                  ButtonSegment(value: true, label: Text('Email code')),
-                  ButtonSegment(value: false, label: Text('Recovery code')),
-                ],
-                selected: {_forgotByEmail},
-                onSelectionChanged: (s) =>
-                    setState(() => _forgotByEmail = s.first),
-              ),
-              const SizedBox(height: 12),
               TextField(
                 controller: _code,
                 autocorrect: false,
-                keyboardType: _forgotByEmail
-                    ? TextInputType.number
-                    : TextInputType.text,
-                decoration: InputDecoration(
-                  labelText: _forgotByEmail
-                      ? '6-digit code (leave blank to request one)'
-                      : 'Recovery code',
-                  hintText: _forgotByEmail
-                      ? '123456'
-                      : 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX',
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: '6-digit email code (leave blank to request one)',
+                  hintText: '123456',
                 ),
               ),
               const SizedBox(height: 12),

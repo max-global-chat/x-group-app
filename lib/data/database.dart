@@ -16,7 +16,7 @@ class AppDatabase {
   final Database _db;
 
   /// Schema v10: Phase 1-5 integrated schema (single bump).
-  static const _version = 10;
+  static const _version = 11;
   static int get schemaVersion => _version;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
@@ -88,6 +88,7 @@ class AppDatabase {
           'locked INTEGER NOT NULL DEFAULT 0',
           'sender_pubkey TEXT',
           'sender_id TEXT',
+          'sender_username TEXT',
           'deleted INTEGER NOT NULL DEFAULT 0',
           'deleted_by TEXT',
           'media_path TEXT',
@@ -189,7 +190,7 @@ class AppDatabase {
             sender TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL,
             mine INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
             locked INTEGER NOT NULL DEFAULT 0, sender_pubkey TEXT,
-            sender_id TEXT, deleted INTEGER NOT NULL DEFAULT 0, deleted_by TEXT,
+            sender_id TEXT, sender_username TEXT, deleted INTEGER NOT NULL DEFAULT 0, deleted_by TEXT,
             media_path TEXT, media_name TEXT, media_type TEXT,
             media_size INTEGER NOT NULL DEFAULT 0, media_url TEXT, media_data TEXT,
             envelope_skm TEXT, envelope_dist TEXT, expires_at INTEGER,

@@ -443,6 +443,7 @@ abstract final class Envelope {
         status: MessageStatus.sent,
         senderPubkey: authorPubkey,
         senderId: fromId.isEmpty ? null : fromId,
+        senderUsername: raw['username'] is String && (raw['username'] as String).isNotEmpty ? raw['username'] as String : null,
         mediaName: isMedia
             ? (raw['fileName'] as String? ??
                   (type == 'sticker' ? 'sticker.webp' : 'file'))
