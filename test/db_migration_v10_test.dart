@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:x_group_app/data/database.dart';
 
-/// v7 -> v10: one idempotent ensure-all migration. A v7-shaped
+/// v7 -> v11: one idempotent ensure-all migration. A v7-shaped
 /// database (pre stickers/privacy/media/gaps columns, plus the
 /// obsolete duplicate tables) must converge to the integrated
 /// schema with its chats/messages intact, and reopening must be
@@ -14,7 +14,7 @@ void main() {
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
 
-  test('v7 database migrates to v10, data survives, idempotent', () async {
+  test('v7 database migrates to v11, data survives, idempotent', () async {
     final dir = await Directory.systemTemp.createTemp('xg_mig');
     final path = '${dir.path}/x_group.db';
     // Build a v7-shaped DB directly.
@@ -83,7 +83,7 @@ void main() {
     );
     await old.close();
 
-    expect(AppDatabase.schemaVersion, 10);
+    expect(AppDatabase.schemaVersion, 11);
     final db = await AppDatabase.open(path: path, singleInstance: false);
     final chats = await db.chats();
     expect(chats.single.title, 'Keep Me');
@@ -139,12 +139,13 @@ void main() {
       'view_once',
       'delivered_at',
       'read_at',
+      'sender_username',
     ]) {
       expect(msgNames, contains(c), reason: 'missing messages.$c');
     }
     await db.raw.close();
 
-    // Reopen: already v10, must not crash or lose data.
+    // Reopen: already v11, must not crash or lose data.
     final again = await AppDatabase.open(path: path, singleInstance: false);
     expect((await again.chats()).single.title, 'Keep Me');
     await again.raw.close();
