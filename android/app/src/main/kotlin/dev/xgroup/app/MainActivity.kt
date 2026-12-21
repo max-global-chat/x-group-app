@@ -13,6 +13,9 @@ import android.provider.ContactsContract
 import android.content.ContentProviderOperation
 import android.provider.CalendarContract
 import android.view.WindowManager
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import java.util.Locale
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -32,6 +35,48 @@ class MainActivity : FlutterFragmentActivity() {
     private var deepLinkChannel: MethodChannel? = null
     private var initialLink: String? = null
     private var initialLinkTaken = false
+    // Offline system TTS for voice-guided help. Lazily created;
+    // uses only voices already on the phone, downloads nothing.
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var ttsPending: MutableList<() -> Unit> = mutableListOf()
+    private var ttsResult: MethodChannel.Result? = null
+
+    private fun withTts(action: () -> Unit) {
+        if (ttsReady) { action(); return }
+        ttsPending.add(action)
+        if (tts == null) {
+            tts = TextToSpeech(this) { status ->
+                ttsReady = status == TextToSpeech.SUCCESS
+                val pending = ttsPending
+                ttsPending = mutableListOf()
+                pending.forEach { it() }
+            }
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String?) {}
+                override fun onDone(id: String?) {
+                    runOnUiThread { ttsResult?.success(true); ttsResult = null }
+                }
+                @Deprecated("deprecated")
+                override fun onError(id: String?) {
+                    runOnUiThread { ttsResult?.success(false); ttsResult = null }
+                }
+                override fun onError(id: String?, code: Int) {
+                    runOnUiThread { ttsResult?.success(false); ttsResult = null }
+                }
+                override fun onStop(id: String?, interrupted: Boolean) {
+                    runOnUiThread { ttsResult?.success(true); ttsResult = null }
+                }
+            })
+        }
+    }
+
+    override fun onDestroy() {
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
@@ -218,6 +263,54 @@ class MainActivity : FlutterFragmentActivity() {
                     result.success(true)
                 } catch (e: Exception) {
                     result.success(false)
+                }
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.xgroup.app/tts")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "languageAvailable" -> {
+                        val locale = Locale.forLanguageTag(call.argument<String>("locale") ?: "en-IN")
+                        withTts {
+                            val ok = ttsReady && tts?.isLanguageAvailable(locale).let {
+                                it == TextToSpeech.LANG_AVAILABLE ||
+                                it == TextToSpeech.LANG_COUNTRY_AVAILABLE ||
+                                it == TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE
+                            }
+                            runOnUiThread { result.success(ok) }
+                        }
+                    }
+                    "speak" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        val locale = Locale.forLanguageTag(call.argument<String>("locale") ?: "en-IN")
+                        withTts {
+                            if (!ttsReady || text.isEmpty()) {
+                                runOnUiThread { result.success(false) }
+                                return@withTts
+                            }
+                            val avail = tts?.setLanguage(locale)
+                            if (avail == TextToSpeech.LANG_MISSING_DATA ||
+                                avail == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                runOnUiThread { result.success(false) }
+                                return@withTts
+                            }
+                            ttsResult?.success(true)
+                            ttsResult = result
+                            val spoken = tts?.speak(
+                                text, TextToSpeech.QUEUE_FLUSH, null, "voice-help"
+                            )
+                            if (spoken != TextToSpeech.SUCCESS) {
+                                ttsResult = null
+                                runOnUiThread { result.success(false) }
+                            }
+                        }
+                    }
+                    "stop" -> {
+                        tts?.stop()
+                        ttsResult?.success(true)
+                        ttsResult = null
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
                 }
             }
         MethodChannel(

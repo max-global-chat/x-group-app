@@ -18,6 +18,7 @@ import '../group/avatar_crop.dart';
 import '../group/group_avatar.dart';
 import '../privacy/privacy_settings_screen.dart';
 import 'p6_sections.dart';
+import 'settings_reset_section.dart';
 import '../help/help_screen.dart';
 import '../updates/updates_screen.dart';
 import '../../core/theme.dart';
@@ -152,6 +153,7 @@ class SettingsScreen extends StatelessWidget {
             _AppearanceSection(state: state),
             _PermissionsSection(state: state),
             _StorageSection(state: state),
+            SettingsResetSection(state: state),
             ListTile(
               leading: const Icon(Icons.donut_large_outlined),
               title: Text(state.strings.updates),

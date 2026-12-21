@@ -33,6 +33,7 @@ import '../data/permission_service.dart';
 import '../data/notification_service.dart';
 import '../data/p6_settings.dart';
 import '../data/proxy_config.dart';
+import '../data/settings_reset_code.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import '../data/privacy/app_lock_service.dart';
 import '../data/privacy/privacy_database.dart';
@@ -65,12 +66,14 @@ class AppState extends ChangeNotifier {
     MqttTransport? mqtt,
     AppLockService? appLock,
     TwoStepService? twoStep,
+    SettingsResetCodeService? settingsResetCode,
     this.enableSync = true,
   }) : _mqttOverride = mqtt,
        permissions = permissions ?? PermissionService(),
        mediaStore = mediaStore ?? MediaStore(),
        appLock = appLock ?? AppLockService(),
        twoStep = twoStep ?? TwoStepService(),
+       settingsResetCode = settingsResetCode ?? SettingsResetCodeService(),
        sessionStore = sessionStore ?? SessionStore(),
        googleGateway = googleGateway ?? const UnconfiguredGoogleGateway() {
     groups = GroupService(
@@ -94,6 +97,11 @@ class AppState extends ChangeNotifier {
   /// account actions. Secrets live in the platform keystore.
   final AppLockService appLock;
   final TwoStepService twoStep;
+
+  /// 4-digit code that resets settings only (never identity,
+  /// account, chats or E2EE keys). See settings_reset_code.dart.
+  final SettingsResetCodeService settingsResetCode;
+  bool settingsResetCodeSet = false;
   final SessionStore sessionStore;
   final GoogleSignInGateway googleGateway;
   final MqttTransport? _mqttOverride;
@@ -461,6 +469,7 @@ class AppState extends ChangeNotifier {
     defaultDisappearMs =
         int.tryParse(await db.setting('default_disappear_ms') ?? '') ?? 0;
     statusAudience = StatusAudience.decode(await db.setting('status_audience'));
+    settingsResetCodeSet = await settingsResetCode.isSet;
     await appLock.load();
     await twoStep.load();
     await SecureWindow.setSecure(appLock.enabled);
@@ -2585,6 +2594,91 @@ class AppState extends ChangeNotifier {
   Future<void> setEnterSend(bool v) async {
     enterSend = v;
     await db.setSetting('enter_send', v ? '1' : '0');
+    notifyListeners();
+  }
+
+  /// Confirm the account password for a sensitive local action
+  /// (viewing/changing the settings reset code). Only works
+  /// when the password is in session memory from sign-in;
+  /// otherwise the UI falls back to app PIN / biometric.
+  bool confirmAccountPassword(String password) =>
+      _accountPassword != null && password == _accountPassword;
+
+  Future<void> setSettingsResetCode(String code) async {
+    await settingsResetCode.setCode(code);
+    settingsResetCodeSet = true;
+    notifyListeners();
+  }
+
+  /// Reset SETTINGS ONLY to defaults: appearance, language,
+  /// notifications, privacy audiences/toggles, chats behaviour,
+  /// storage/gallery/auto-download, proxy/cloud/subscriptions.
+  /// Identity, username, account, chats, groups, media, app
+  /// lock, two-step, recovery code and E2EE keys are untouched.
+  Future<void> resetSettingsToDefaults() async {
+    themeMode = 'system';
+    chatWallpaper = 'doodle';
+    language = 'en';
+    textScale = 1.0;
+    notifSound = true;
+    notifVibrate = true;
+    showPreview = true;
+    smartLargeGroups = true;
+    autoDownloadMedia = true;
+    lowRamMode = false;
+    digestNotifications = false;
+    enterSend = true;
+    mentionsOnlyLargeGroups = true;
+    directoryFindable = false;
+    directoryPublishState = 'off';
+    hideOnline = false;
+    ghostMode = false;
+    hideTyping = false;
+    readReceipts = true;
+    defaultDisappearMs = 0;
+    statusAudience = const StatusAudience(kind: StatusAudienceKind.contacts);
+    deviceFirst = DeviceFirstSettings.defaults;
+    p6 = P6Settings.defaults;
+    const keys = [
+      'theme_mode',
+      'chat_wallpaper',
+      'language',
+      'text_scale',
+      'notif_sound',
+      'notif_vibrate',
+      'show_preview',
+      'smart_large_groups',
+      'auto_download_media',
+      'low_ram_mode',
+      'digest_notifications',
+      'enter_send',
+      'mentions_only_large_groups',
+      'directory_findable',
+      'hide_online',
+      'ghost_mode',
+      'hide_typing',
+      'read_receipts',
+      'default_disappear_ms',
+      'status_audience',
+    ];
+    for (final key in keys) {
+      await db.setSetting(key, null);
+    }
+    await db.setSetting('directory_publish_state', 'off');
+    await db.setSetting(
+      'device_first_settings',
+      jsonEncode(deviceFirst.toJson()),
+    );
+    await db.setSetting(P6Settings.storageKey, p6.encode());
+    notifications.applySoundVibrate(sound: true, vibrate: true);
+    sync?.showPreview = true;
+    sync?.autoDownloadMedia = true;
+    sync?.deviceFirst = deviceFirst;
+    sync?.digestNotifications = false;
+    sync?.mentionsOnlyLargeGroups = true;
+    sync?.lowRam = const LowRamPolicy(enabled: false);
+    _applyP6ToServices();
+    await notifications.setBadge(await db.totalUnread());
     notifyListeners();
   }
 

@@ -8,6 +8,7 @@ import '../../app/app_version.dart';
 import '../../data/api_client.dart';
 import '../../data/auth/auth_models.dart';
 import '../../data/help_center.dart';
+import 'voice_help_screen.dart';
 
 /// Help: searchable FAQ + bug report with optional screenshot.
 /// Reports get a ticket number; the admin is emailed via the
@@ -40,6 +41,27 @@ class _HelpScreenState extends State<HelpScreen> {
             onChanged: (v) => setState(() => _query = v),
           ),
           const SizedBox(height: 12),
+          ListTile(
+            key: const Key('voice-help-tile'),
+            leading: const Icon(Icons.record_voice_over_outlined),
+            title: Text(
+              widget.state.effectiveLanguage == 'hi'
+                  ? 'आवाज़ से सहायता'
+                  : 'Voice-guided help',
+            ),
+            subtitle: Text(
+              widget.state.effectiveLanguage == 'hi'
+                  ? 'पासवर्ड, सूचनाएँ, ग्रुप आदि कदम-दर-कदम सुनें।'
+                  : 'Hear step-by-step help: password, notifications, groups…',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => VoiceHelpScreen(state: widget.state),
+              ),
+            ),
+          ),
+          const Divider(height: 24),
           if (results.isEmpty)
             const Text('No matches. Try “password”, “Google” or “delete”.'),
           for (final entry in results)
