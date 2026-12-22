@@ -499,6 +499,7 @@ class Message {
     int? editedTs,
     PollData? poll,
     String? sender,
+    String? senderUsername,
     EventData? event,
     bool? viewOnceOpened,
     int? deliveredAt,
@@ -514,6 +515,9 @@ class Message {
     locked: locked,
     senderPubkey: senderPubkey,
     senderId: senderId,
+    // Never drop the @username on a copy (media download,
+    // thumbnail, status flips all copyWith + re-store).
+    senderUsername: senderUsername ?? this.senderUsername,
     deleted: deleted,
     deletedBy: deletedBy,
     mediaPath: mediaPath ?? this.mediaPath,

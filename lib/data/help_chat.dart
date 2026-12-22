@@ -2,9 +2,11 @@ import 'voice_help.dart';
 
 /// Chat-style help: keyword matching (English, Hindi and
 /// Hinglish) from free text to a help topic. Pure and offline.
-/// Codes are never shown in help chat: the recovery-code topic
-/// only guides to unlock/regenerate, and the 4-digit settings
-/// code is viewable only behind its gate in Settings.
+/// Codes are never shown in help chat. There is no
+/// recovery-code UI; "recovery" questions land on the
+/// reset-password topic (sign in with the same Google/email).
+/// The 4-digit settings code is viewable only behind its
+/// gate in Settings.
 const helpChatKeywords = <String, List<String>>{
   'reset-password': [
     'reset password',
@@ -16,6 +18,13 @@ const helpChatKeywords = <String, List<String>>{
     'पासवर्ड रीसेट',
     'new password',
     'naya password',
+    'recovery code',
+    'recovery',
+    'रिकवरी कोड',
+    'रिकवरी',
+    'backup code',
+    'code kho',
+    'code gum',
   ],
   'change-password': [
     'change password',
@@ -24,15 +33,6 @@ const helpChatKeywords = <String, List<String>>{
     'पासवर्ड बदल',
     'पासवर्ड',
     'password',
-  ],
-  'recovery-code': [
-    'recovery code',
-    'recovery',
-    'रिकवरी कोड',
-    'रिकवरी',
-    'backup code',
-    'code kho',
-    'code gum',
   ],
   'settings-reset-code': [
     '4 digit',
@@ -94,7 +94,7 @@ const helpChatKeywords = <String, List<String>>{
 
 /// Best topic id for free text, or null (= "other").
 /// Longer keyword wins, so "reset password" beats "password"
-/// and "settings reset code" beats "recovery code" phrases.
+/// and "settings reset code" beats "reset code" phrases.
 String? matchHelpTopic(String text) {
   final t = text.toLowerCase().trim();
   if (t.isEmpty) return null;

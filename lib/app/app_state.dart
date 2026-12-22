@@ -392,6 +392,56 @@ class AppState extends ChangeNotifier {
   /// out a signed-in user on update (22 Dec 2026).
   bool signedOutExplicit = false;
 
+  /// The one logout gate every surface checks: only an
+  /// explicit Logout stops sync/FCM/notifications/actions.
+  bool get _explicitlySignedOut => signedOut && signedOutExplicit;
+
+  bool _pushInitStarted = false;
+
+  /// Cancel every shade alert + badge (logout / cold start
+  /// while signed out): no tap/reply target may survive, and
+  /// the summary must not resurrect from unread counts.
+  Future<void> _cancelAllNotifications() async {
+    for (final chat in chats) {
+      try {
+        await notifications.cancelForChat(chat.id);
+      } catch (_) {}
+    }
+    _lastBadge = 0;
+    try {
+      await notifications.setBadge(0);
+    } catch (_) {}
+  }
+
+  /// A successful sign-in (Google, email/username, register,
+  /// email reset) clears the explicit-logout gate and resumes
+  /// what logout stopped: sync, FCM registration, directory
+  /// publish, feature ticker. Idempotent when not signed out.
+  Future<void> _clearSignedOutAndResume() async {
+    final was = _explicitlySignedOut;
+    signedOut = false;
+    signedOutExplicit = false;
+    await db.setSetting('signed_out', null);
+    await db.setSetting('signed_out_explicit', null);
+    if (!enableSync || !ready) return;
+    if (sync != null) unawaited(sync!.resumeAfterSignIn());
+    if (push != null && !_pushInitStarted) {
+      _pushInitStarted = true;
+      unawaited(
+        push!.tryInit().then((_) {
+          notifyListeners();
+          if (was) unawaited(push!.register());
+        }),
+      );
+    } else if (push != null && was) {
+      unawaited(push!.register());
+    }
+    if (was) {
+      _queueDirectoryPublish();
+      startFeatureGapTicker();
+    }
+  }
+
   /// Directory publish state: pending|published|pending-server.
   /// Never 'off': listing is mandatory, so the only honest
   /// states are published or not-yet-published.
@@ -413,9 +463,9 @@ class AppState extends ChangeNotifier {
       ready &&
       ((signedOut && signedOutExplicit) ||
           (!identitySetupDone &&
-      profile.username == null &&
-      accountUsername == null &&
-          chats.where((c) => c.kind != ChatKind.saved).isEmpty));
+              profile.username == null &&
+              accountUsername == null &&
+              chats.where((c) => c.kind != ChatKind.saved).isEmpty));
 
   bool get showIdentityBanner =>
       ready && effectiveUsername == null && accountUsername == null;
@@ -664,8 +714,7 @@ class AppState extends ChangeNotifier {
         (await db.setting(DiscoverabilityDisclaimer.ackSettingKey)) == '1';
     identitySetupDone = (await db.setting('identity_setup_done')) == '1';
     signedOut = (await db.setting('signed_out')) == '1';
-    signedOutExplicit =
-        (await db.setting('signed_out_explicit')) == '1';
+    signedOutExplicit = (await db.setting('signed_out_explicit')) == '1';
     if (signedOut && !signedOutExplicit) {
       // Heal legacy flag: existing identity/session wins.
       signedOut = false;
@@ -741,19 +790,28 @@ class AppState extends ChangeNotifier {
     // Ticker only in the real app: tests (enableSync: false)
     // drive processDueFeatureGaps manually, and a periodic
     // timer would hang widget-test pumpAndSettle.
-    if (enableSync) startFeatureGapTicker();
+    if (enableSync && !_explicitlySignedOut) startFeatureGapTicker();
     // Claim a saved-but-pending username in the background.
-    if (usernamePending != null && usernameStatus == 'pending') {
+    if (!_explicitlySignedOut &&
+        usernamePending != null &&
+        usernameStatus == 'pending') {
       unawaited(claimUsername(usernamePending!).then((_) {}, onError: (_) {}));
     }
     if (enableSync) {
-      // Mandatory discoverability: (re)publish the people-
-      // search listing on every open, so migrated/opted-out
-      // and stale listings heal without any user action.
-      _queueDirectoryPublish();
-      // Persistent session: rotate the stored refresh token.
-      // Failure (offline/expired) never blocks chat or identity.
-      unawaited(restoreSession().then((_) {}, onError: (_) {}));
+      if (_explicitlySignedOut) {
+        // Cold start after Logout: Welcome only. No directory
+        // publish, no session restore, no sync/FCM start
+        // (below), and no shade alert survives to tap/reply.
+        unawaited(_cancelAllNotifications());
+      } else {
+        // Mandatory discoverability: (re)publish the people-
+        // search listing on every open, so migrated/opted-out
+        // and stale listings heal without any user action.
+        _queueDirectoryPublish();
+        // Persistent session: rotate the stored refresh token.
+        // Failure (offline/expired) never blocks chat or identity.
+        unawaited(restoreSession().then((_) {}, onError: (_) {}));
+      }
       sync = SyncEngine(
         db: db,
         api: api,
@@ -837,7 +895,7 @@ class AppState extends ChangeNotifier {
         }),
       );
       sync!.lowRam = LowRamPolicy(enabled: lowRamMode);
-      unawaited(sync!.start());
+      unawaited(_explicitlySignedOut ? sync!.stopForSignOut() : sync!.start());
       // FCM scaffold: live only when google-services.json exists;
       // wake = pull ciphertext, decrypt on-device, notify locally.
       push = FcmPushService(
@@ -850,25 +908,32 @@ class AppState extends ChangeNotifier {
         // must still alert). Waiting/declined/left never wake.
         // Muted chats stay in rooms + muted list: the server
         // excludes them, and unmuting is one re-register.
-        rooms: () => (
-          rooms: chats
-              .where(
-                (c) =>
-                    !c.left &&
-                    (c.joinState == 'joined' || c.joinState == 'checking'),
-              )
-              .map((c) => c.id)
-              .where(Rooms.isValid)
-              .toList(),
-          muted: chats
-              .where((c) => c.muted && !c.left)
-              .map((c) => c.id)
-              .where(Rooms.isValid)
-              .toList(),
-        ),
+        // Signed out: no room interest and no pubkey proof,
+        // so an FCM token rotation behind Welcome can never
+        // re-register this phone for wakes.
+        rooms: () => _explicitlySignedOut
+            ? (rooms: const <String>[], muted: const <String>[])
+            : (
+                rooms: chats
+                    .where(
+                      (c) =>
+                          !c.left &&
+                          (c.joinState == 'joined' ||
+                              c.joinState == 'checking'),
+                    )
+                    .map((c) => c.id)
+                    .where(Rooms.isValid)
+                    .toList(),
+                muted: chats
+                    .where((c) => c.muted && !c.left)
+                    .map((c) => c.id)
+                    .where(Rooms.isValid)
+                    .toList(),
+              ),
         secret: () => identity.secret,
-        pubkey: () => identity.publicKeyHex ?? '',
+        pubkey: () => _explicitlySignedOut ? '' : (identity.publicKeyHex ?? ''),
         onWake: (wake) async {
+          if (_explicitlySignedOut) return;
           final room = wake.room;
           var filed = 0;
           if (room != null && Rooms.isValid(room)) {
@@ -887,7 +952,10 @@ class AppState extends ChangeNotifier {
           notifyListeners();
         },
       );
-      unawaited(push!.tryInit().then((_) => notifyListeners()));
+      if (!_explicitlySignedOut) {
+        _pushInitStarted = true;
+        unawaited(push!.tryInit().then((_) => notifyListeners()));
+      }
     }
   }
 
@@ -1009,14 +1077,18 @@ class AppState extends ChangeNotifier {
     // Room interest may have changed (join/leave/mute): refresh
     // the FCM registration — deduped inside, no-op when unchanged
     // or Firebase is not configured.
-    unawaited(push?.refreshRegistration() ?? Future.value());
+    if (!_explicitlySignedOut) {
+      unawaited(push?.refreshRegistration() ?? Future.value());
+    }
     // Launcher badge mirrors total unread — computed from the
     // list just loaded (same predicate as db.totalUnread: muted,
     // locked and left chats excluded) instead of a 7th query,
     // and only pushed to the platform when it actually changes.
     var badge = 0;
-    for (final c in chats) {
-      if (!c.muted && !c.lockedChat && !c.left) badge += c.unread;
+    if (!_explicitlySignedOut) {
+      for (final c in chats) {
+        if (!c.muted && !c.lockedChat && !c.left) badge += c.unread;
+      }
     }
     if (badge != _lastBadge) {
       _lastBadge = badge;
@@ -1040,7 +1112,10 @@ class AppState extends ChangeNotifier {
     }
     notifyListeners();
     // Permission just granted: (re)register for closed-app push now.
-    unawaited(push?.register() ?? Future.value());
+    if (!_explicitlySignedOut) {
+      _pushInitStarted = true;
+      unawaited(push?.register() ?? Future.value());
+    }
   }
 
   /// 4-char display code (unambiguous alphabet), generated once
@@ -1072,10 +1147,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> markIdentitySetupDone() async {
     identitySetupDone = true;
-    signedOut = false;
-    signedOutExplicit = false;
-    await db.setSetting('signed_out', null);
-    await db.setSetting('signed_out_explicit', null);
+    await _clearSignedOutAndResume();
     await db.setSetting('identity_setup_done', '1');
     await _persistProfileSnapshot();
     notifyListeners();
@@ -1217,6 +1289,15 @@ class AppState extends ChangeNotifier {
     String chatId,
     String? input,
   ) async {
+    if (_explicitlySignedOut) {
+      // Logout: shade Reply/Mark-read/Mute do nothing (the
+      // alert is cancelled so it cannot be acted on again).
+      try {
+        await notifications.cancelForChat(chatId);
+        await notifications.setBadge(0);
+      } catch (_) {}
+      return;
+    }
     final chat = await db.chat(chatId);
     if (chat == null) return;
     // Locked chat (or app locked): no shade action may
@@ -1498,7 +1579,8 @@ class AppState extends ChangeNotifier {
       'topics': <dynamic>[],
       'topicsTs': now,
       'topicsBy': identity.deviceId ?? '',
-      'e2ee': false,
+      // Native-created groups are E2EE from the first meta.
+      'e2ee': true,
       'e2eeTs': now,
     });
     await db.addMemberChange(
@@ -1776,6 +1858,9 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _requireCanSend(Chat chat, {String text = ''}) async {
+    if (_explicitlySignedOut) {
+      throw StateError('You are signed out. Sign in to message.');
+    }
     final fresh = await db.chat(chat.id) ?? chat;
     if (fresh.blocked) {
       throw StateError('You blocked this person. Unblock to message them.');
@@ -1790,8 +1875,8 @@ class AppState extends ChangeNotifier {
     switch (fresh.joinState) {
       case 'checking':
         throw StateError(
-          'Checking this group… messages unlock once the group '
-          'confirms you. Tap Retry on the join screen if this '
+          'Checking this group… you can send messages once the '
+          'group confirms you. Tap Retry on the join screen if this '
           'does not clear.',
         );
       case 'waiting':
@@ -1857,7 +1942,17 @@ class AppState extends ChangeNotifier {
     return message;
   }
 
+  /// App resumed: heal timers do not run while backgrounded,
+  /// so a pending ("Receiving message…") row must re-ask and
+  /// re-arm its backoff now, not at the next 60s bundle cycle.
+  void onAppResumed() {
+    if (!ready || _explicitlySignedOut) return;
+    unawaited(sync?.resumeHeal() ?? Future.value());
+    unawaited(sync?.syncNow() ?? Future.value());
+  }
+
   Future<void> openedChat(String chatId) async {
+    if (_explicitlySignedOut) return;
     openChatId = chatId;
     lastChatId = chatId;
     await db.setSetting('last_chat_id', chatId);
@@ -1935,7 +2030,7 @@ class AppState extends ChangeNotifier {
   void appUnlocked() => notifyListeners();
 
   void notifyTyping(String chatId) {
-    if (privacyGate.hideTyping) return; // ghost mode
+    if (_explicitlySignedOut || privacyGate.hideTyping) return;
     unawaited(sync?.publishTyping(chatId) ?? Future.value());
   }
 
@@ -1950,6 +2045,7 @@ class AppState extends ChangeNotifier {
   /// on open — the honest local-first limit: nothing is held on a
   /// server, so a phone that is off cannot send (by design).
   void startFeatureGapTicker() {
+    if (_explicitlySignedOut) return;
     _gapTimer?.cancel();
     unawaited(processDueFeatureGaps());
     _gapTimer = Timer.periodic(
@@ -2044,6 +2140,9 @@ class AppState extends ChangeNotifier {
   /// Claim-then-send (delete first) so a crash cannot double-send;
   /// on a send refusal the item is re-queued 15 minutes later.
   Future<void> processDueFeatureGaps({int? nowMs}) async {
+    // Logout: never claim (claim deletes) scheduled rows or
+    // fire reminders; they wait for re-login.
+    if (_explicitlySignedOut) return;
     // A call during a run (bootstrap tick vs a just-due item)
     // must not be dropped or double-claim: wait, then run.
     while (_processingGaps) {
@@ -2586,6 +2685,7 @@ class AppState extends ChangeNotifier {
   /// while one is in flight re-runs once afterwards, so a
   /// profile change mid-flight is never lost.
   void _queueDirectoryPublish() {
+    if (_explicitlySignedOut) return;
     if (_directoryPublishInFlight) {
       _directoryPublishQueued = true;
       return;
@@ -2616,6 +2716,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _publishDirectoryOnce() async {
+    if (_explicitlySignedOut) return;
     const want = true; // mandatory — see directoryFindable
     try {
       await identity.ensureIdentity();
@@ -4312,7 +4413,15 @@ class AppState extends ChangeNotifier {
 
   /// Debounced auto-backup while signed in (was: bundle only
   /// written at sign-in, so other devices restored stale state).
+  /// Cloud storage / backup auto-sync is OFF (the default):
+  /// periodic backup pull/push must not run. Explicit manual
+  /// and Google sign-in/restore backups are unaffected — they
+  /// call _backupNow(explicit: true) or upload directly.
+  bool get _cloudBackupOff =>
+      !p6.cloudStorageEnabled || p6.backupFrequency == 'off';
+
   void scheduleBackupSync() {
+    if (_cloudBackupOff) return;
     // Backup frequency (Chats settings): auto-sync only when
     // due. Sign-in restore and manual backup are unaffected.
     if (!p6.backupDue(
@@ -4345,6 +4454,10 @@ class AppState extends ChangeNotifier {
   /// once on 401 via ApiClient) — NO password re-login every
   /// 5 minutes. The password is only used locally to decrypt.
   Future<bool> pullBackupSync() async {
+    // Periodic path only (5-min loop): honour cloud/backup OFF.
+    // Sign-in/Google restore fetch the bundle on their own
+    // explicit paths and are not gated here.
+    if (_cloudBackupOff) return false;
     final password = _accountPassword;
     if (accountUsername == null ||
         password == null ||
@@ -4704,7 +4817,12 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> _backupNow() async {
+  /// [explicit] = a manual/Google/sign-in backup the user just
+  /// asked for: it runs even when cloud/backup auto-sync is
+  /// OFF. Periodic/debounced callers leave it false and are
+  /// gated by _cloudBackupOff.
+  Future<void> _backupNow({bool explicit = false}) async {
+    if (!explicit && _cloudBackupOff) return;
     if (!_canAutoBackup) return;
     _startBackupSyncLoop();
     final envelope = await _encryptBundle(_accountPassword);
@@ -4721,6 +4839,12 @@ class AppState extends ChangeNotifier {
   /// Sign in + restore identity/groups/DMs from encrypted bundle.
   /// Returns a plain-language outcome for the UI.
   Future<String> signIn(String username, String password) async {
+    final outcome = await _signInLegacy(username, password);
+    await _clearSignedOutAndResume();
+    return outcome;
+  }
+
+  Future<String> _signInLegacy(String username, String password) async {
     final result = await api.login(
       username.trim(),
       password,
@@ -4764,7 +4888,7 @@ class AppState extends ChangeNotifier {
     _bundleAccount = result.username;
     _recoveryBlocked = false;
     try {
-      await _backupNow();
+      await _backupNow(explicit: true);
     } catch (_) {}
     notifyListeners();
     return 'Signed in. Your identity is backed up (encrypted).';
@@ -4792,14 +4916,51 @@ class AppState extends ChangeNotifier {
     _bundleAccount = result.username;
     _recoveryBlocked = false;
     await db.setSetting('account_username', result.username);
+    await _clearSignedOutAndResume();
     await _adoptAccountUsername(result.username);
     notifyListeners();
     return code;
   }
 
   /// Sign out v2 first, legacy fallback; local state ALWAYS
-  /// clears, even offline (finally).
+  /// clears, even offline (finally). Logout stops the whole
+  /// live surface first — sync, FCM, shade alerts/actions —
+  /// so nothing can pull, publish or notify behind Welcome;
+  /// chats/identity stay on the phone for re-login.
   Future<void> signOut() async {
+    // Gate FIRST (memory + DB): timers, wakes and shade
+    // actions racing the awaits below all see signed-out.
+    signedOut = true;
+    signedOutExplicit = true;
+    try {
+      await db.setSetting('signed_out', '1');
+      await db.setSetting('signed_out_explicit', '1');
+    } catch (_) {
+      // In-memory gate holds for this process; the finally
+      // below retries the persisted flags.
+    }
+    _gapTimer?.cancel();
+    _gapTimer = null;
+    try {
+      await sync?.stopForSignOut();
+    } catch (_) {}
+    await _cancelAllNotifications();
+    // Unregister this phone's push target best-effort, while
+    // the session token still exists. Failure (offline) is
+    // not fatal: the wake gate above drops any queued wake,
+    // and re-login re-registers.
+    final pushToken = push?.token;
+    if (pushToken != null && pushToken.isNotEmpty) {
+      try {
+        await api.unregisterPushToken(pushToken);
+      } catch (_) {}
+    }
+    if (push != null) {
+      push!.registeredRooms = const [];
+      push!.registeredMuted = const [];
+      push!.lastRegistrationOk = null;
+    }
+    _pushInitStarted = false;
     try {
       try {
         await api.logoutV2();
@@ -4946,6 +5107,7 @@ class AppState extends ChangeNotifier {
     await db.setSetting('account_username', result.username);
     var warnings = const <String>[];
     if (plain != null) warnings = await _applyBundle(plain);
+    await _clearSignedOutAndResume();
     notifyListeners();
     return [
       'Password reset. Identity restored on this phone.',
@@ -5027,6 +5189,25 @@ class AppState extends ChangeNotifier {
   /// that cannot be opened leaves the current identity untouched
   /// and blocks auto-backup so it is never overwritten.
   Future<String> _applyAuthResult(
+    AuthResult result, {
+    String? password,
+    String? googleSecret,
+    bool sessionOnly = false,
+  }) async {
+    final outcome = await _applyAuthResultInner(
+      result,
+      password: password,
+      googleSecret: googleSecret,
+      sessionOnly: sessionOnly,
+    );
+    // A real sign-in (email/username, Google, register, email
+    // reset) ends an explicit logout and resumes sync/FCM.
+    // Session refresh/restore alone never does.
+    if (!sessionOnly) await _clearSignedOutAndResume();
+    return outcome;
+  }
+
+  Future<String> _applyAuthResultInner(
     AuthResult result, {
     String? password,
     String? googleSecret,
@@ -5207,6 +5388,7 @@ class AppState extends ChangeNotifier {
       _recoveryBlocked = false;
       await db.setSetting('account_username', result.username);
       await db.setSetting('account_email', accountEmail);
+      await _clearSignedOutAndResume();
       await _adoptAccountUsername(result.username);
       notifyListeners();
       return (recoveryCode: code, verificationSent: false);
@@ -5391,7 +5573,7 @@ class AppState extends ChangeNotifier {
       return false;
     }
     if (googleWrapEnabled && _googleWrap != null && _bundleKey != null) {
-      await _backupNow();
+      await _backupNow(explicit: true);
       return true;
     }
     final secret = await api.enableGoogleWrap();

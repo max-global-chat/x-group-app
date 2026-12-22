@@ -16,14 +16,24 @@ import 'help_screen.dart';
 /// instructions in the chosen language, a button that opens
 /// the exact settings screen, and voice playback.
 ///
-/// Codes: the account recovery code is NEVER shown here (it
-/// cannot be — only its hash is kept); help guides to
-/// unlock/regenerate. The 4-digit settings code is viewable
-/// only behind its gate in Settings.
+/// No recovery-code UI exists; recovery questions guide to
+/// signing in with the same Google/email. The 4-digit
+/// settings code is viewable only behind its gate in
+/// Settings.
 class HelpChatScreen extends StatefulWidget {
-  const HelpChatScreen({super.key, required this.state, this.tts});
+  const HelpChatScreen({
+    super.key,
+    required this.state,
+    this.tts,
+    this.initialLanguage,
+  });
   final AppState state;
   final VoiceHelpTts? tts;
+
+  /// Language already chosen on the Help screen ('hi'/'en'):
+  /// skip the picker and start in that language. Null (opened
+  /// directly) keeps the language-first picker.
+  final String? initialLanguage;
 
   @override
   State<HelpChatScreen> createState() => _HelpChatScreenState();
@@ -43,6 +53,22 @@ class _HelpChatScreenState extends State<HelpChatScreen> {
   final _scroll = ScrollController();
   final _messages = <_Msg>[];
   String? _language; // 'hi' | 'en', chosen first
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.initialLanguage;
+    if (initial == 'hi' || initial == 'en') {
+      _language = initial;
+      _messages.add(_Msg.bot(_greeting(initial!)));
+    }
+  }
+
+  String _greeting(String language) => language == 'hi'
+      ? 'नमस्ते! मैं आपकी मदद करूँगा। नीचे अपनी समस्या चुनें, '
+            'या लिखकर भेजें — जैसे "पासवर्ड भूल गया"।'
+      : 'Hello! I will help you. Pick your issue below, '
+            'or type it — for example "reset password".';
   bool _speaking = false;
   int _runId = 0;
 
@@ -62,15 +88,7 @@ class _HelpChatScreenState extends State<HelpChatScreen> {
     if (!mounted) return;
     setState(() {
       _language = language;
-      _messages.add(
-        _Msg.bot(
-          language == 'hi'
-              ? 'नमस्ते! मैं आपकी मदद करूँगा। नीचे अपनी समस्या चुनें, '
-                    'या लिखकर भेजें — जैसे "पासवर्ड भूल गया"।'
-              : 'Hello! I will help you. Pick your issue below, '
-                    'or type it — for example "reset password".',
-        ),
-      );
+      _messages.add(_Msg.bot(_greeting(language)));
     });
     _toBottom();
   }
@@ -149,12 +167,6 @@ class _HelpChatScreenState extends State<HelpChatScreen> {
         focusSection: state.accountUsername == null
             ? SettingsSection.account
             : SettingsSection.password,
-      ),
-      'recovery-code' => SettingsScreen(
-        state: state,
-        focusSection: state.accountUsername == null
-            ? SettingsSection.account
-            : SettingsSection.recovery,
       ),
       'username' => AccountHubScreen(state: state),
       'notifications-battery' => SettingsScreen(

@@ -221,8 +221,8 @@ class _AccountScreenState extends State<AccountScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             const Text(
-              'A password plus a recovery code lets you sign in '
-              'and open your encrypted backup even without Google.',
+              'A password lets you sign in with your email even '
+              'without Google.',
             ),
             TextField(
               controller: next,
@@ -246,33 +246,12 @@ class _AccountScreenState extends State<AccountScreen> {
       ),
     );
     if (ok != true || !mounted) return;
-    String? recoveryCode;
     await _run(() async {
-      recoveryCode = await widget.state.changeAccountPassword('', next.text);
+      await widget.state.changeAccountPassword('', next.text);
       next.clear();
     }, 'Password set.');
     if (!mounted) return;
     setState(() {});
-    if (recoveryCode != null) {
-      await showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => AlertDialog(
-          title: const Text('Your recovery code'),
-          content: SelectableText(
-            '$recoveryCode\n\nSave it somewhere safe. It is '
-            'shown once and opens your encrypted backup if you '
-            'forget your password.',
-          ),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('I saved it'),
-            ),
-          ],
-        ),
-      );
-    }
   }
 
   Future<void> _changeUsername() async {
@@ -332,9 +311,9 @@ class _AccountScreenState extends State<AccountScreen> {
             'Trade-off: to do that, our server holds a helper '
             'secret that, together with Google sign-in, unwraps '
             'the backup. That means the server operator could '
-            'technically open it — unlike password/recovery-code '
-            'only, where we cannot. Google sign-in turns it on '
-            'by default; you can turn it off any time here.',
+            'technically open it — unlike password-only, where '
+            'we cannot. Google sign-in turns it on by default; '
+            'you can turn it off any time here.',
           ),
           actions: [
             TextButton(
@@ -444,16 +423,16 @@ class _AccountScreenState extends State<AccountScreen> {
               title: const Text('Google-only account — set a password'),
               subtitle: Text(
                 state.googleWrapEnabled
-                    ? 'Google backup is on, so Google sign-in '
-                          'restores your identity after a '
-                          'reinstall. Still set a password and '
-                          'save a recovery code, so you can get '
-                          'in if Google access is lost.'
-                    : 'Set a password and save a recovery code, '
-                          'so you can still get in if Google '
-                          'access is lost. Google alone cannot '
-                          'open your encrypted backup while '
-                          'Google backup is off.',
+                    ? 'Google backup is on, so signing in with '
+                          'the same Google account restores your '
+                          'identity after a reinstall. You can '
+                          'also set a password to sign in with '
+                          'email.'
+                    : 'Google backup is off, so Google sign-in '
+                          'alone cannot restore your identity '
+                          'after a reinstall. Set a password to '
+                          'sign in with email, or turn Google '
+                          'backup on below.',
               ),
               trailing: const Icon(Icons.chevron_right),
               onTap: _busy ? null : _setPassword,

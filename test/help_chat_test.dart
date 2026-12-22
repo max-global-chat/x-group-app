@@ -53,7 +53,7 @@ void main() {
       expect(matchHelpTopic('पासवर्ड भूल गया'), 'reset-password');
       expect(matchHelpTopic('password bhool gaya'), 'reset-password');
       expect(matchHelpTopic('change password'), 'change-password');
-      expect(matchHelpTopic('recovery code kho gaya'), 'recovery-code');
+      expect(matchHelpTopic('recovery code kho gaya'), 'reset-password');
       expect(matchHelpTopic('4 digit settings code'), 'settings-reset-code');
       expect(matchHelpTopic('सेटिंग्स रीसेट कोड'), 'settings-reset-code');
       expect(
@@ -76,7 +76,7 @@ void main() {
     });
 
     test('reset/recovery answers never display a code', () {
-      for (final id in ['reset-password', 'recovery-code']) {
+      for (final id in ['reset-password', 'change-password']) {
         final topic = helpTopicById(id)!;
         for (final steps in [topic.stepsEn, topic.stepsHi]) {
           final joined = steps.join(' ');

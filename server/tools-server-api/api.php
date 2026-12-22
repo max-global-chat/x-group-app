@@ -1,10 +1,15 @@
 <?php
 /* X Group — server API entry point (tools/server-api/api.php).
  *
- * Deploy: upload api.php, lib.php, webpush.php and .htaccess into
- * public_html/api/ on the API site, create config.php there from
- * config.php.example, import schema.sql in phpMyAdmin, then hit
- * GET /api/health. No shell step, no Composer, no framework.
+ * Deploy: upload the modules beside api.php FIRST (lib.php,
+ * webpush.php, schnorr.php, unfurl.php, fcm.php, auth.php,
+ * hardening.php, device_first.php — see the deploy order in
+ * server/tools-server-api/README.md), api.php last, plus
+ * .htaccess into public_html/api/ on the API site; create
+ * config.php there from config.php.example, import schema.sql
+ * in phpMyAdmin, then hit GET /api/health. No shell step, no
+ * Composer, no framework. Omitting auth.php (or an api.php
+ * without its hook) 404s every /auth/v2 sign-in.
  *
  * What the API does: it is an ADDITIONAL transport for the chat
  * app, not a replacement for Nostr/MQTT/Blossom. The app posts
@@ -138,6 +143,11 @@ if ($method === 'GET' && $seg(0) === 'health') {
             'usernames' => xg_usernames_health_flag(),
             'pushCronAgeSec' => xg_cron_last_run_age(),
             'fcm' => function_exists('xg_fcm_configured') && xg_fcm_configured(),
+            /* auth.php loaded + hooked (the 22 Dec deploy that
+               dropped it 404'd every sign-in while health stayed
+               green). Module presence only — Google/SMTP/secret
+               detail lives on GET /auth/v2/health. */
+            'auth' => function_exists('xg_auth2_handle'),
             'hardening' => function_exists('xg_cap_admit'),
             'deviceFirst' => function_exists('xg_df_route'),
         ));

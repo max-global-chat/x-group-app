@@ -117,6 +117,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
       lock.onBackgrounded();
     } else if (state == AppLifecycleState.resumed) {
       if (lock.onResumed() && mounted) setState(() {});
+      widget.state.onAppResumed();
     }
   }
 
@@ -126,6 +127,11 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     widget.state.addListener(_onStateForLock);
     widget.state.notifications.onTapChat = (chatId) async {
+      // Signed out (explicit Logout): a stale shade alert must
+      // never open a chat over Welcome.
+      if (widget.state.signedOut && widget.state.signedOutExplicit) {
+        return;
+      }
       // Summary / generic payload: Home, never a phantom
       // chat (and never Saved messages).
       if (chatId == NotificationService.homePayload) {
@@ -135,7 +141,11 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
         return;
       }
       final chat = await widget.state.db.chat(chatId);
-      if (chat == null || !mounted) return;
+      if (chat == null ||
+          !mounted ||
+          (widget.state.signedOut && widget.state.signedOutExplicit)) {
+        return;
+      }
       if (chat.lockedChat) {
         await openLockedChats(
           context,

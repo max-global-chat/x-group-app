@@ -400,85 +400,8 @@ class _SignInScreenState extends State<SignInScreen> {
     );
     _password.clear();
     if (!mounted) return;
-    // Speak the recovery guidance (never the code itself);
-    // the same words are written in the dialog.
-    unawaited(_guide.goTo('recovery'));
-    final hindi = _guideLanguage == 'hi';
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text(hindi ? 'आपका रिकवरी कोड' : 'Your recovery code'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SelectableText(result.recoveryCode),
-                const SizedBox(height: 12),
-                Text(
-                  hindi
-                      ? 'इसे सुरक्षित जगह पर रखें। यह सिर्फ एक बार '
-                            'दिखता है और कभी बोलकर नहीं सुनाया जाता। '
-                            'सिर्फ ईमेल रीसेट से आपका एन्क्रिप्टेड '
-                            'बैकअप नहीं खुलता — यह कोड (या Google '
-                            'रिकवरी, अगर चालू करें) खोल सकता है। '
-                            'किसी के साथ साझा न करें।'
-                      : 'Save it somewhere safe. It is shown once '
-                            'and is never read aloud. Email reset '
-                            'alone cannot open your encrypted '
-                            'backup — this code (or Google '
-                            'recovery, if you turn it on) can. '
-                            'Never share it.',
-                ),
-                if (_guide.voiceUnavailable) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    hindi
-                        ? 'इस फ़ोन पर हिंदी आवाज़ उपलब्ध नहीं है — '
-                              'ऊपर लिखा पढ़ सकते हैं।'
-                        : 'No English voice on this phone — '
-                              'you can read the text above.',
-                    key: const Key('signin-voice-unavailable'),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton.icon(
-              key: const Key('signin-recovery-replay'),
-              onPressed: () => unawaited(_guide.replay()),
-              icon: const Icon(Icons.replay),
-              label: Text(hindi ? 'फिर सुनें' : 'Replay'),
-            ),
-            TextButton.icon(
-              key: const Key('signin-recovery-mute'),
-              onPressed: () async {
-                await _guide.toggleMute();
-                setDialogState(() {});
-              },
-              icon: Icon(
-                _guide.muted
-                    ? Icons.volume_up_outlined
-                    : Icons.volume_off_outlined,
-              ),
-              label: Text(
-                _guide.muted
-                    ? (hindi ? 'आवाज़ चालू करें' : 'Unmute')
-                    : (hindi ? 'आवाज़ बंद करें' : 'Mute'),
-              ),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(hindi ? 'मैंने सहेज लिया' : 'I saved it'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (!mounted) return;
+    // No recovery-code dialog after create (21 Dec: recovery UI
+    // removed; backend wraps stay internal for Google restore).
     if (result.verificationSent) {
       _resend.markSent();
       _startTick();

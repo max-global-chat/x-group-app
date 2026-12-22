@@ -85,8 +85,7 @@ class AppStrings {
   String get sound => hindi ? 'ध्वनि' : 'Sound';
   String get vibrate => hindi ? 'कंपन' : 'Vibrate';
   String get privacy => core('privacy', hindi ? 'गोपनीयता' : 'Privacy');
-  String get accountRecovery =>
-      hindi ? 'साइन इन' : 'Sign in';
+  String get accountRecovery => hindi ? 'साइन इन' : 'Sign in';
   String get encryption => hindi ? 'एन्क्रिप्शन' : 'Encryption';
   String get helpFeedback => core(
     'help_feedback',
@@ -341,9 +340,9 @@ class AppStrings {
       : 'You were removed from this group. Rejoin with the '
             'invite link to take part again.';
   String get checkingBanner => hindi
-      ? 'इस ग्रुप की जाँच हो रही है… ग्रुप के पुष्टि करने पर '
-            'संदेश खुलेंगे।'
-      : 'Checking this group… messaging unlocks once the '
+      ? 'इस ग्रुप की जाँच हो रही है… पुष्टि होते ही आप संदेश '
+            'भेज सकेंगे।'
+      : 'Checking this group… you can send messages once the '
             'group confirms you.';
   String get bannedBanner => hindi
       ? 'आपको इस ग्रुप से बैन किया गया।'
@@ -480,8 +479,8 @@ class AppStrings {
 
   // Account / password clarity (19 Dec user confusion: OTP?).
   String get accountOptional => hindi
-      ? 'खाता वैकल्पिक है। बिना खाते के भी X Group चलता है।'
-      : 'An account is optional. X Group works without one.';
+      ? 'Google या ईमेल से साइन इन करें — कोई फ़ोन नंबर नहीं।'
+      : 'Sign in with Google or email — no phone number.';
   String get passwordExplains => hindi
       ? 'पासवर्ड आपके एन्क्रिप्टेड बैकअप को खोलता है, ताकि ऐप '
             'डिलीट करने या नया फ़ोन लेने पर आपकी पहचान वापस मिले। '
@@ -490,24 +489,23 @@ class AppStrings {
             'identity comes back if you delete the app or change '
             'phones. The server cannot read the backup.';
   String get noOtp => hindi
-      ? 'फ़ोन नंबर कभी नहीं माँगा जाता। ईमेल OTP कोड से पासवर्ड रीसेट '
-            'हो सकता है, पर एन्क्रिप्टेड बैकअप सिर्फ़ रिकवरी कोड '
-            '(या चालू हो तो Google रिकवरी) से खुलता है।'
-      : 'No phone number is ever asked. An email OTP code can reset your '
-            'password, but the encrypted backup opens only with '
-            'your recovery code (or Google recovery if you turned '
-            'it on). Keep the code safe.';
+      ? 'फ़ोन नंबर कभी नहीं माँगा जाता। Google से साइन इन करें, या '
+            'ईमेल और पासवर्ड से। ईमेल OTP कोड से पासवर्ड रीसेट हो '
+            'सकता है।'
+      : 'No phone number is ever asked. Sign in with Google, or '
+            'with email and password. An email OTP code can reset '
+            'your password.';
   String get createSteps => hindi
-      ? '1) यूज़रनेम चुनें  2) पासवर्ड बनाएँ (8+ अक्षर)  '
-            '3) रिकवरी कोड सुरक्षित रखें'
-      : '1) Pick a username  2) Make a password (8+ characters)  '
-            '3) Save the recovery code';
+      ? '1) Google या ईमेल चुनें  2) सीधे अपनी चैट में जाएँ  '
+            '3) नाम और @यूज़रनेम अपने आप बनते हैं'
+      : '1) Continue with Google or email  2) Go straight to '
+            'your chats  3) Name and @username are made for you';
   String get forgotGuidance => hindi
-      ? 'यूज़रनेम, रिकवरी कोड और नया पासवर्ड डालें। OTP नहीं आएगा। '
-            'पासवर्ड और कोड दोनों खो जाएँ तो बैकअप नहीं खुलेगा — '
-            'फिर नया खाता/पहचान बनानी होगी।'
-      : 'Reset by email OTP code/link, or with your recovery code. '
-            'Email reset alone cannot open the encrypted backup.';
+      ? 'ईमेल OTP कोड/लिंक से पासवर्ड रीसेट करें, या उसी Google '
+            'खाते से साइन इन करके अपनी पहचान वापस पाएँ।'
+      : 'Reset your password with the email OTP code/link, or '
+            'sign in with the same Google account to restore '
+            'your identity.';
   String usernameSaved(String u) =>
       hindi ? '@$u सुरक्षित हो गया है।' : '@$u is saved.';
   String usernamePending(String u) => hindi

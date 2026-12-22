@@ -330,21 +330,21 @@ abstract final class Faq {
     ),
     FaqEntry(
       'How do I sign in?',
-      'Tap Continue with Google, or enter your username or email '
-          'and password. An account is optional — you can chat '
-          'without one, but an account restores your identity on '
-          'a new phone.',
+      'Tap Continue with Google and pick your Google account — '
+          'you go straight to your chats, with your name and '
+          '@username made for you (you can change them later). '
+          'Or sign in with your email and password. No phone '
+          'number is ever asked.',
       'login signin google account',
     ),
     FaqEntry(
       'I forgot my password',
       'Use Forgot password: we email a link and a 6-digit code '
-          '(valid 15 minutes), or use your recovery code. Note: '
-          'resetting by email changes the password but cannot by '
-          'itself open your encrypted backup — that needs your '
-          'recovery code, Google recovery (if you turned it on), '
-          'or a phone where you are still signed in.',
-      'forgot reset password email code recovery',
+          '(valid 15 minutes) to reset your password. To restore '
+          'your identity after reinstalling, sign in with the '
+          'same Google account you used before — Google backup '
+          'is on by default after Google sign-in.',
+      'forgot reset password email code',
     ),
     FaqEntry(
       'I forgot my username',
@@ -367,8 +367,10 @@ abstract final class Faq {
           'server stores ciphertext only. The one exception you '
           'can choose is Google recovery, which lets the server '
           'help unwrap your backup after Google sign-in — it is '
-          'off unless you turn it on, and the app explains the '
-          'trade-off first.',
+          'on by default after Google sign-in so a reinstall '
+          'restores your identity, you can turn it off in '
+          'Settings > Account, and the app explains the '
+          'trade-off there.',
       'encryption e2ee privacy backup google recovery',
     ),
     FaqEntry(
@@ -396,12 +398,13 @@ abstract final class Faq {
     ),
     FaqEntry(
       'I signed in with Google only — what should I set up?',
-      'Add a password and save a recovery code in Settings > '
-          'Account, and verify your email. Google alone cannot '
-          'open your encrypted backup on a new phone unless you '
-          'turn on Google recovery. If Google access is ever '
-          'lost, password + recovery code still get you in.',
-      'google only password recovery code setup',
+      'Nothing is required: your name and @username were made '
+          'for you, and Google backup is on by default, so '
+          'signing in with the same Google account after a '
+          'reinstall restores your identity. In Settings > '
+          'Account you can also set a password and verify your '
+          'email, so you can sign in with email too.',
+      'google only password setup restore reinstall',
     ),
     FaqEntry(
       'Can I change my username?',
@@ -415,9 +418,9 @@ abstract final class Faq {
       'Can I use a passkey?',
       'Settings > Account shows whether your phone supports '
           'passkeys. Server support is not switched on yet, so '
-          'there is nothing to enrol today — password + recovery '
-          'code and Google sign-in keep working, and no SMS is '
-          'ever needed.',
+          'there is nothing to enrol today — Google sign-in and '
+          'email + password keep working, and no SMS is ever '
+          'needed.',
       'passkey fingerprint face biometric webauthn',
     ),
     FaqEntry(

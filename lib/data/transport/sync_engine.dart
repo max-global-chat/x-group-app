@@ -138,6 +138,7 @@ class SyncEngine {
     Message message, {
     bool viewOnce = false,
   }) async {
+    if (_signedOut) return;
     final title = chat.kind == ChatKind.dm
         ? message.sender
         : '${chat.title} · ${message.sender}';
@@ -187,6 +188,10 @@ class SyncEngine {
   }
 
   Future<void> flushDigest(String room) async {
+    if (await _isSignedOut()) {
+      cancelDigest(room);
+      return;
+    }
     _digestTimers.remove(room)?.cancel();
     final lines = _digestLines.remove(room);
     if (lines == null || lines.isEmpty) return;
@@ -245,6 +250,7 @@ class SyncEngine {
   /// skipped from the persisted manifest); download re-enters
   /// the chunk loop appending to the .part file.
   Future<void> resumeTransfer(Message message) async {
+    if (await _isSignedOut()) return;
     _pausedTransfers.remove(message.id);
     final t = await db.transfer(message.id);
     if (t?.kind == 'download') {
@@ -354,6 +360,71 @@ class SyncEngine {
   bool _busy = false;
   bool _started = false;
 
+  /// Explicit Logout gate. In-memory for the live process
+  /// (set by [stopForSignOut] before any await can race a
+  /// timer/wake), and read from the DB settings for fresh
+  /// isolates (closed-app wake / shade reply construct a new
+  /// engine): signed_out + signed_out_explicit, the same pair
+  /// AppState requires before showing Welcome. While gated,
+  /// nothing pulls, publishes, files, decrypts or notifies —
+  /// chats stay on the phone, sync resumes on re-login.
+  bool _signedOut = false;
+  bool get signedOutGate => _signedOut;
+
+  Future<bool> _isSignedOut() async {
+    if (_signedOut) return true;
+    try {
+      if ((await db.setting('signed_out_explicit')) == '1' &&
+          (await db.setting('signed_out')) == '1') {
+        _signedOut = true;
+        return true;
+      }
+    } catch (_) {
+      // A settings read failure must not silently stop sync
+      // for a signed-in user; the in-memory gate still holds
+      // for an explicit logout in this process.
+    }
+    return false;
+  }
+
+  /// Logout: stop timers/heal/digest and drop inbound at the
+  /// gate. Transports are not disposed (their inbound streams
+  /// close for good); gated ingest/publish makes the live
+  /// sockets inert until [resumeAfterSignIn] re-subscribes.
+  Future<void> stopForSignOut() async {
+    _signedOut = true;
+    _started = false;
+    _timer?.cancel();
+    _timer = null;
+    _bundleTimer?.cancel();
+    _bundleTimer = null;
+    for (final t in _healTimers.values) {
+      t.cancel();
+    }
+    _healTimers.clear();
+    for (final t in _digestTimers.values) {
+      t.cancel();
+    }
+    _digestTimers.clear();
+    _digestLines.clear();
+    _pendingNotifs.clear();
+    await _mqttSub?.cancel();
+    await _nostrSub?.cancel();
+    _mqttSub = null;
+    _nostrSub = null;
+  }
+
+  /// Re-login (Google/email): lift the gate and start again.
+  /// AppState clears the DB flags first; start() re-checks.
+  Future<void> resumeAfterSignIn() async {
+    _signedOut = false;
+    await start();
+  }
+
+  /// Safe wire-string read: poison payloads carry numbers /
+  /// maps where strings belong; degrade to null, never throw.
+  static String? _str(Object? v) => v is String && v.isNotEmpty ? v : null;
+
   /// Pending-decrypt auto-heal: one coalesced timer per room,
   /// bounded backoff, stops as soon as the room has no pending
   /// rows. No busy loop: each pass is subscribe + bundle +
@@ -396,6 +467,7 @@ class SyncEngine {
     String channel,
     Map<String, dynamic> object,
   ) async {
+    if (await _isSignedOut()) return false;
     // Race, don't wait for both: key exchange runs inside the
     // crypto queue, so waiting on a slow relay (8s timeout) blocks
     // decrypting the very keydist this publish is trying to heal.
@@ -431,6 +503,7 @@ class SyncEngine {
 
   Future<void> start() async {
     if (_started) return;
+    if (await _isSignedOut()) return;
     _started = true;
     await crypto.init();
     final rooms = await _syncRooms();
@@ -443,6 +516,7 @@ class SyncEngine {
       // silently fails; republish + re-ask locked on every connect.
       transport.onConnected = () {
         unawaited(() async {
+          if (await _isSignedOut()) return;
           await runBatched(
             await _syncRooms(),
             lowRam.roomConcurrency,
@@ -468,11 +542,16 @@ class SyncEngine {
     }
     unawaited(runBatched(rooms, lowRam.roomConcurrency, crypto.publishBundle));
     await retryLocked(requestKeys: true);
+    // Pending rows that survived the boot ask keep healing on
+    // the bounded backoff, not only on the 60s bundle timer:
+    // reopening the app is exactly when a stuck DM must retry.
+    await _scheduleHealForLockedRooms();
     await syncNow();
     _timer = Timer.periodic(lowRam.syncInterval, (_) => unawaited(syncNow()));
     // Bundle republish (PWA: every 60s) — a peer who was offline
     // learns our bundle, and their bundle/keydist heals us.
     _bundleTimer = Timer.periodic(lowRam.bundleInterval, (_) async {
+      if (await _isSignedOut()) return;
       await runBatched(
         await _syncRooms(),
         lowRam.roomConcurrency,
@@ -516,6 +595,7 @@ class SyncEngine {
   /// One full round: flush outbox, pull every room, refresh MQTT
   /// subscriptions. Safe to call concurrently (coalesced).
   Future<void> syncNow() async {
+    if (await _isSignedOut()) return;
     if (_busy) return;
     _busy = true;
     try {
@@ -593,6 +673,7 @@ class SyncEngine {
   /// Rows stay held while crypto is not ready — never plaintext.
   /// Saved messages never enter the outbox.
   Future<void> flushOutbox() async {
+    if (await _isSignedOut()) return;
     if (!crypto.isReady) await crypto.init();
     final now = DateTime.now().millisecondsSinceEpoch;
     final rows = await db.pendingOutbox(
@@ -709,6 +790,7 @@ class SyncEngine {
         mediaTag: enc?.tagB64,
         mediaHash: enc?.hashHex,
         chunks: chunksJson,
+        username: p.username,
       );
     } else if (message.isContact) {
       object = Envelope.plainContact(
@@ -824,6 +906,13 @@ class SyncEngine {
   /// a push wake passes [notify] true explicitly.
   Future<bool> pullRoom(String room, {bool? notify}) async {
     if (!Rooms.isValid(room)) return false;
+    if (await _isSignedOut()) {
+      // Not a pull failure: a wake that races logout must not
+      // fall back to a generic alert (wake_service keys that
+      // off lastPullOk).
+      lastPullOk = true;
+      return false;
+    }
     if (!crypto.isReady) await crypto.init();
     final chat = await db.chat(room);
     if (chat != null &&
@@ -857,9 +946,18 @@ class SyncEngine {
         return changed;
       }
       for (final raw in events) {
-        final inbound = await _ingestEvent(raw, room);
-        if (inbound != null) {
-          changed = await _file(room, inbound, notify: alert) || changed;
+        // Per-event isolation: one poison event (hostile
+        // shapes, a decrypt/store throw) must never abort
+        // the page, block the cursor, or starve every later
+        // message in the room behind it on every pull.
+        try {
+          final inbound = await _ingestEvent(raw, room);
+          if (inbound != null) {
+            changed = await _file(room, inbound, notify: alert) || changed;
+          }
+        } catch (_) {
+          // Skip this event; the cursor still advances past
+          // the page below, so it cannot wedge the room.
         }
       }
       final advanced = advanceCursor(cursor, next);
@@ -889,6 +987,7 @@ class SyncEngine {
     Map<String, dynamic> object, {
     String? authorPubkey,
   }) async {
+    if (await _isSignedOut()) return;
     if (channel == 'hello' || channel == 'dmhello') {
       try {
         await _ingestDmHello(object, authorPubkey: authorPubkey);
@@ -938,21 +1037,21 @@ class SyncEngine {
         await _ingestDelete(room, object, authorPubkey: authorPubkey);
       case 'presence':
         if (await db.isBlocked(
-          pubkey: object['pub'] as String?,
-          deviceId: object['id'] as String?,
+          pubkey: _str(object['pub']),
+          deviceId: _str(object['id']),
         )) {
           return;
         }
         await groups.ingestPresence(room, object);
         final pid = object['id'];
         if (pid is String && pid != _deviceId) {
-          onPresence?.call(room, pid, (object['name'] as String?) ?? '');
+          onPresence?.call(room, pid, _str(object['name']) ?? '');
         }
       case 'typing':
-        if (await db.isBlocked(deviceId: object['id'] as String?)) return;
+        if (await db.isBlocked(deviceId: _str(object['id']))) return;
         final tid = object['id'];
         if (tid is String && tid.isNotEmpty && tid != _deviceId) {
-          onTyping?.call(room, tid, (object['name'] as String?) ?? 'Someone');
+          onTyping?.call(room, tid, _str(object['name']) ?? 'Someone');
         }
       case 'profile':
         await _ingestProfile(room, object);
@@ -1000,6 +1099,14 @@ class SyncEngine {
         lastKeyDistStatus = status;
         if (status == 'ok') {
           await retryLocked(room: room);
+          // A sender key is keyed by sender+dist, not by the
+          // room it arrived in: the same key can unlock pending
+          // rows from this sender in another room (DM + group,
+          // or the corrected DM after an identity change).
+          // Retrying only this room stranded those rows until
+          // the 60s bundle timer happened to ask again.
+          final from = object['from'];
+          if (from is String) await _retryLockedForSender(from, room);
           scheduleLockedHeal(room);
         } else if (status == 'decrypt-failed' || status == 'no-bundle') {
           // Broken pairwise session / missing bundle: ask the
@@ -1008,7 +1115,7 @@ class SyncEngine {
           final from = object['from'];
           if (from is String) {
             unawaited(
-              crypto.requestKeys(room, from, dist: object['dist'] as String?),
+              crypto.requestKeys(room, from, dist: _str(object['dist'])),
             );
           }
           scheduleLockedHeal(room);
@@ -1033,9 +1140,7 @@ class SyncEngine {
       if (inner == null) {
         final from = object['from'];
         if (from is String) {
-          unawaited(
-            crypto.requestKeys(room, from, dist: object['dist'] as String?),
-          );
+          unawaited(crypto.requestKeys(room, from, dist: _str(object['dist'])));
         }
         return;
       }
@@ -1046,7 +1151,7 @@ class SyncEngine {
         room,
         inner,
         decrypted: true,
-        envelopeAuthorPub: object['from'] as String?,
+        envelopeAuthorPub: _str(object['from']),
       );
       return;
     }
@@ -1136,9 +1241,13 @@ class SyncEngine {
           // placeholder (same message id, see _file).
           unawaited(sendDmHello(from));
         } else {
-          unawaited(
-            crypto.requestKeys(room, from, dist: object['dist'] as String?),
-          );
+          // Seed the alternation: this first ask already named
+          // the exact dist, so the first heal retry must ask
+          // for the current distribution instead of repeating
+          // the exact-dist ask into the crypto debounce (which
+          // silently sent nothing and wasted the 2s heal pass).
+          _lastAskWithDist['$room|$from|${object['dist']}'] = true;
+          unawaited(crypto.requestKeys(room, from, dist: _str(object['dist'])));
         }
         scheduleLockedHeal(room);
       }
@@ -1221,6 +1330,7 @@ class SyncEngine {
   /// bundle/keydist publish to topics they never subscribed to.
   /// Rate-limited 60s per peer (hello reply ping-pong guard).
   Future<void> sendDmHello(String peerPub) async {
+    if (await _isSignedOut()) return;
     if (_pubkey.isEmpty || peerPub.length != 64 || peerPub == _pubkey) return;
     final room = Rooms.dmRoomId(_pubkey, peerPub);
     if (room == null) return;
@@ -1279,16 +1389,13 @@ class SyncEngine {
     if (ts is! num) return;
     final age = DateTime.now().millisecondsSinceEpoch - ts.toInt();
     if (age < -3600000) return;
-    if (await db.isBlocked(
-      pubkey: from,
-      deviceId: hello['fromId'] as String?,
-    )) {
+    if (await db.isBlocked(pubkey: from, deviceId: _str(hello['fromId']))) {
       return; // blocked: no room, no hello reply, nothing
     }
     final existing = await db.chat(room);
     if (age >= 86400000 && existing == null) return; // stale: no resurrect
-    final name = (hello['name'] as String?)?.trim();
-    final uname = (hello['username'] as String?)?.trim();
+    final name = _str(hello['name'])?.trim();
+    final uname = _str(hello['username'])?.trim();
     if (existing == null) {
       await db.insertChatIfAbsent(
         Chat(
@@ -1298,7 +1405,7 @@ class SyncEngine {
               ? (uname == null || uname.isEmpty ? 'Someone' : uname)
               : name,
           username: (uname == null || uname.isEmpty) ? null : uname,
-          code: hello['code'] as String?,
+          code: _str(hello['code']),
           peerPubkey: from,
           lastAt: ts.toInt(),
         ),
@@ -1313,7 +1420,7 @@ class SyncEngine {
           username: (uname == null || uname.isEmpty)
               ? existing.username
               : uname,
-          code: (hello['code'] as String?) ?? existing.code,
+          code: _str(hello['code']) ?? existing.code,
           peerPubkey: from,
         ),
       );
@@ -1347,6 +1454,10 @@ class SyncEngine {
   final Map<String, Future<void> Function()> _pendingNotifs = {};
 
   Future<void> _flushPendingNotifs() async {
+    if (_signedOut) {
+      _pendingNotifs.clear();
+      return;
+    }
     final pending = _pendingNotifs.values.toList();
     _pendingNotifs.clear();
     for (final show in pending) {
@@ -1413,7 +1524,9 @@ class SyncEngine {
     try {
       if ((await db.setting('smart_large_groups')) == '0') return true;
       final meta = await db.groupMetaJson(room);
-      var count = (meta?['memberCount'] as num?)?.toInt() ?? 0;
+      var count = meta?['memberCount'] is num
+          ? (meta!['memberCount'] as num).toInt()
+          : 0;
       if (count <= 0) count = (await db.membersSeen(room)).length;
       if (count < largeGroupMembers) return true;
       final admins = meta?['admins'];
@@ -1474,7 +1587,52 @@ class SyncEngine {
   /// the room has nothing pending. Safe to call on every
   /// trigger (filed pending, bundle/keydist arrival, hello,
   /// chat open) — it never creates a second timer.
+  /// Schedule heal for every room that still holds pending
+  /// rows (boot / app resume). Bounded per room as usual.
+  Future<void> _scheduleHealForLockedRooms() async {
+    if (await _isSignedOut()) return;
+    final rooms = await db.lockedRooms();
+    for (final room in rooms) {
+      scheduleLockedHeal(room);
+    }
+  }
+
+  /// Public resume hook: ask again + re-arm heal timers for
+  /// pending rows. Timers do not run while the app is
+  /// backgrounded/killed, so reopening must restart the ask
+  /// instead of waiting for the next 60s bundle cycle.
+  Future<void> resumeHeal() async {
+    if (await _isSignedOut()) return;
+    await retryLocked(requestKeys: true);
+    await _scheduleHealForLockedRooms();
+  }
+
+  /// Retry pending rows from [senderPub] in rooms other than
+  /// [exceptRoom] (a key that just landed may unlock them).
+  Future<void> _retryLockedForSender(
+    String senderPub,
+    String exceptRoom,
+  ) async {
+    final rooms = (await db.lockedRooms(
+      senderPubkey: senderPub,
+    )).where((r) => r != exceptRoom);
+    for (final room in rooms) {
+      await retryLocked(room: room);
+      scheduleLockedHeal(room);
+    }
+  }
+
+  /// Test visibility into the heal budget (no behaviour).
+  int healAttemptsFor(String room) => _healAttempts[room] ?? 0;
+
+  /// Test-only: simulate an exhausted heal episode without
+  /// waiting out the real backoff timers.
+  void debugSetHealAttempts(String room, int attempts) {
+    _healAttempts[room] = attempts;
+  }
+
   void scheduleLockedHeal(String room) {
+    if (_signedOut) return;
     if (!Rooms.isValid(room) || _healTimers.containsKey(room)) return;
     final attempt = _healAttempts[room] ?? 0;
     if (attempt >= healMaxAttempts) return;
@@ -1488,6 +1646,7 @@ class SyncEngine {
   }
 
   Future<void> _healPass(String room) async {
+    if (await _isSignedOut()) return;
     try {
       if ((await db.lockedMessages(chatId: room)).isEmpty) {
         _healAttempts.remove(room);
@@ -1528,6 +1687,7 @@ class SyncEngine {
   /// 60s timer and pending messages were never re-asked.
   Future<void> healRoom(String room, {bool? notify}) async {
     if (!Rooms.isValid(room)) return;
+    if (await _isSignedOut()) return;
     await _ensureInboxSubscription();
     await mqtt?.subscribeRooms([room]);
     await nostr?.subscribeRooms([room]);
@@ -1576,6 +1736,13 @@ class SyncEngine {
 
   Future<int> _wakeRoomNow(String room) async {
     resetWakeCounter();
+    if (await _isSignedOut()) {
+      // Logout wins over a racing/queued wake: no pull, no
+      // decrypt, no alert. lastPullOk=true so the wake
+      // isolate does not post its pull-failed generic.
+      lastPullOk = true;
+      return 0;
+    }
     // Banned/removed/waiting/full/left: a push wake must not
     // pull, decrypt or notify. (FCM layer should also drop the
     // wake before starting the isolate — noted for notif owner.)
@@ -1664,189 +1831,266 @@ class SyncEngine {
     return run;
   }
 
+  /// Pending-page size / per-pass cap: a backlog over one
+  /// page must still heal (the oldest 100 undecryptable rows
+  /// used to starve every newer pending message forever),
+  /// without one pass decrypt-attempting an unbounded backlog.
+  static const lockedPageSize = 100;
+  static const lockedMaxPerPass = 500;
+
+  /// Rotation cursor per scope ('' = all rooms): where the
+  /// next pass resumes when a pass hit [lockedMaxPerPass].
+  final Map<String, int> _lockedOffset = {};
+
   Future<void> _retryLockedNow({bool requestKeys = false, String? room}) async {
+    if (await _isSignedOut()) return;
     if (!crypto.isReady) await crypto.init();
     if (!crypto.isReady) {
       if (room != null) scheduleLockedHeal(room);
       return;
     }
     var changed = false;
-    final locked = await db.lockedMessages(chatId: room);
-    if (room == null) lastLockedCount = locked.length;
+    if (room == null) lastLockedCount = await db.lockedCount();
     final asked = <String>{};
-    for (final message in locked) {
-      final from = message.senderPubkey;
-      if (from == null || message.envelopeSkm == null) continue;
-      final inner = await crypto.decryptEnvelope(message.chatId, {
-        'v': 2,
-        'enc': 1,
-        'id': message.id,
-        'from': from,
-        'dist': message.envelopeDist,
-        'room': message.chatId,
-        'skm': message.envelopeSkm,
-        'ts': message.createdAt,
-        'push': 1,
-      });
-      if (inner == null) {
-        if (requestKeys) {
-          final key = '${message.chatId}|$from|${message.envelopeDist}';
-          if (asked.add(key)) {
-            if (_dmAddressedToOldIdentity(message.chatId)) {
-              unawaited(sendDmHello(from));
-            } else {
-              final withDist = !(_lastAskWithDist[key] ?? false);
-              _lastAskWithDist[key] = withDist;
-              unawaited(
-                crypto.requestKeys(
-                  message.chatId,
-                  from,
-                  dist: withDist ? message.envelopeDist : null,
-                ),
+    final touchedRooms = <String>{?room};
+    final offsetKey = room ?? '';
+    final startOffset = _lockedOffset[offsetKey] ?? 0;
+    var offset = startOffset;
+    var processed = 0;
+    var wrapped = false;
+    var completedCycle = false;
+    while (processed < lockedMaxPerPass) {
+      if (_signedOut) break; // logout mid-pass stops the pass
+      final page = await db.lockedMessages(
+        chatId: room,
+        limit: lockedPageSize,
+        offset: offset,
+      );
+      if (page.isEmpty) {
+        if (offset > 0 && !wrapped) {
+          offset = 0;
+          wrapped = true;
+          continue;
+        }
+        completedCycle = true;
+        break;
+      }
+      var resolved = 0;
+      for (final message in page) {
+        touchedRooms.add(message.chatId);
+        // Per-message isolation: one poison placeholder
+        // (decrypt/store throw) never aborts the pass.
+        try {
+          final from = message.senderPubkey;
+          if (from == null || message.envelopeSkm == null) continue;
+          final inner = await crypto.decryptEnvelope(message.chatId, {
+            'v': 2,
+            'enc': 1,
+            'id': message.id,
+            'from': from,
+            'dist': message.envelopeDist,
+            'room': message.chatId,
+            'skm': message.envelopeSkm,
+            'ts': message.createdAt,
+            'push': 1,
+          });
+          if (inner == null) {
+            if (requestKeys) {
+              final key = '${message.chatId}|$from|${message.envelopeDist}';
+              if (asked.add(key)) {
+                if (_dmAddressedToOldIdentity(message.chatId)) {
+                  unawaited(sendDmHello(from));
+                } else {
+                  final withDist = !(_lastAskWithDist[key] ?? false);
+                  // Await the ask and only flip the alternation when
+                  // it actually left the phone. Flipping on a
+                  // debounced/failed publish consumed the shape
+                  // that would have been answered and sent nothing:
+                  // the sender saw no key request at all that pass.
+                  final sent = await crypto.requestKeys(
+                    message.chatId,
+                    from,
+                    dist: withDist ? message.envelopeDist : null,
+                  );
+                  if (sent) _lastAskWithDist[key] = withDist;
+                }
+              }
+            }
+            continue;
+          }
+          final inbound = Envelope.parseObject(
+            inner,
+            room: message.chatId,
+            myPubkey: _pubkey,
+            myDeviceId: _deviceId,
+            authorPubkey: from,
+          );
+          if (inbound == null) continue;
+          if (!await _fromIdBound(message.chatId, inbound.message, from)) {
+            continue;
+          }
+          // Re-evaluate membership/moderation at unlock time: a
+          // sender banned/unapproved since filing must not surface.
+          if (Rooms.isGroup(message.chatId)) {
+            final verdict = await groups.evaluateInbound(
+              message.chatId,
+              inbound.message,
+            );
+            if (verdict.verdict == AutomodVerdict.block) {
+              await db.deleteMessageLocal(message.id);
+              changed = true;
+              resolved++;
+              continue;
+            }
+            if (verdict.verdict == AutomodVerdict.hold) {
+              await db.holdMessage(inbound.message, verdict.reason);
+              await db.deleteMessageLocal(message.id);
+              changed = true;
+              resolved++;
+              continue;
+            }
+          }
+          if (await db.isBlocked(
+            pubkey: from,
+            deviceId: inbound.message.senderId,
+          )) {
+            await db.deleteMessageLocal(message.id);
+            changed = true;
+            resolved++;
+            continue;
+          }
+          // Readable at last: counts unread/badge now (pending
+          // rows never counted), unless the chat is open on screen
+          // or this is pre-join backfill history.
+          final chatBefore = await db.chat(message.chatId);
+          final preJoin =
+              chatBefore != null &&
+              chatBefore.createdAt > 0 &&
+              message.createdAt < chatBefore.createdAt - 60000;
+          final countUnread = openChatId?.call() != message.chatId && !preJoin;
+          await db.unlockMessage(
+            Message(
+              id: message.id,
+              chatId: message.chatId,
+              sender: inbound.message.sender,
+              senderId: inbound.message.senderId,
+              senderUsername:
+                  inbound.message.senderUsername ?? message.senderUsername,
+              body: inbound.message.body,
+              createdAt: message.createdAt,
+              mine: false,
+              status: MessageStatus.sent,
+              senderPubkey: from,
+              expiresAt: inbound.message.expiresAt,
+              mediaChunks: inbound.message.mediaChunks,
+              mediaName: inbound.message.mediaName,
+              mediaType: inbound.message.mediaType,
+              mediaSize: inbound.message.mediaSize,
+              mediaUrl: inbound.message.mediaUrl,
+              mediaData: inbound.message.mediaData,
+              mediaKey: inbound.message.mediaKey,
+              mediaIv: inbound.message.mediaIv,
+              mediaTag: inbound.message.mediaTag,
+              mediaHash: inbound.message.mediaHash,
+              durationMs: inbound.message.durationMs,
+              peaks: inbound.message.peaks,
+              replyToId: inbound.message.replyToId,
+              replyToSender: inbound.message.replyToSender,
+              replyToSnippet: inbound.message.replyToSnippet,
+              poll: inbound.message.poll,
+              isSticker: inbound.message.isSticker,
+              contact: inbound.message.contact,
+              event: inbound.message.event,
+              viewOnce: inbound.message.viewOnce,
+            ),
+            countUnread: countUnread,
+          );
+          changed = true;
+          resolved++;
+          final unlockedMsg = await db.messageById(message.id);
+          if (unlockedMsg != null && unlockedMsg.hasMedia) {
+            final c = await db.chat(message.chatId);
+            final auto = _autoDownloadAllowed(c, unlockedMsg);
+            if (auto || unlockedMsg.viewOnce) {
+              unawaited(_saveInboundMedia(unlockedMsg));
+            }
+          } else if (unlockedMsg != null) {
+            unawaited(_ackStored(unlockedMsg));
+          }
+          // The neutral "Receiving message…" alert upgrades in
+          // place to the real preview once the key lands (same
+          // stable notification id), if unmuted and not open.
+          // Unread was just counted above, so badge is truthful.
+          final chat = await db.chat(message.chatId);
+          if (!_signedOut &&
+              chat != null &&
+              countUnread &&
+              !await _isMutedNow(chat) &&
+              chat.unread > 0 &&
+              openChatId?.call() != message.chatId) {
+            final unlocked = await db.messageById(message.id);
+            if (unlocked != null) {
+              await notifications.showMessage(
+                chatId: message.chatId,
+                title: chat.lockedChat
+                    ? 'X Group'
+                    : chat.kind == ChatKind.dm
+                    ? unlocked.sender
+                    : '${chat.title} · ${unlocked.sender}',
+                body: chat.lockedChat
+                    ? 'New message'
+                    : notificationBody(unlocked, viewOnce: unlocked.viewOnce),
+                showPreview:
+                    showPreview &&
+                    !chat.lockedChat &&
+                    !unlocked.viewOnce &&
+                    unlocked.expiresAt == null,
+                badgeCount: await db.totalUnread(),
+                whenMs: unlocked.createdAt,
+                actions:
+                    !chat.lockedChat &&
+                    !unlocked.viewOnce &&
+                    unlocked.expiresAt == null,
               );
             }
           }
+          unawaited(sendReceipt(message.chatId, message.id, 'delivered'));
+          if (openChatId?.call() == message.chatId) {
+            unawaited(sendReceipt(message.chatId, message.id, 'read'));
+          }
+        } catch (_) {
+          // Poison placeholder: skip it, keep healing the rest.
         }
-        continue;
       }
-      final inbound = Envelope.parseObject(
-        inner,
-        room: message.chatId,
-        myPubkey: _pubkey,
-        myDeviceId: _deviceId,
-        authorPubkey: from,
-      );
-      if (inbound == null) continue;
-      if (!await _fromIdBound(message.chatId, inbound.message, from)) {
-        continue;
-      }
-      // Re-evaluate membership/moderation at unlock time: a
-      // sender banned/unapproved since filing must not surface.
-      if (Rooms.isGroup(message.chatId)) {
-        final verdict = await groups.evaluateInbound(
-          message.chatId,
-          inbound.message,
-        );
-        if (verdict.verdict == AutomodVerdict.block) {
-          await db.deleteMessageLocal(message.id);
-          changed = true;
+      processed += page.length;
+      // Resolved rows left the locked set, shifting later
+      // rows down into this offset; still-locked rows are
+      // stepped over so the next page is genuinely new rows.
+      offset += page.length - resolved;
+      if (page.length < lockedPageSize) {
+        if (!wrapped && startOffset > 0) {
+          offset = 0;
+          wrapped = true;
           continue;
         }
-        if (verdict.verdict == AutomodVerdict.hold) {
-          await db.holdMessage(inbound.message, verdict.reason);
-          await db.deleteMessageLocal(message.id);
-          changed = true;
-          continue;
-        }
-      }
-      if (await db.isBlocked(
-        pubkey: from,
-        deviceId: inbound.message.senderId,
-      )) {
-        await db.deleteMessageLocal(message.id);
-        changed = true;
-        continue;
-      }
-      // Readable at last: counts unread/badge now (pending
-      // rows never counted), unless the chat is open on screen
-      // or this is pre-join backfill history.
-      final chatBefore = await db.chat(message.chatId);
-      final preJoin =
-          chatBefore != null &&
-          chatBefore.createdAt > 0 &&
-          message.createdAt < chatBefore.createdAt - 60000;
-      final countUnread =
-          openChatId?.call() != message.chatId && !preJoin;
-      await db.unlockMessage(
-        Message(
-          id: message.id,
-          chatId: message.chatId,
-          sender: inbound.message.sender,
-          senderId: inbound.message.senderId,
-          senderUsername: inbound.message.senderUsername,
-          body: inbound.message.body,
-          createdAt: message.createdAt,
-          mine: false,
-          status: MessageStatus.sent,
-          senderPubkey: from,
-          expiresAt: inbound.message.expiresAt,
-          mediaChunks: inbound.message.mediaChunks,
-          mediaName: inbound.message.mediaName,
-          mediaType: inbound.message.mediaType,
-          mediaSize: inbound.message.mediaSize,
-          mediaUrl: inbound.message.mediaUrl,
-          mediaData: inbound.message.mediaData,
-          mediaKey: inbound.message.mediaKey,
-          mediaIv: inbound.message.mediaIv,
-          mediaTag: inbound.message.mediaTag,
-          mediaHash: inbound.message.mediaHash,
-          durationMs: inbound.message.durationMs,
-          peaks: inbound.message.peaks,
-          replyToId: inbound.message.replyToId,
-          replyToSender: inbound.message.replyToSender,
-          replyToSnippet: inbound.message.replyToSnippet,
-          poll: inbound.message.poll,
-          isSticker: inbound.message.isSticker,
-          contact: inbound.message.contact,
-          event: inbound.message.event,
-          viewOnce: inbound.message.viewOnce,
-        ),
-        countUnread: countUnread,
-      );
-      changed = true;
-      final unlockedMsg = await db.messageById(message.id);
-      if (unlockedMsg != null && unlockedMsg.hasMedia) {
-        final c = await db.chat(message.chatId);
-        final auto = _autoDownloadAllowed(c, unlockedMsg);
-        if (auto || unlockedMsg.viewOnce) {
-          unawaited(_saveInboundMedia(unlockedMsg));
-        }
-      } else if (unlockedMsg != null) {
-        unawaited(_ackStored(unlockedMsg));
-      }
-      // The neutral "Receiving message…" alert upgrades in
-      // place to the real preview once the key lands (same
-      // stable notification id), if unmuted and not open.
-      // Unread was just counted above, so badge is truthful.
-      final chat = await db.chat(message.chatId);
-      if (chat != null &&
-          countUnread &&
-          !await _isMutedNow(chat) &&
-          chat.unread > 0 &&
-          openChatId?.call() != message.chatId) {
-        final unlocked = await db.messageById(message.id);
-        if (unlocked != null) {
-          await notifications.showMessage(
-            chatId: message.chatId,
-            title: chat.lockedChat
-                ? 'X Group'
-                : chat.kind == ChatKind.dm
-                ? unlocked.sender
-                : '${chat.title} · ${unlocked.sender}',
-            body: chat.lockedChat
-                ? 'New message'
-                : notificationBody(unlocked, viewOnce: unlocked.viewOnce),
-            showPreview:
-                showPreview &&
-                !chat.lockedChat &&
-                !unlocked.viewOnce &&
-                unlocked.expiresAt == null,
-            badgeCount: await db.totalUnread(),
-            whenMs: unlocked.createdAt,
-            actions:
-                !chat.lockedChat &&
-                !unlocked.viewOnce &&
-                unlocked.expiresAt == null,
-          );
-        }
-      }
-      unawaited(sendReceipt(message.chatId, message.id, 'delivered'));
-      if (openChatId?.call() == message.chatId) {
-        unawaited(sendReceipt(message.chatId, message.id, 'read'));
+        completedCycle = true;
+        break;
       }
     }
-    if (room != null && (await db.lockedMessages(chatId: room)).isEmpty) {
-      _healAttempts.remove(room);
+    _lockedOffset[offsetKey] = completedCycle ? 0 : offset;
+    // A room whose pending rows all unlocked starts its heal
+    // budget fresh next time. This must also run for the
+    // global (room == null) retry — the 60s bundle timer —
+    // or a room that healed that way kept its exhausted
+    // attempt count and the NEXT new pending message in it
+    // got no heal timer at all for the rest of the session.
+    for (final touched in touchedRooms) {
+      if ((await db.lockedCount(chatId: touched)) == 0) {
+        _healAttempts.remove(touched);
+      }
+    }
+    if (room == null) {
+      lastLockedCount = await db.lockedCount();
     }
     if (changed) onChanged?.call();
   }
@@ -1866,6 +2110,7 @@ class SyncEngine {
   }
 
   Future<bool> _file(String room, Inbound inbound, {bool notify = true}) async {
+    if (_signedOut) return false;
     final message = inbound.message;
     if (inbound.ownEcho) {
       // Confirm my pending copy; never unread/notify for myself.
@@ -2030,7 +2275,18 @@ class SyncEngine {
       if (message.locked) scheduleLockedHeal(room);
       return false;
     }
-    if (message.locked) scheduleLockedHeal(room);
+    if (message.locked) {
+      // A genuinely new pending message is a new heal episode:
+      // re-arm the bounded backoff even if an earlier episode
+      // in this room exhausted it (older messages readable,
+      // this one stuck is exactly that shape). Duplicate
+      // deliveries above do not re-arm, so backfill replays
+      // cannot keep the fast heal loop alive forever.
+      if ((_healAttempts[room] ?? 0) >= healMaxAttempts) {
+        _healAttempts.remove(room);
+      }
+      scheduleLockedHeal(room);
+    }
     await _recordUsage(
       received: message.body.length + message.mediaSize,
       receivedMedia: message.mediaSize,
@@ -2173,7 +2429,7 @@ class SyncEngine {
 
   /// Typing indicator (PWA {id,name,ts}, throttled 2s, QoS0).
   Future<void> publishTyping(String room) async {
-    if (gate.hideTyping) return; // ghost mode
+    if (_signedOut || gate.hideTyping) return; // logout / ghost
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastTypingAt < 2000) return;
     _lastTypingAt = now;
@@ -2190,6 +2446,7 @@ class SyncEngine {
   /// Nobody means the field is simply absent. Name/@username/
   /// code are identity, not profile decoration, and stay.
   Future<void> publishProfile(String room, {Chat? chat}) async {
+    if (await _isSignedOut()) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastProfileAt < 60000) return;
     _lastProfileAt = now;
@@ -2234,9 +2491,9 @@ class SyncEngine {
     await db.noteMemberSeen(
       room,
       memberId: id,
-      name: ((o['name'] as String?) ?? '').trim(),
-      username: o['username'] as String?,
-      code: o['code'] as String?,
+      name: (_str(o['name']) ?? '').trim(),
+      username: _str(o['username']),
+      code: _str(o['code']),
     );
     onChanged?.call();
   }
@@ -2249,6 +2506,7 @@ class SyncEngine {
     String channel,
     Map<String, dynamic> event,
   ) async {
+    if (await _isSignedOut()) return;
     await _applySideEvent(room, channel, event, mine: true);
     // Queue key includes the room: one event fanned out to
     // several rooms (status audiences) must queue per room,
@@ -2264,6 +2522,16 @@ class SyncEngine {
   }
 
   Future<void> flushSideEvents() async {
+    // Best-effort: rows are durable and the next flush
+    // retries. A throw here (dispose / DB-close race from an
+    // unawaited receipt) must never surface unhandled.
+    try {
+      await _flushSideEventsNow();
+    } catch (_) {}
+  }
+
+  Future<void> _flushSideEventsNow() async {
+    if (await _isSignedOut()) return;
     final transport = mqtt;
     final anyLeg =
         (transport != null && transport.connected) ||
@@ -2318,15 +2586,13 @@ class SyncEngine {
     var inner = object;
     String? envelopeFrom;
     if (object['v'] == 2 && object['enc'] == 1) {
-      envelopeFrom = object['from'] as String?;
+      envelopeFrom = _str(object['from']);
       if (authorPubkey != null && envelopeFrom != authorPubkey) return;
       final decrypted = await crypto.decryptEnvelope(room, object);
       if (decrypted == null) {
         final from = object['from'];
         if (from is String) {
-          unawaited(
-            crypto.requestKeys(room, from, dist: object['dist'] as String?),
-          );
+          unawaited(crypto.requestKeys(room, from, dist: _str(object['dist'])));
         }
         return;
       }
@@ -2490,7 +2756,7 @@ class SyncEngine {
             openChatId?.call() != room) {
           final chat = await db.chat(room);
           if (chat != null && !await _isMutedNow(chat) && !chat.left) {
-            final who = ((e['byName'] as String?) ?? 'Someone');
+            final who = (_str(e['byName']) ?? 'Someone');
             await notifications.showReactionAlert(
               chatId: room,
               title: chat.lockedChat ? 'X Group' : chat.title,
@@ -2508,7 +2774,7 @@ class SyncEngine {
                   chatId: room,
                   targetId: targetId,
                   byId: byId,
-                  byName: ((e['byName'] as String?) ?? 'Someone'),
+                  byName: (_str(e['byName']) ?? 'Someone'),
                   emoji: emoji.length > 8 ? emoji.substring(0, 8) : emoji,
                   ts: ts,
                 )
@@ -2596,7 +2862,7 @@ class SyncEngine {
   /// Send one receipt (encrypted side event, durable queue).
   /// Never for my own messages or the saved chat.
   Future<void> sendReceipt(String room, String messageId, String kind) async {
-    if (!Rooms.isValid(room)) return;
+    if (_signedOut || !Rooms.isValid(room)) return;
     if (!const {'delivered', 'read', 'played'}.contains(kind)) return;
     // Ghost mode / receipts off: delivered still flows (WhatsApp
     // behaviour), read/played never leave the phone.
@@ -2614,14 +2880,18 @@ class SyncEngine {
       'byName': profile().displayName,
       'ts': DateTime.now().millisecondsSinceEpoch,
     };
-    await db.queueSideEvent(event['id'] as String, room, 'receipts', event);
+    try {
+      await db.queueSideEvent(event['id'] as String, room, 'receipts', event);
+    } catch (_) {
+      return; // receipt is best-effort; never break the caller
+    }
     await flushSideEvents();
   }
 
   /// Read receipts for everything inbound in [room] since the
   /// per-chat cursor; cursor advances only after queueing.
   Future<void> markChatReadReceipts(String room) async {
-    if (!gate.sendReadReceipts || !Rooms.isValid(room)) return;
+    if (_signedOut || !gate.sendReadReceipts || !Rooms.isValid(room)) return;
     final chat = await db.chat(room);
     if (chat == null || chat.blocked) return;
     final cursor =
@@ -2723,7 +2993,7 @@ class SyncEngine {
       await db.deleteEventRsvp(room, eventId, byId);
       return;
     }
-    final byName = (e['byName'] as String?)?.trim();
+    final byName = _str(e['byName'])?.trim();
     await db.saveEventRsvp(
       EventRsvp(
         chatId: room,
@@ -2861,7 +3131,7 @@ class SyncEngine {
             StatusView(
               statusId: statusId,
               viewerPubkey: viewerPub,
-              viewerName: ((e['byName'] as String?) ?? 'Someone'),
+              viewerName: (_str(e['byName']) ?? 'Someone'),
               viewedAt: ts,
             ),
           );
@@ -2895,7 +3165,7 @@ class SyncEngine {
         final kind = const {'image', 'video', 'audio'}.contains(e['statusKind'])
             ? e['statusKind'] as String
             : 'text';
-        var text = (e['text'] as String?) ?? '';
+        var text = _str(e['text']) ?? '';
         if (text.length > 700) text = text.substring(0, 700);
         if (kind == 'text' && text.trim().isEmpty) return;
         final data = e['data'];
@@ -2925,7 +3195,7 @@ class SyncEngine {
           id: statusId,
           authorPubkey: statusAuthorPub,
           authorId: byId,
-          authorName: ((e['byName'] as String?) ?? 'X Group user'),
+          authorName: (_str(e['byName']) ?? 'X Group user'),
           kind: kind,
           body: text,
           bgColor: e['bg'] is num ? (e['bg'] as num).toInt() : 0xFF075E54,
@@ -2934,10 +3204,10 @@ class SyncEngine {
               : 0,
           mediaData: mediaData,
           mediaUrl: mediaUrl,
-          mediaKey: e['mediaKey'] as String?,
-          mediaIv: e['mediaIv'] as String?,
-          mediaTag: e['mediaTag'] as String?,
-          mediaHash: e['mediaHash'] as String?,
+          mediaKey: _str(e['mediaKey']),
+          mediaIv: _str(e['mediaIv']),
+          mediaTag: _str(e['mediaTag']),
+          mediaHash: _str(e['mediaHash']),
           durationMs: e['durationMs'] is num
               ? (e['durationMs'] as num).toInt().clamp(0, 3600000)
               : 0,
@@ -3020,7 +3290,7 @@ class SyncEngine {
         final reportId = e['reportId'];
         if (reportId is! String || reportId.length > 128) return;
         String clean(Object? v, int max) {
-          final t = (v as String?) ?? '';
+          final t = _str(v) ?? '';
           return t.length > max ? t.substring(0, max) : t;
         }
 
@@ -3137,7 +3407,7 @@ class SyncEngine {
         byId: byId,
         byName: anonymous
             ? 'Anonymous'
-            : ((e['byName'] as String?) ?? existing?.byName ?? 'Someone'),
+            : (_str(e['byName']) ?? existing?.byName ?? 'Someone'),
         options: options,
         ts: ts,
         voterPub: voterPub ?? existing?.voterPub,
@@ -3577,6 +3847,7 @@ extension SyncMedia on SyncEngine {
 
   /// Manual download (auto-download off): same on-device save.
   Future<bool> downloadMedia(Message message) async {
+    if (await _isSignedOut()) return false;
     await _saveInboundMedia(message);
     final updated = await db.messageById(message.id);
     return updated?.mediaOnDevice ?? false;

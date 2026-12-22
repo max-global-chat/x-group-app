@@ -38,16 +38,19 @@ abstract final class HelpCenterContent {
     ),
     LegalSection(
       'Your identity',
-      'Normal use needs no account: your identity is a key on '
-          'your phone, with a display name, a unique @username '
-          'and a short code. Everyone on X Group can find '
-          'you in people search by name, @username or code — '
-          'this is always on and cannot be turned off. '
-          'An optional account '
-          '(Google, or username/email + password) backs up your '
-          'identity encrypted on your phone before upload, so '
-          'the server cannot read that backup. Message history '
-          'and media are not part of that backup.',
+      'You sign in with Google or email — no phone number. '
+          'Your identity is a key on your phone, with a display '
+          'name, a unique @username and a short code; with '
+          'Google, the name and @username are made for you and '
+          'can be changed later. Everyone on X Group can find '
+          'you in people search by name or @username — this is '
+          'always on and cannot be turned off. Your account '
+          'backs up your identity encrypted on your phone '
+          'before upload, so the server cannot read that '
+          'backup; Google backup is on by default after Google '
+          'sign-in so a reinstall restores your identity, and '
+          'can be turned off in Settings > Account. Message '
+          'history and media are not part of that backup.',
     ),
     LegalSection(
       'Business tools, catalog and orders',
@@ -71,21 +74,22 @@ abstract final class HelpCenterContent {
     ),
     LegalSection(
       'Permissions',
-      'The app asks for notifications and photo/video/audio '
-          'access on first open, and for camera, microphone or '
-          'location only when you first use them, through your '
-          'phone\'s own system dialogs. You can change these '
+      'After you sign in, the app asks for notifications and '
+          'photo/video/audio access, and for camera, microphone '
+          'or location only when you first use them, through '
+          'your phone\'s own system dialogs. You can change these '
           'any time in your phone settings. There are no voice '
           'or video calls in X Group.',
     ),
     LegalSection(
       'Deleting your data',
       'Deleting a chat or the app removes what is on that '
-          'phone. Deleting your optional account starts a '
-          '7-day grace period, after which the account and its '
-          'encrypted backup are removed. If you lose both your '
-          'password and your recovery code, the encrypted '
-          'backup cannot be opened — by anyone, including us.',
+          'phone. Deleting your account starts a 7-day grace '
+          'period, after which the account and its encrypted '
+          'backup are removed. If you lose access to the '
+          'Google account or email you signed in with, your '
+          'identity cannot be restored after a reinstall — by '
+          'anyone, including us.',
     ),
     LegalSection(
       'Children and safety',
@@ -106,9 +110,10 @@ abstract final class HelpCenterContent {
     ),
     LegalSection(
       'Your account and identity',
-      'One ID per device. Keep your password and recovery '
-          'code safe: without them an encrypted backup cannot '
-          'be restored. Names are chosen by users and are not '
+      'One ID per device. Keep access to the Google account '
+          'or email you signed in with: signing in with the '
+          'same account is how your identity is restored after '
+          'a reinstall. Names are chosen by users and are not '
           'verified, so check a person\'s safety number in a '
           '1-to-1 chat before trusting that they are who they '
           'claim to be.',

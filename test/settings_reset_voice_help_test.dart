@@ -103,7 +103,6 @@ void main() {
         ids,
         containsAll([
           'change-password',
-          'recovery-code',
           'notifications-battery',
           'username',
           'group-create-join',

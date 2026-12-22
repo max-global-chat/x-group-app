@@ -2003,6 +2003,7 @@ extension AppDatabaseE2ee on AppDatabase {
   Future<List<Message>> lockedMessages({
     String? chatId,
     int limit = 100,
+    int offset = 0,
   }) async {
     final rows = await _db.query(
       'messages',
@@ -2010,10 +2011,48 @@ extension AppDatabaseE2ee on AppDatabase {
           ? 'locked = 1 AND envelope_skm IS NOT NULL'
           : 'locked = 1 AND envelope_skm IS NOT NULL AND chat_id = ?',
       whereArgs: chatId == null ? null : [chatId],
-      orderBy: 'created_at ASC',
+      // Stable order (id tiebreak) so offset pagination /
+      // rotation across passes cannot skip or repeat rows
+      // that share a timestamp.
+      orderBy: 'created_at ASC, id ASC',
       limit: limit,
+      offset: offset < 0 ? 0 : offset,
     );
     return rows.map(Message.fromMap).toList();
+  }
+
+  /// True pending count (lockedMessages pages at 100; a count
+  /// taken from one page understates a >100 backlog).
+  Future<int> lockedCount({String? chatId}) async {
+    final rows = await _db.rawQuery(
+      chatId == null
+          ? 'SELECT COUNT(*) AS n FROM messages '
+                'WHERE locked = 1 AND envelope_skm IS NOT NULL'
+          : 'SELECT COUNT(*) AS n FROM messages '
+                'WHERE locked = 1 AND envelope_skm IS NOT NULL '
+                'AND chat_id = ?',
+      chatId == null ? null : [chatId],
+    );
+    return (rows.first['n'] as int?) ?? 0;
+  }
+
+  /// Distinct rooms holding pending rows (optionally only
+  /// rows from one sender) — heal scheduling must see rooms
+  /// beyond the first 100 pending rows too.
+  Future<List<String>> lockedRooms({String? senderPubkey}) async {
+    final rows = await _db.rawQuery(
+      senderPubkey == null
+          ? 'SELECT DISTINCT chat_id FROM messages '
+                'WHERE locked = 1 AND envelope_skm IS NOT NULL'
+          : 'SELECT DISTINCT chat_id FROM messages '
+                'WHERE locked = 1 AND envelope_skm IS NOT NULL '
+                'AND sender_pubkey = ?',
+      senderPubkey == null ? null : [senderPubkey],
+    );
+    return [
+      for (final r in rows)
+        if (r['chat_id'] is String) r['chat_id'] as String,
+    ];
   }
 
   /// A pending placeholder decrypted: replace content in place,
@@ -2026,11 +2065,27 @@ extension AppDatabaseE2ee on AppDatabase {
     bool countUnread = false,
   }) async {
     await _db.transaction((txn) async {
+      // @username: the decrypted inner wins; an inner without
+      // one (older media envelopes) must not erase the
+      // username already filed on the placeholder.
+      String? filedUsername;
+      if (message.senderUsername == null) {
+        final existing = await txn.query(
+          'messages',
+          columns: ['sender_username'],
+          where: 'id = ?',
+          whereArgs: [message.id],
+          limit: 1,
+        );
+        final v = existing.isEmpty ? null : existing.first['sender_username'];
+        filedUsername = v is String && v.isNotEmpty ? v : null;
+      }
       await txn.update(
         'messages',
         {
           'sender': message.sender,
           'sender_id': message.senderId,
+          'sender_username': message.senderUsername ?? filedUsername,
           'sender_pubkey': message.senderPubkey,
           'body': message.body,
           'expires_at': message.expiresAt,

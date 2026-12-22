@@ -215,7 +215,7 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                       : _approveJoin
                       ? 'New members need admin approval to join. '
                             'You can see the group name and picture now; '
-                            'messages unlock once an admin approves you.'
+                            'you can read and send messages once an admin approves you.'
                       : 'You were invited to join this group on X Group.',
                   textAlign: TextAlign.center,
                 ),
@@ -232,7 +232,7 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                       Navigator.of(context).pop();
                       await openChat(context, widget.state, chat);
                     },
-                    child: const Text('Open group (messaging locked)'),
+                    child: const Text('Open group'),
                   ),
                 ] else if (_alreadyMember)
                   FilledButton(

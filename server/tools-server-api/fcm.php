@@ -365,21 +365,35 @@ function xg_fcm_b64url($bin) {
     return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
 }
 
+/* Drop the cached OAuth token (in-process + APCu). Called when
+   FCM answers 401/403: the cached token was revoked/expired
+   early or the service-account grant changed, so the queued
+   retry must fetch a fresh token instead of replaying the
+   rejected one until its nominal expiry. */
+function xg_fcm_invalidate_access_token($projectId = null) {
+    $GLOBALS['xg_fcm_token_cache'] = null;
+    $GLOBALS['xg_fcm_token_cache_until'] = 0;
+    if (is_string($projectId) && $projectId !== ''
+        && function_exists('apcu_delete')) {
+        apcu_delete('xg_fcm_token_' . hash('sha256', $projectId));
+    }
+}
+
 /* OAuth2 access token for FCM HTTP v1 via service-account JWT.
    Cached per request + APCu when available (shared hosting may
    not have it — then one token fetch per fanout, still fine).
    Never logs the token or the private key. */
 function xg_fcm_access_token($sa) {
-    static $cached = null;
-    static $cachedUntil = 0;
+    $cached = $GLOBALS['xg_fcm_token_cache'] ?? null;
+    $cachedUntil = (int)($GLOBALS['xg_fcm_token_cache_until'] ?? 0);
     if ($cached !== null && time() < $cachedUntil) return $cached;
     $apcuKey = 'xg_fcm_token_' . hash('sha256', $sa['project_id']);
     if (function_exists('apcu_fetch')) {
         $hit = apcu_fetch($apcuKey);
         if (is_string($hit) && $hit !== '') {
-            $cached = $hit;
-            $cachedUntil = time() + 300;
-            return $cached;
+            $GLOBALS['xg_fcm_token_cache'] = $hit;
+            $GLOBALS['xg_fcm_token_cache_until'] = time() + 300;
+            return $hit;
         }
     }
     $now = time();
@@ -419,8 +433,8 @@ function xg_fcm_access_token($sa) {
     $token = is_array($body) ? ($body['access_token'] ?? null) : null;
     if (!is_string($token) || $token === '') return null;
     $expiresIn = is_array($body) && isset($body['expires_in']) ? (int)$body['expires_in'] : 3600;
-    $cached = $token;
-    $cachedUntil = time() + max(60, $expiresIn - 120);
+    $GLOBALS['xg_fcm_token_cache'] = $token;
+    $GLOBALS['xg_fcm_token_cache_until'] = time() + max(60, $expiresIn - 120);
     if (function_exists('apcu_store')) {
         apcu_store($apcuKey, $token, max(60, $expiresIn - 120));
     }
@@ -434,7 +448,16 @@ function xg_fcm_access_token($sa) {
                   itself is invalid). A generic INVALID_ARGUMENT
                   is NOT dead unless the message names the token:
                   a payload bug must never mass-delete tokens.
-   'transient' -> queue/retry with backoff (quota, 5xx, network).
+   'transient' -> queue/retry with backoff (quota, 5xx, network,
+                  and 401/403: those indict OUR OAuth token /
+                  service-account grant, not the device token —
+                  a refreshed token or fixed grant heals them,
+                  so dropping the wake as 'permanent' loses the
+                  closed-app alert for a server-side hiccup.
+                  The dead checks above run first, so a 403
+                  SENDER_ID_MISMATCH still deletes the token.
+                  Retries stay bounded by the queue's attempt
+                  cap / 7-day prune, never infinite.)
    'permanent' -> drop this wake, keep the token. */
 function xg_fcm_error_class($code, $resBody) {
     if ($code >= 200 && $code < 300) return 'ok';
@@ -463,9 +486,11 @@ function xg_fcm_error_class($code, $resBody) {
         || stripos($message, 'sender id mismatch') !== false) {
         return 'dead';
     }
-    if ($code === 0 || $code === 429 || $code >= 500
+    if ($code === 0 || $code === 401 || $code === 403
+        || $code === 429 || $code >= 500
         || in_array($errStatus, array('UNAVAILABLE', 'RESOURCE_EXHAUSTED',
-            'INTERNAL', 'QUOTA_EXCEEDED'), true)) {
+            'INTERNAL', 'QUOTA_EXCEEDED',
+            'UNAUTHENTICATED', 'PERMISSION_DENIED'), true)) {
         return 'transient';
     }
     return 'permanent';
@@ -502,7 +527,7 @@ function xg_fcm_wake_payload($row) {
 /* Send one parallel chunk (<=50) of wake rows. Each row:
    token, target_kind, token_hash, room, message_id. Returns
    per-row class in row order. Data-only payload. */
-function xg_fcm_send_chunk($url, $accessToken, $rows) {
+function xg_fcm_send_chunk($url, $accessToken, $rows, $projectId = null) {
     $multi = curl_multi_init();
     $handles = array();
     foreach ($rows as $i => $row) {
@@ -526,13 +551,22 @@ function xg_fcm_send_chunk($url, $accessToken, $rows) {
         if ($running) curl_multi_select($multi, 1.0);
     } while ($running && $status === CURLM_OK);
     $classes = array();
+    $authRejected = false;
     foreach ($rows as $i => $row) {
         $ch = $handles[$i];
         $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $classes[$i] = xg_fcm_error_class($code, curl_multi_getcontent($ch));
+        /* A transient 401/403 means the token we just used was
+           rejected: evict it so the queued retry (and the next
+           fanout in this process) mints a fresh one. A dead
+           403 (sender-id mismatch) is about the device token,
+           not ours — leave the cache alone. */
+        if (($code === 401 || $code === 403)
+            && $classes[$i] === 'transient') $authRejected = true;
         curl_multi_remove_handle($multi, $ch);
         curl_close($ch);
     }
+    if ($authRejected) xg_fcm_invalidate_access_token($projectId);
     curl_multi_close($multi);
     return $classes;
 }
@@ -601,7 +635,7 @@ function xg_fcm_wake($pdo, $room, $senderPubkey, $senderDeviceId, $messageId = n
                 foreach ($chunk as $row) $retry[] = $row;
                 continue;
             }
-            $classes = xg_fcm_send_chunk($url, $accessToken, $chunk);
+            $classes = xg_fcm_send_chunk($url, $accessToken, $chunk, $sa['project_id']);
             foreach ($chunk as $i => $row) {
                 $class = $classes[$i] ?? 'transient';
                 if ($class === 'ok') {
@@ -725,7 +759,7 @@ function xg_fcm_drain_queue($pdo, $limit = 500, $deadlineTs = null) {
         $sentHashes = array();
         foreach (array_chunk($rows, 50) as $chunk) {
             if (time() >= $deadlineTs) break; /* rest stay due */
-            $classes = xg_fcm_send_chunk($url, $accessToken, $chunk);
+            $classes = xg_fcm_send_chunk($url, $accessToken, $chunk, $sa['project_id']);
             foreach ($chunk as $i => $row) {
                 $class = $classes[$i] ?? 'transient';
                 if ($class === 'ok') {

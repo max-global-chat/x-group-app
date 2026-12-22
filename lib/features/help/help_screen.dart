@@ -284,7 +284,10 @@ class _HelpScreenState extends State<HelpScreen> {
           trailing: const Icon(Icons.chevron_right),
           onTap: () => Navigator.of(context).push(
             MaterialPageRoute(
-              builder: (_) => HelpChatScreen(state: widget.state),
+              builder: (_) => HelpChatScreen(
+                state: widget.state,
+                initialLanguage: language,
+              ),
             ),
           ),
         ),

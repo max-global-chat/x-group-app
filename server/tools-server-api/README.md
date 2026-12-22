@@ -6,15 +6,32 @@ tree was **not edited** and nothing was deployed. Do not copy
 these over the live tree blindly — deploy in the order below,
 with backups, at a reviewed moment.
 
+`api.php` is not self-contained: beside it on the server must
+sit `lib.php`, `webpush.php`, `schnorr.php`, `unfurl.php`,
+`fcm.php`, `auth.php`, `hardening.php` and `device_first.php`.
+Of those, only `lib.php`/`fcm.php` live in this folder;
+`auth.php` is `server/auth_phase2/auth.php`,
+`hardening.php` is `docs/server-hardening/hardening.php`,
+`device_first.php` is `server/device-first/device_first.php`,
+and `webpush.php`/`schnorr.php`/`unfurl.php` come from the web
+repo's `tools/server-api/` (or the verified live copies — they
+are **not** in this repo, so a deploy that only uploads this
+folder must leave the live ones in place, never delete them).
+`webpush.php` is required unguarded (missing = fatal);
+`schnorr.php`/`auth.php` are guarded but fail closed / 404
+sign-in when absent — the 22 Dec 2026 deploy overwrote
+`api.php` without the auth hook and every sign-in 404'd while
+`/health` stayed green.
+
 ## Hashes (SHA-256)
 
 Originals read 2026-12-20 from `~/workspace/global-chat/tools/server-api/`:
 
 | file | original | fixed (this folder) |
 |---|---|---|
-| api.php | `bd7d994f1d4cff5a09e82813d29a23a16df07d9407e260a9369267638dc67599` | `37ed75623bef3eb18c60431214f14cacf9121450f97915e99653708022064a85` |
+| api.php | `bd7d994f1d4cff5a09e82813d29a23a16df07d9407e260a9369267638dc67599` | `510d755ab7d9acdbff8b84f0f54be22205bdde1dfa509907e18bad45fbadc891` |
 | lib.php | `4d37cf6ed5011ebf14cba021d9f5bb49350819ea4caecf3fa84abe91c914853e` | `22b4ebc2e9ca1c6f1547320993214f721797a3f25067c75e30be628dc70bca8e` |
-| fcm.php | `6fda0c4b53f6eb57075ffbbbfe95d1353a59665e2fcbcc5640eda904272d3ba8` | `baf249be976b686630b77a1235b3358b516fb2d5caa02f8a96aa5dbf391ac4b7` |
+| fcm.php | `6fda0c4b53f6eb57075ffbbbfe95d1353a59665e2fcbcc5640eda904272d3ba8` | `42644d4e7517a06ecf70e587c17a1021bad73d17161031c78f31544e2473c2e5` |
 
 If the live originals no longer match the left column, re-diff
 before deploying — someone changed the live tree after staging.
@@ -26,6 +43,12 @@ before deploying — someone changed the live tree after staging.
   chunks of 50, 10s budget); the rest queue due-now in bulk.
   `xg_fcm_drain_queue($pdo, 500, $deadline)` drains in parallel
   chunks until its deadline; unreached rows stay due.
+- **FCM 401/403 are transient, not permanent** (`fcm.php`):
+  they indict our OAuth token / service-account grant, not the
+  device token, so the wake queues for retry (bounded by the
+  queue attempt cap) and the cached access token is evicted so
+  the retry mints a fresh one. Dead checks run first — a 403
+  `SENDER_ID_MISMATCH` still deletes the device token.
 - **Token hygiene**: `UNREGISTERED`, `SENDER_ID_MISMATCH` and
   invalid-registration-token errors delete the device + rooms +
   queue rows. Generic `INVALID_ARGUMENT` (payload bug) does
@@ -59,7 +82,10 @@ before deploying — someone changed the live tree after staging.
   under deadlines, owner default group TTL honoured (24–72h).
 - **Health minimal**: public `GET /health` is
   `{ok,version,time}` only; capability flags need
-  `?detail=1` + `X-Cron-Secret` header.
+  `?detail=1` + `X-Cron-Secret` header. Detail includes
+  `auth` (auth.php loaded + hooked), `sigVerify` (schnorr.php
+  + gmp/bcmath), `fcm`, `hardening`, `deviceFirst`; Google/
+  SMTP/secret detail is on `GET /auth/v2/health`.
 - **Push preview no-store**: preview plaintext is never
   written to `push_jobs` (sender_name `''`, preview `NULL`);
   it rides the immediate fanout in publish-request memory
@@ -114,32 +140,63 @@ before deploying — someone changed the live tree after staging.
 
 ## Deploy order (reviewed, separate step)
 
-1. Back up the DB and live `api.php`/`lib.php`/`fcm.php`/
-   `config.php`. Note the live hashes vs the table above.
+1. Back up the DB and the whole live module set beside
+   `api.php`: `api.php`, `lib.php`, `webpush.php`,
+   `schnorr.php`, `unfurl.php`, `fcm.php`, `auth.php`,
+   `hardening.php`, `device_first.php`, `config.php`. Note
+   the live hashes vs the table above (webpush/schnorr/unfurl
+   hashes: `docs/FCM.md` deploy checklist, recomputed at
+   deploy time).
 2. Import schemas: `docs/server-hardening/schema-phase4.sql`
    (active idempotent roster backfill + counter reconcile),
    `server/device-first/schema-device-first.sql`,
+   `server/auth_phase2/schema-auth-phase2.sql` (or let
+   `xg_auth2_ensure_schema()` create it opportunistically),
    `docs/hostinger-media-sync/schema-media-sync.sql`
    (fcm_wake_queue index last; re-run that line after first
    FCM registration if the table was absent). Verify per-room
    `member_count` = roster `COUNT(*)`.
 3. Private config values on the server only (`cron_secret`
    ≥16 chars, `owner_password_hash`, FCM service account
-   outside `public_html`). Never commit secrets. Do not touch
-   the other sites on this hosting; do not regenerate VAPID.
-4. Upload staged modules beside `api.php`: `hardening.php`,
+   outside `public_html`, auth keys from
+   `server/auth_phase2/config.php.example` — HMAC secret,
+   Google client IDs, SMTP mailbox, wrap master key; existing
+   VAPID keys for `webpush.php` stay as they are). Never
+   commit secrets. Do not touch the other sites on this
+   hosting; do not regenerate VAPID.
+4. Upload every module beside `api.php` **before** `api.php`
+   itself, `php -l` each on the server first:
+   `webpush.php`, `schnorr.php`, `unfurl.php` (web repo
+   `tools/server-api/`, or keep the verified live copies —
+   never delete them; `api.php` requires `webpush.php`
+   unguarded and fails closed without `schnorr.php`),
+   `auth.php` (from `server/auth_phase2/auth.php`),
+   `fcm.php` (this folder), `hardening.php`,
    `routes-phase4.php`, `device_first.php`, `cron_cleanup.php`,
-   `cron-media-sync.php`. `php -l` each on the server.
-5. Upload fixed `lib.php`, then `fcm.php`, then `api.php`
-   (guarded requires keep a partial upload up). `php -l` each.
+   `cron-media-sync.php`.
+5. Upload fixed `lib.php`, then `api.php` **last** — it is
+   the switch that wires the modules above (guarded requires
+   keep a partial upload up, but a missing `auth.php` or an
+   `api.php` without its auth hook 404s every sign-in).
+   `php -l` each.
 6. Verify: public `/api/health` minimal; `?detail=1` with
-   `X-Cron-Secret` shows flags; explore counts; signed ACK
-   purges, unsigned 403; cap admit/leave; push subscribe +
-   FCM register proof/clock; cron run drains queue and
-   reconciles counters; spoofed `pub` view-once withheld.
+   `X-Cron-Secret` shows `auth:true`, `sigVerify:true`,
+   `fcm:true`, `hardening:true`, `deviceFirst:true`;
+   `GET /auth/v2/health` shows `google`/`smtp`/
+   `secretConfigured` as configured, and a Google/email
+   sign-in smoke test succeeds (not 404); `GET /vapid`
+   returns the existing public key (webpush config intact);
+   explore counts; signed ACK purges, unsigned 403; cap
+   admit/leave; push subscribe + FCM register proof/clock;
+   cron run drains queue and reconciles counters; spoofed
+   `pub` view-once withheld.
 7. Web patch (`web/qa-interop/`) with/before, SW cache bump.
-8. Rollback: restore backed-up `api.php`/`lib.php`/`fcm.php`;
-   additive tables/indexes/modules may stay. Re-null
+8. Rollback: restore the backed-up module set from step 1 as
+   a set — never `api.php` alone to a version without the
+   auth hook while `auth.php` sign-in is live (22 Dec
+   lesson), and never delete `webpush.php`/`schnorr.php`/
+   `auth.php` out from under a live `api.php`. Additive
+   tables/indexes/modules may stay. Re-null
    `push_jobs.preview`/`sender_name` after any rollback window
    (old code stores preview plaintext again).
 

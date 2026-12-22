@@ -76,18 +76,17 @@ class GroupInfoData {
 /// native edit never wipes PWA-only settings (welcome, topics…).
 ///
 /// Honest limits (also in docs/GROUP-INFO.md):
-/// - No key bundles in this build (E2EE slice), so the actor
-///   proof's device binding is learned from signed messages,
+/// - The actor proof's device binding is learned from signed
+///   messages,
 ///   presence and join requests in members_seen instead of the
 ///   PWA's signed bundle. An admin this device has never seen
 ///   sign anything cannot yet change gated fields here; their
 ///   name/logo/description still apply.
 /// - Meta/joinreq/delete/presence ride MQTT + Nostr relays
 ///   (slice 8), like the PWA.
-/// - Delete-for-everyone in a room the PWA has flipped to E2EE:
-///   PWA clients reject plaintext side events there, so a native
-///   delete may only take effect on native/non-encrypted rooms
-///   until E2EE lands. The tombstone always applies locally.
+/// - Delete-for-everyone in an E2EE room goes out encrypted;
+///   plaintext side events are rejected there. The tombstone
+///   always applies locally.
 class GroupService {
   GroupService({
     required this.db,
@@ -1084,7 +1083,19 @@ class GroupService {
   /// first so an offline edit is never lost.
   Future<void> publishMeta(String roomId) async {
     final meta = await metaFor(roomId);
-    meta['ts'] = DateTime.now().millisecondsSinceEpoch;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    meta['ts'] = now;
+    // Native sends are always E2EE (Signal sender keys), but
+    // group creation historically stored e2ee:false, so group
+    // info said "not encrypted yet" and plaintext side events
+    // stayed acceptable. The owner publishing meta (creation
+    // does this) flips the one-way flag on; a plain member
+    // publishing can never flip someone else's group.
+    if (meta['e2ee'] != true &&
+        GroupRoles.roleOf(meta, myId) == GroupRole.owner) {
+      meta['e2ee'] = true;
+      meta['e2eeTs'] = now;
+    }
     await db.saveGroupMetaJson(roomId, meta);
     await _syncChatFromMeta(roomId, meta);
     final wire = Map<String, dynamic>.from(meta);

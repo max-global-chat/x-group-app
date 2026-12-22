@@ -550,9 +550,7 @@ class _AccountHubScreenState extends State<AccountHubScreen> {
       ListTile(
         leading: const Icon(Icons.account_circle),
         title: Text(
-          _signedIn
-              ? 'Signed in as ${state.accountUsername}'
-              : 'Sign in',
+          _signedIn ? 'Signed in as ${state.accountUsername}' : 'Sign in',
         ),
         subtitle: Text(
           _signedIn
@@ -738,31 +736,14 @@ class _AccountHubScreenState extends State<AccountHubScreen> {
       ),
     );
     if (save != true || !mounted) return;
-    String? recoveryCode;
+    // No recovery-code UI (user decision 21 Dec); the backend
+    // backup wraps stay internal so Google restore works.
     await _run(() async {
-      recoveryCode = await state.changeAccountPassword(current.text, next.text);
+      await state.changeAccountPassword(current.text, next.text);
       current.clear();
       next.clear();
       await _loadDevices();
     }, 'Password changed. Other devices were signed out.');
-    if (!mounted || recoveryCode == null) return;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('Your recovery code'),
-        content: SelectableText(
-          '$recoveryCode\n\nSave it somewhere safe. It is shown '
-          'once and opens your encrypted backup.',
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('I saved it'),
-          ),
-        ],
-      ),
-    );
   }
 
   Future<void> _changeIdentifier() async {

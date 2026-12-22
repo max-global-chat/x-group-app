@@ -38,6 +38,20 @@ abstract final class Envelope {
       ? v
       : null;
 
+  /// Safe string field from a wire object: a poison event with
+  /// a number/map where a string belongs must degrade to null,
+  /// never throw and wedge the whole pull behind it.
+  static String? _str(Object? v, {int max = 4096}) =>
+      v is String && v.isNotEmpty
+      ? (v.length > max ? v.substring(0, max) : v)
+      : null;
+
+  static String? _username(Object? v) {
+    final u = _str(v, max: 64)?.trim();
+    if (u == null || u.isEmpty) return null;
+    return u.startsWith('@') ? u.substring(1) : u;
+  }
+
   /// Inline media data URL, bounded to the WEB caps so a native
   /// inline send is never dropped by web receivers: stickers
   /// <=120k chars, other inline media ~180KB (~240k data-url
@@ -127,6 +141,7 @@ abstract final class Envelope {
     String? mediaTag,
     String? mediaHash,
     Map<String, dynamic>? chunks,
+    String? username,
   }) => {
     'v': 1,
     'id': message.id,
@@ -141,6 +156,7 @@ abstract final class Envelope {
         // inline data-url video stays 'video'.
         ? (url != null ? 'hosted-video' : 'video')
         : 'file',
+    'username': ?username,
     'text': message.body,
     'fromId': fromId,
     'name': name,
@@ -253,7 +269,7 @@ abstract final class Envelope {
     required Map<String, dynamic> object,
   }) {
     final isV2 = object['v'] == 2;
-    final type = object['type'] as String?;
+    final type = object['type'] is String ? object['type'] as String : null;
     final pushWorthy = isV2
         ? object['push'] != 0
         : !const {
@@ -326,9 +342,10 @@ abstract final class Envelope {
           status: MessageStatus.sent,
           locked: true,
           senderPubkey: from,
-          envelopeSkm: raw['skm'] as String?,
-          envelopeDist: raw['dist'] as String?,
-          senderId: raw['fromId'] is String ? raw['fromId'] as String : null,
+          envelopeSkm: _str(raw['skm'], max: 262144),
+          envelopeDist: _str(raw['dist'], max: 512),
+          senderId: _str(raw['fromId'], max: 128),
+          senderUsername: _username(raw['username']),
         ),
         ownEcho: from == myPubkey,
         pushWorthy: raw['push'] != 0,
@@ -343,10 +360,10 @@ abstract final class Envelope {
     // Only text is rendered natively in this slice; other v1 types
     // (media, polls…) file as a labelled placeholder so history
     // and unread stay truthful instead of silently vanishing.
-    final fromId = raw['fromId'] as String? ?? '';
-    final name = (raw['name'] as String?)?.trim();
+    final fromId = _str(raw['fromId'], max: 128) ?? '';
+    final name = _str(raw['name'], max: 120)?.trim();
     final ts = raw['ts'];
-    final text = raw['text'] as String? ?? '';
+    final text = raw['text'] is String ? raw['text'] as String : '';
     final isMedia = const {
       'sticker',
       'image',
@@ -418,7 +435,7 @@ abstract final class Envelope {
       'file' ||
       'file-offer' ||
       'document' => text.isNotEmpty ? text : '📎 ${raw['fileName'] ?? 'File'}',
-      'poll' => (raw['question'] as String?) ?? '📊 Poll',
+      'poll' => _str(raw['question'], max: 500) ?? '📊 Poll',
       'notice' => text,
       _ => text.isNotEmpty ? text : 'Message',
     };
@@ -443,13 +460,13 @@ abstract final class Envelope {
         status: MessageStatus.sent,
         senderPubkey: authorPubkey,
         senderId: fromId.isEmpty ? null : fromId,
-        senderUsername: raw['username'] is String && (raw['username'] as String).isNotEmpty ? raw['username'] as String : null,
+        senderUsername: _username(raw['username']),
         mediaName: isMedia
-            ? (raw['fileName'] as String? ??
+            ? (_str(raw['fileName'], max: 255) ??
                   (type == 'sticker' ? 'sticker.webp' : 'file'))
             : null,
         mediaType: isMedia
-            ? (raw['fileType'] as String? ??
+            ? (_str(raw['fileType'], max: 128) ??
                   (type == 'sticker' ? 'image/webp' : null))
             : null,
         mediaSize: isMedia && raw['fileSize'] is num
@@ -492,13 +509,9 @@ abstract final class Envelope {
         event: event,
       ),
       ownEcho: own,
-      senderUsername: raw['username'] is String
-          ? raw['username'] as String
-          : null,
-      senderCode: raw['code'] is String && (raw['code'] as String).isNotEmpty
-          ? raw['code'] as String
-          : null,
-      senderCountry: raw['country'] is String ? raw['country'] as String : '',
+      senderUsername: _username(raw['username']),
+      senderCode: _str(raw['code'], max: 16),
+      senderCountry: _str(raw['country'], max: 8) ?? '',
       // System traffic files silently: no unread, no alert
       // (mirrors the signed push flag the server honours).
       pushWorthy: !const {

@@ -126,7 +126,7 @@ void main() {
     });
   });
 
-  test('account copy: no OTP, recovery code is the only reset', () {
+  test('account copy: Google/email sign-in, OTP reset, no recovery UI', () {
     for (final lang in ['en', 'hi']) {
       final s = AppStrings(lang);
       expect(s.noOtp, contains('OTP'));

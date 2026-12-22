@@ -9,6 +9,17 @@ import 'group_meta.dart';
 import 'hardening.dart';
 import 'models.dart';
 
+/// Safe JSON field casts: a malformed/poison server field
+/// (wrong type) degrades to null/empty, never throws a cast
+/// error that would break sign-in, sync or push registration.
+String? _asString(Object? v) => v is String ? v : null;
+bool? _asBool(Object? v) => v is bool ? v : null;
+int? _asInt(Object? v) => v is num ? v.toInt() : null;
+List<String> _asStringList(Object? v) =>
+    v is List ? v.whereType<String>().toList() : const [];
+Map<String, dynamic>? _asStringMap(Object? v) =>
+    v is Map<String, dynamic> ? v : null;
+
 class ApiException implements Exception {
   ApiException(
     this.message, {
@@ -105,29 +116,27 @@ class AuthResult {
 
   factory AuthResult.fromJson(Map<String, dynamic> body, String fallback) =>
       AuthResult(
-        username: (body['username'] as String?) ?? fallback,
-        token: (body['token'] as String?) ?? '',
+        username: _asString(body['username']) ?? fallback,
+        token: _asString(body['token']) ?? '',
         bundle: body['bundle'],
-        hasRecoveryCode: body['hasRecoveryCode'] as bool?,
-        hasRecoveryWrap: body['hasRecoveryWrap'] as bool?,
-        bundleUpdatedAt: (body['bundleUpdatedAt'] as num?)?.toInt(),
-        refreshToken: body['refreshToken'] as String?,
-        email: body['email'] as String?,
-        emailVerified: body['emailVerified'] as bool?,
+        hasRecoveryCode: _asBool(body['hasRecoveryCode']),
+        hasRecoveryWrap: _asBool(body['hasRecoveryWrap']),
+        bundleUpdatedAt: _asInt(body['bundleUpdatedAt']),
+        refreshToken: _asString(body['refreshToken']),
+        email: _asString(body['email']),
+        emailVerified: _asBool(body['emailVerified']),
         needsUsername: body['needsUsername'] == true,
         googleWrapEnabled: body['googleWrapEnabled'] == true,
         bundlePasswordStale: body['bundlePasswordStale'] == true,
-        accountStatus: body['accountStatus'] as String?,
-        deleteAfter: body['deleteAfter'] as String?,
-        googleSecret: body['googleSecret'] as String?,
-        hasPassword: body['hasPassword'] as bool?,
-        serverTime: (body['serverTime'] as num?)?.toInt(),
-        accessExpiresInSec: (body['accessExpiresInSec'] as num?)?.toInt(),
-        verificationSent: body['verificationSent'] as bool?,
-        suggestedUsername: body['suggestedUsername'] as String?,
-        usernameSuggestions: body['suggestions'] is List
-            ? (body['suggestions'] as List).whereType<String>().toList()
-            : const [],
+        accountStatus: _asString(body['accountStatus']),
+        deleteAfter: _asString(body['deleteAfter']),
+        googleSecret: _asString(body['googleSecret']),
+        hasPassword: _asBool(body['hasPassword']),
+        serverTime: _asInt(body['serverTime']),
+        accessExpiresInSec: _asInt(body['accessExpiresInSec']),
+        verificationSent: _asBool(body['verificationSent']),
+        suggestedUsername: _asString(body['suggestedUsername']),
+        usernameSuggestions: _asStringList(body['suggestions']),
       );
 }
 
@@ -256,8 +265,8 @@ class ApiClient {
     }
     _observeServerTime(body);
     if (res.statusCode >= 200 && res.statusCode < 300) return body;
-    final code = body['error'] as String?;
-    final serverMessage = body['message'] as String?;
+    final code = _asString(body['error']);
+    final serverMessage = _asString(body['message']);
     final message = code != null
         ? FriendlyAuthErrors.message(code, serverMessage: serverMessage)
         : (serverMessage == null
@@ -274,10 +283,8 @@ class ApiClient {
       message,
       statusCode: res.statusCode,
       code: code,
-      retryAfterSec: (body['retryAfterSec'] as num?)?.toInt(),
-      suggestions: body['suggestions'] is List
-          ? (body['suggestions'] as List).whereType<String>().toList()
-          : const [],
+      retryAfterSec: _asInt(body['retryAfterSec']),
+      suggestions: _asStringList(body['suggestions']),
     );
   }
 
@@ -462,7 +469,7 @@ class ApiClient {
           headers: _headers,
         ),
       );
-      return body['available'] as bool?;
+      return _asBool(body['available']);
     } on ApiException {
       return null;
     }
@@ -502,7 +509,7 @@ class ApiClient {
       ),
     );
     if (body['ok'] != true) throw ApiException('Publish was not accepted.');
-    return (body['id'] as num?)?.toInt() ?? 0;
+    return _asInt(body['id']) ?? 0;
   }
 
   /// GET /api/messages?room=&since=&limit=&pub= — cursor pull.
@@ -532,11 +539,11 @@ class ApiClient {
         : <Map<String, dynamic>>[];
     // Cursor only moves forward; duplicate envelopes in one page
     // (server+relay overlap) collapse before ingest.
-    final next = advanceCursor(since, (body['next'] as num?)?.toInt());
+    final next = advanceCursor(since, _asInt(body['next']));
     final deduped = dedupeById(
       events,
       (e) => '${e['id'] ?? ''}',
-    ).where((e) => (e['id'] as String?)?.isNotEmpty ?? false).toList();
+    ).where((e) => _asString(e['id'])?.isNotEmpty ?? false).toList();
     return (deduped, next);
   }
 
@@ -560,7 +567,7 @@ class ApiClient {
       final name = GroupMetaProtocol.cleanName(body['name']);
       final logo = GroupMetaProtocol.validLogo(body['logo']) ?? '';
       if (name.isEmpty) return null;
-      final count = (body['memberCount'] as num?)?.toInt();
+      final count = _asInt(body['memberCount']);
       return (name: name, logo: logo, memberCount: count?.clamp(0, 5000));
     } on ApiException catch (e) {
       if (e.statusCode == 404) return null;
@@ -633,12 +640,12 @@ class ApiClient {
     });
     final sugg = body['suggestions'];
     return (
-      usernameAvailable: body['usernameAvailable'] as bool?,
-      usernameReason: body['usernameReason'] as String?,
+      usernameAvailable: _asBool(body['usernameAvailable']),
+      usernameReason: _asString(body['usernameReason']),
       suggestions: sugg is List
           ? sugg.whereType<String>().toList()
           : const <String>[],
-      emailFormatValid: body['emailFormatValid'] as bool?,
+      emailFormatValid: _asBool(body['emailFormatValid']),
     );
   }
 
@@ -782,13 +789,13 @@ class ApiClient {
       'newEmail': newEmail,
       'currentPassword': currentPassword,
     });
-    return body['message'] as String?;
+    return _asString(body['message']);
   }
 
   /// Returns the confirmed new email from the server.
   Future<String?> confirmEmailChange(String code) async {
     final body = await _post('/auth/v2/change-email/confirm', {'code': code});
-    return body['email'] as String?;
+    return _asString(body['email']);
   }
 
   Future<void> logoutV2() async {
@@ -864,7 +871,7 @@ class ApiClient {
   /// uploads the rewrapped envelope. See docs/AUTH.md.
   Future<String> enableGoogleWrap() async {
     final body = await _post('/auth/v2/google-wrap/enable', {});
-    return (body['googleSecret'] as String?) ?? '';
+    return _asString(body['googleSecret']) ?? '';
   }
 
   Future<void> disableGoogleWrap() async {
@@ -880,7 +887,7 @@ class ApiClient {
     final body = await _post('/auth/v2/delete', {
       'currentPassword': currentPassword,
     });
-    return body['deleteAfter'] as String?;
+    return _asString(body['deleteAfter']);
   }
 
   /// Change @username: old handle aliases 30 days, 14-day
@@ -914,7 +921,7 @@ class ApiClient {
       'appVersion': ?appVersion,
       'platform': 'android',
     });
-    final ticket = (body['ticketId'] as String?) ?? '';
+    final ticket = _asString(body['ticketId']) ?? '';
     if (ticket.isEmpty) {
       throw ApiException(
         'The report was not accepted. Please try again later.',
@@ -965,19 +972,15 @@ class ApiClient {
       );
       return PushRegistrationResult(
         ok: body['ok'] == true,
-        rooms: (body['rooms'] as num?)?.toInt(),
+        rooms: _asInt(body['rooms']),
         proofVerified: body['proofVerified'] == true,
         pubStored: body['pubStored'] == true,
         fcmConfigured: body['fcmConfigured'] == true,
         // Rooms refused at the 5,000 cap: server already
         // returns them; dropping them hid why a full group
         // never wakes this phone.
-        fullRooms: body['fullRooms'] is List
-            ? (body['fullRooms'] as List).whereType<String>().toList()
-            : const [],
-        targetKind: body['targetKind'] is String
-            ? body['targetKind'] as String
-            : null,
+        fullRooms: _asStringList(body['fullRooms']),
+        targetKind: _asString(body['targetKind']),
       );
     } catch (e) {
       return PushRegistrationResult(ok: false, error: '$e');
@@ -1026,7 +1029,7 @@ class ApiClient {
         final results = body['results'];
         if (results is List) {
           for (final r in results.whereType<Map<String, dynamic>>()) {
-            final key = r['idempotencyKey'] as String?;
+            final key = _asString(r['idempotencyKey']);
             if (key != null) out[key] = r['ok'] == true;
           }
         }
@@ -1061,7 +1064,7 @@ class ApiClient {
     if (token == null) return false;
     try {
       final body = await _post('/auth/refresh', const {});
-      final next = body['token'] as String?;
+      final next = _asString(body['token']);
       if (next == null || next.isEmpty) return false;
       token = next;
       return true;
@@ -1138,7 +1141,7 @@ class ApiClient {
           proof: proof,
         ),
       );
-      return (body['purged'] as num?)?.toInt() ?? 0;
+      return _asInt(body['purged']) ?? 0;
     } on ApiException {
       return 0; // TTL backstop still purges; never block chat.
     }
@@ -1190,11 +1193,7 @@ class ApiClient {
         : <ExploreGroup>[];
     return (
       groups: groups,
-      hooks: MonetizationHooks.fromJson(
-        body['monetization'] is Map<String, dynamic>
-            ? body['monetization'] as Map<String, dynamic>
-            : null,
-      ),
+      hooks: MonetizationHooks.fromJson(_asStringMap(body['monetization'])),
     );
   }
 
@@ -1205,10 +1204,9 @@ class ApiClient {
       final body = await _json(
         _client.get(Uri.parse('$baseUrl/invite/$slug'), headers: _headers),
       );
-      if (body['ok'] != true || body['group'] is! Map<String, dynamic>) {
-        return null;
-      }
-      return ExploreGroup.fromJson(body['group'] as Map<String, dynamic>);
+      final group = _asStringMap(body['group']);
+      if (body['ok'] != true || group == null) return null;
+      return ExploreGroup.fromJson(group);
     } on ApiException catch (e) {
       if (e.statusCode == 404) return null;
       rethrow;
@@ -1242,7 +1240,7 @@ class ApiClient {
 
   Future<String> ownerLogin(String password) async {
     final body = await _post('/admin/login', {'password': password});
-    final token = (body['token'] as String?) ?? '';
+    final token = _asString(body['token']) ?? '';
     if (token.isEmpty) throw ApiException('Owner sign-in failed.');
     return token;
   }

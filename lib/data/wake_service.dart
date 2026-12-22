@@ -32,7 +32,7 @@ class WakeResult {
 
   /// notified | already-read | muted | pull-failed-generic |
   /// budget-generic | filed-silent | invalid-room |
-  /// permission-denied | error
+  /// permission-denied | signed-out | error
   final String outcome;
   final String? room;
   final int filed;
@@ -62,6 +62,13 @@ void wireLineStore(AppDatabase db, NotificationService notifications) {
 }
 
 String muteUntilKey(String chatId) => 'mute_until:$chatId';
+
+/// Explicit-Logout gate for background isolates: the same
+/// signed_out + signed_out_explicit pair SyncEngine/AppState
+/// check. A legacy signed_out flag alone never gates.
+Future<bool> isExplicitlySignedOut(AppDatabase db) async =>
+    (await db.setting('signed_out')) == '1' &&
+    (await db.setting('signed_out_explicit')) == '1';
 
 /// Timed mute (1h/8h from the shade): chat.muted + a
 /// mute_until setting. Expired timed mutes heal here — the
@@ -104,6 +111,22 @@ Future<WakeResult> handlePushWake({
   Duration budget = const Duration(seconds: 25),
 }) async {
   final atMs = DateTime.now().millisecondsSinceEpoch;
+  // Signed out: no pull, no filing, no alert — a queued FCM
+  // wake landing after Logout must stay silent (logout already
+  // cancelled the shade alerts and unregistered push).
+  if (await isExplicitlySignedOut(db)) {
+    final result = WakeResult(
+      room: room,
+      outcome: 'signed-out',
+      filed: 0,
+      atMs: atMs,
+    );
+    try {
+      await db.setSetting('last_wake_result', result.describe());
+      await db.setSetting('last_wake_at', '$atMs');
+    } catch (_) {}
+    return result;
+  }
   // Notification permission denied: Android silently drops
   // every alert this isolate posts, so "notified" would lie
   // in diagnostics. Filing still happens (unread on open);
@@ -394,6 +417,9 @@ Future<String> handleNotificationAction({
   String? input,
   SyncEngine? syncOverride,
 }) async {
+  // Signed out: a stale shade action (reply/mark-read/mute)
+  // must not mutate chats or send anything.
+  if (await isExplicitlySignedOut(db)) return 'signed-out';
   wireLineStore(db, notifications);
   var chat = await db.chat(chatId);
   // Locked chat: no shade action may mark-read, mute or reply

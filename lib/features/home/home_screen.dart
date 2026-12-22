@@ -315,7 +315,7 @@ class _HomeScreenState extends State<HomeScreen> {
             chat.left
                 ? strings.youLeftGroup
                 : chat.joinState == 'checking'
-                ? 'Checking this group… messaging locked'
+                ? 'Checking this group…'
                 : chat.joinState == 'waiting'
                 ? strings.waitingApproval
                 : chat.joinState == 'full'

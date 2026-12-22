@@ -71,6 +71,8 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _loadingOlder = false;
   bool _initialLoaded = false;
   bool _viewOnceNext = false;
+  bool _sending = false; // duplicate-send guard (double tap / Enter+tap)
+  bool _sendingVoice = false;
   bool _loadFailed = false;
   bool _identityChanged = false;
   bool _scamDismissed = false;
@@ -367,16 +369,28 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _send() async {
     final text = _composer.text.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || _sending) return;
+    _sending = true;
+    // Clear immediately so a second tap/Enter has nothing to
+    // re-send; restore the text if the send is refused.
+    final replyTo = _replyTo;
+    _composer.clear();
+    setState(() => _replyTo = null);
     try {
-      await widget.state.sendText(widget.chat, text, replyTo: _replyTo);
+      await widget.state.sendText(widget.chat, text, replyTo: replyTo);
       _draftTimer?.cancel();
       _lastSavedDraft = '';
       await widget.state.clearDraft(widget.chat.id);
-      _composer.clear();
-      setState(() => _replyTo = null);
     } on StateError catch (e) {
+      if (_composer.text.isEmpty) _composer.text = text;
+      if (mounted) setState(() => _replyTo = replyTo);
       _snack(e.message);
+    } catch (_) {
+      if (_composer.text.isEmpty) _composer.text = text;
+      if (mounted) setState(() => _replyTo = replyTo);
+      _snack('Could not send. Check your connection and try again.');
+    } finally {
+      _sending = false;
     }
     await _load();
   }
@@ -1621,25 +1635,36 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _stopAndSendVoice() async {
-    _recordTimer?.cancel();
-    final result = await _recorder.stop();
-    if (mounted) setState(() {});
-    if (result == null) {
-      _snack('Voice note too short.');
-      return;
+    if (_sendingVoice) return; // double tap must not send twice
+    _sendingVoice = true;
+    try {
+      _recordTimer?.cancel();
+      final result = await _recorder.stop();
+      if (mounted) setState(() {});
+      if (result == null) {
+        _snack('Voice note too short.');
+        return;
+      }
+      final size = await File(result.path).length();
+      await widget.state.sendAttachment(
+        widget.chat,
+        sourcePath: result.path,
+        fileName: 'voice-${DateTime.now().millisecondsSinceEpoch}.m4a',
+        mimeType: 'audio/mp4',
+        size: size,
+        replyTo: _replyTo,
+        durationMs: result.durationMs,
+        peaks: result.peaks,
+      );
+      if (mounted) setState(() => _replyTo = null);
+    } on StateError catch (e) {
+      _snack(e.message);
+    } catch (_) {
+      _snack('Could not send the voice note. Try again.');
+    } finally {
+      _sendingVoice = false;
+      if (mounted) setState(() {});
     }
-    final size = await File(result.path).length();
-    await widget.state.sendAttachment(
-      widget.chat,
-      sourcePath: result.path,
-      fileName: 'voice-${DateTime.now().millisecondsSinceEpoch}.m4a',
-      mimeType: 'audio/mp4',
-      size: size,
-      replyTo: _replyTo,
-      durationMs: result.durationMs,
-      peaks: result.peaks,
-    );
-    setState(() => _replyTo = null);
     await _load();
   }
 

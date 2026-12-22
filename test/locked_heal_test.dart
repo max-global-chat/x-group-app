@@ -39,12 +39,16 @@ class FakeNotifications extends NotificationService {
 
 class FakeBus {
   final peers = <FakeMqtt>[];
+
+  /// Channels to drop (simulate a lost keydist leg).
+  final dropChannels = <String>{};
   void deliver(
     FakeMqtt from,
     String room,
     String channel,
     Map<String, dynamic> object,
   ) {
+    if (dropChannels.contains(channel)) return;
     for (final peer in peers) {
       if (peer != from) peer.controller.add((room, channel, object));
     }
@@ -139,6 +143,15 @@ class FakeSecureStorage extends FlutterSecureStorage {
 /// Crypto that can never decrypt: records every key ask.
 class NeverCrypto implements CryptoService {
   final asks = <(String, String, String?)>[];
+
+  /// When true, asks report "not sent" (debounced / publish
+  /// failed) exactly like SignalCrypto.requestKeys.
+  bool failAsks = false;
+  int decryptCalls = 0;
+
+  /// When set, decryptEnvelope returns this inner object
+  /// (the sender key has landed).
+  Map<String, dynamic>? decryptInner;
   @override
   bool get isReady => true;
   @override
@@ -166,7 +179,7 @@ class NeverCrypto implements CryptoService {
     String? dist,
   }) async {
     asks.add((room, senderPub, dist));
-    return true;
+    return !failAsks;
   }
 
   @override
@@ -178,7 +191,11 @@ class NeverCrypto implements CryptoService {
   Future<Map<String, dynamic>?> decryptEnvelope(
     String room,
     Map<String, dynamic> envelope,
-  ) async => null;
+  ) async {
+    decryptCalls++;
+    return decryptInner;
+  }
+
   @override
   Future<List<String>> knownMembers(String room) async => const [];
   @override
@@ -323,7 +340,44 @@ void main() {
     await db.close();
   });
 
-  test('keyreq alternates exact dist and current-dist ask', () async {
+  test('first heal retry asks current dist, then alternates', () async {
+    final crypto = NeverCrypto();
+    final (db, _, engine, _, _) = await makePeer('Bala', crypto: crypto);
+    const room = 'gc-abcdefghij';
+    await db.upsertChat(
+      const Chat(id: room, kind: ChatKind.group, title: 'Family'),
+    );
+    final senderPub = Secp256k1.publicKeyHex(Secp256k1.generateSecret());
+    await engine.ingestObject(room, {
+      'v': 2,
+      'enc': 1,
+      'id': 'msg-pending',
+      'from': senderPub,
+      'dist': 'dist-old',
+      'room': room,
+      'skm': 'AAAA',
+      'ts': DateTime.now().millisecondsSinceEpoch,
+      'push': 1,
+    });
+    // The ingest ask already named the exact dist; the first
+    // heal retry must ask for the current distribution (the
+    // shape a sender whose archive lost dist-old answers),
+    // not repeat the exact-dist ask into the debounce.
+    expect(crypto.asks.map((a) => a.$3).toList(), ['dist-old']);
+    await engine.retryLocked(requestKeys: true, room: room);
+    await engine.retryLocked(requestKeys: true, room: room);
+    await engine.retryLocked(requestKeys: true, room: room);
+    expect(crypto.asks.map((a) => a.$3).toList(), [
+      'dist-old',
+      null,
+      'dist-old',
+      null,
+    ]);
+    await engine.dispose();
+    await db.close();
+  });
+
+  test('a not-sent ask does not consume the alternation shape', () async {
     final crypto = NeverCrypto();
     final (db, _, engine, _, _) = await makePeer('Bala', crypto: crypto);
     const room = 'gc-abcdefghij';
@@ -343,14 +397,177 @@ void main() {
       'push': 1,
     });
     crypto.asks.clear();
+    crypto.failAsks = true; // debounced / publish never left
+    await engine.retryLocked(requestKeys: true, room: room);
+    crypto.failAsks = false;
     await engine.retryLocked(requestKeys: true, room: room);
     await engine.retryLocked(requestKeys: true, room: room);
-    await engine.retryLocked(requestKeys: true, room: room);
-    expect(crypto.asks.map((a) => a.$3).toList(), [
-      'dist-old',
-      null,
-      'dist-old',
-    ]);
+    // The failed current-dist ask is retried, not skipped.
+    expect(crypto.asks.map((a) => a.$3).toList(), [null, null, 'dist-old']);
+    await engine.dispose();
+    await db.close();
+  });
+
+  test(
+    'new pending message re-arms exhausted heal; duplicate does not',
+    () async {
+      final crypto = NeverCrypto();
+      final (db, _, engine, _, _) = await makePeer('Bala', crypto: crypto);
+      const room = 'gc-abcdefghij';
+      await db.upsertChat(
+        const Chat(id: room, kind: ChatKind.group, title: 'Family'),
+      );
+      final senderPub = Secp256k1.publicKeyHex(Secp256k1.generateSecret());
+      final now = DateTime.now().millisecondsSinceEpoch;
+      // Older message already readable in the same thread.
+      await db.insertIncoming(
+        Message(
+          id: 'msg-old',
+          chatId: room,
+          sender: 'Asha',
+          body: 'older readable',
+          createdAt: now - 60000,
+          mine: false,
+          senderPubkey: senderPub,
+        ),
+        countUnread: false,
+      );
+      Map<String, dynamic> envelope(String id) => {
+        'v': 2,
+        'enc': 1,
+        'id': id,
+        'from': senderPub,
+        'dist': 'dist-new',
+        'room': room,
+        'skm': 'AAAA',
+        'ts': now,
+        'push': 1,
+      };
+      await engine.ingestObject(room, envelope('msg-pending-1'));
+      // Earlier heal episode exhausted its bounded budget.
+      engine.debugSetHealAttempts(room, SyncEngine.healMaxAttempts);
+      // Duplicate delivery of the same pending row: no re-arm.
+      await engine.ingestObject(room, envelope('msg-pending-1'));
+      expect(engine.healAttemptsFor(room), SyncEngine.healMaxAttempts);
+      // A genuinely new pending message: fresh heal episode.
+      await engine.ingestObject(room, envelope('msg-pending-2'));
+      expect(engine.healAttemptsFor(room), 0);
+      final bodies = (await db.messages(room)).map((m) => m.body).toList();
+      expect(bodies, contains('older readable'));
+      expect(bodies.where((b) => b == Message.pendingBody), hasLength(2));
+      expect(bodies.join(), isNot(contains('Locked')));
+      await engine.dispose();
+      await db.close();
+    },
+  );
+
+  test('global retry unlock clears the room heal budget', () async {
+    final crypto = NeverCrypto();
+    final (db, _, engine, _, _) = await makePeer('Bala', crypto: crypto);
+    const room = 'gc-abcdefghij';
+    await db.upsertChat(
+      const Chat(id: room, kind: ChatKind.group, title: 'Family'),
+    );
+    final senderPub = Secp256k1.publicKeyHex(Secp256k1.generateSecret());
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await engine.ingestObject(room, {
+      'v': 2,
+      'enc': 1,
+      'id': 'msg-pending',
+      'from': senderPub,
+      'dist': 'dist-1',
+      'room': room,
+      'skm': 'AAAA',
+      'ts': now,
+      'push': 1,
+    });
+    engine.debugSetHealAttempts(room, SyncEngine.healMaxAttempts);
+    // Sender key lands; the 60s bundle-timer global retry
+    // (room == null) unlocks it.
+    crypto.decryptInner = {
+      'v': 1,
+      'id': 'msg-pending',
+      'type': 'text',
+      'text': 'readable at last',
+      'fromId': 'u_sender',
+      'name': 'Asha',
+      'code': 'ABCD',
+      'country': '',
+      'ts': now,
+      '_room': room,
+    };
+    await engine.retryLocked(requestKeys: true);
+    final unlocked = (await db.messages(room)).single;
+    expect(unlocked.locked, isFalse);
+    expect(unlocked.body, 'readable at last');
+    expect(engine.healAttemptsFor(room), 0);
+    expect(engine.lastLockedCount, 0);
+    await engine.dispose();
+    await db.close();
+  });
+
+  test('keydist in another room retries this sender pending rows', () async {
+    final crypto = NeverCrypto();
+    final (db, _, engine, _, _) = await makePeer('Bala', crypto: crypto);
+    const roomA = 'gc-abcdefghij';
+    const roomB = 'gc-klmnopqrst';
+    await db.upsertChat(
+      const Chat(id: roomA, kind: ChatKind.group, title: 'A'),
+    );
+    await db.upsertChat(
+      const Chat(id: roomB, kind: ChatKind.group, title: 'B'),
+    );
+    final senderPub = Secp256k1.publicKeyHex(Secp256k1.generateSecret());
+    await engine.ingestObject(roomA, {
+      'v': 2,
+      'enc': 1,
+      'id': 'msg-pending',
+      'from': senderPub,
+      'dist': 'dist-1',
+      'room': roomA,
+      'skm': 'AAAA',
+      'ts': DateTime.now().millisecondsSinceEpoch,
+      'push': 1,
+    });
+    final before = crypto.decryptCalls;
+    await engine.ingestChannel(roomB, 'keydist', {
+      'to': 'me',
+      'from': senderPub,
+      'dist': 'dist-1',
+      'room': roomB,
+    });
+    expect(
+      crypto.decryptCalls,
+      greaterThan(before),
+      reason: 'pending row in room A retried when the key landed',
+    );
+    await engine.dispose();
+    await db.close();
+  });
+
+  test('resumeHeal re-asks for pending rows after reopen', () async {
+    final crypto = NeverCrypto();
+    final (db, _, engine, _, _) = await makePeer('Bala', crypto: crypto);
+    const room = 'gc-abcdefghij';
+    await db.upsertChat(
+      const Chat(id: room, kind: ChatKind.group, title: 'Family'),
+    );
+    final senderPub = Secp256k1.publicKeyHex(Secp256k1.generateSecret());
+    await engine.ingestObject(room, {
+      'v': 2,
+      'enc': 1,
+      'id': 'msg-pending',
+      'from': senderPub,
+      'dist': 'dist-1',
+      'room': room,
+      'skm': 'AAAA',
+      'ts': DateTime.now().millisecondsSinceEpoch,
+      'push': 1,
+    });
+    crypto.asks.clear();
+    await engine.resumeHeal();
+    expect(crypto.asks, hasLength(1));
+    expect(crypto.asks.single.$1, room);
     await engine.dispose();
     await db.close();
   });
@@ -549,6 +766,101 @@ void main() {
       );
       // Let in-flight bundle/keydist legs settle before closing
       // the DBs (same guard as sync_test).
+      await Future<void>.delayed(const Duration(seconds: 2));
+      await engineA.dispose();
+      await engineB.dispose();
+      await dbA.close();
+      await dbB.close();
+    },
+  );
+
+  test(
+    'existing contact, rotated key, lost keydist: new DM heals readable',
+    () async {
+      final bus = FakeBus();
+      final (dbA, idA, engineA, _, _) = await makePeer('Asha', bus: bus);
+      final (dbB, idB, engineB, notifB, _) = await makePeer('Bala', bus: bus);
+      final room = Rooms.dmRoomId(idA.publicKeyHex!, idB.publicKeyHex!)!;
+      await dbA.upsertChat(
+        Chat(
+          id: room,
+          kind: ChatKind.dm,
+          title: 'Bala',
+          peerPubkey: idB.publicKeyHex,
+        ),
+      );
+      await dbB.upsertChat(
+        Chat(
+          id: room,
+          kind: ChatKind.dm,
+          title: 'Asha',
+          peerPubkey: idA.publicKeyHex,
+        ),
+      );
+      await engineA.crypto.init();
+      await engineB.crypto.init();
+      Future<void> send(String id, String body) async {
+        await dbA.insertOutgoing(
+          Message(
+            id: id,
+            chatId: room,
+            sender: 'Asha',
+            body: body,
+            createdAt: DateTime.now().millisecondsSinceEpoch,
+          ),
+        );
+        await engineA.flushOutbox();
+      }
+
+      // Older DM readable: key exchange established.
+      await send('msg-old', 'older readable');
+      var received = await dbB.messages(room);
+      for (
+        var i = 0;
+        i < 100 && (received.isEmpty || received.last.locked);
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        if (received.isNotEmpty && received.last.locked) {
+          await engineB.healRoom(room);
+        }
+        received = await dbB.messages(room);
+      }
+      expect(received.last.body, 'older readable');
+      expect(received.last.locked, isFalse);
+
+      // Sender rotates (24h epoch / stale session) and the
+      // keydist leg is lost: the new DM files pending while
+      // the older one stays readable — the reported shape.
+      bus.dropChannels.add('keydist');
+      await (engineA.crypto as SignalCrypto).rotateNow(room);
+      await send('msg-new', 'new after rotation');
+      received = await dbB.messages(room);
+      for (var i = 0; i < 50 && received.length < 2; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        received = await dbB.messages(room);
+      }
+      expect(received, hasLength(2));
+      expect(received.first.body, 'older readable');
+      expect(received.last.locked, isTrue);
+      expect(received.last.body, Message.pendingBody);
+      expect(received.last.body, isNot(contains('Locked')));
+
+      // Leg restored: heal asks by name, sender answers, the
+      // same row unlocks in place with no manual retry.
+      bus.dropChannels.remove('keydist');
+      for (var i = 0; i < 100 && received.last.locked; i++) {
+        await engineB.healRoom(room);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        received = await dbB.messages(room);
+      }
+      expect(received.last.locked, isFalse);
+      expect(received.last.body, 'new after rotation');
+      expect((await dbB.chat(room))!.lastMessage, 'new after rotation');
+      expect(
+        notifB.shown.map((n) => n.$3),
+        isNot(contains(contains('Locked'))),
+      );
       await Future<void>.delayed(const Duration(seconds: 2));
       await engineA.dispose();
       await engineB.dispose();

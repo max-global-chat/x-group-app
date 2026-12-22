@@ -29,12 +29,19 @@ enum SettingsSection {
   profile,
   account,
   password,
-  recovery,
   privacy,
   notifications,
   storage,
   resetCode,
 }
+
+/// The app owner's own account. There is no server role flag
+/// in the client yet, so gate on the owner's known sign-in
+/// identities; the dashboard itself still requires the
+/// server-checked owner password.
+bool _isOwner(AppState state) =>
+    state.accountEmail?.trim().toLowerCase() == 'max958186@gmail.com' ||
+    state.accountUsername == 'iam_x';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key, required this.state, this.focusSection});
@@ -173,9 +180,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         : 'Change password',
                   ),
                   subtitle: state.hasPassword == false
-                      ? const Text(
-                          'Google account: optionally add a password.',
-                        )
+                      ? const Text('Google account: optionally add a password.')
                       : null,
                   onTap: () => _changePassword(context),
                 ),
@@ -227,20 +232,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ),
-            ListTile(
-              leading: const Icon(Icons.admin_panel_settings),
-              title: const Text('Owner dashboard'),
-              subtitle: const Text(
-                'Super Admin only. Counts and metadata — '
-                'encrypted messages cannot be read here.',
-              ),
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => AdminScreen(state: state),
+            // Owner-only tools: normal users never see the
+            // dashboard or diagnostics in Settings.
+            if (_isOwner(state)) ...[
+              ListTile(
+                key: const Key('settings-owner-dashboard'),
+                leading: const Icon(Icons.admin_panel_settings),
+                title: const Text('Owner dashboard'),
+                subtitle: const Text(
+                  'Super Admin only. Counts and metadata — '
+                  'encrypted messages cannot be read here.',
+                ),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => AdminScreen(state: state),
+                  ),
                 ),
               ),
-            ),
-            _DiagnosticsSection(state: state),
+              _DiagnosticsSection(
+                key: const Key('settings-diagnostics'),
+                state: state,
+              ),
+            ],
             const ListTile(
               leading: Icon(Icons.lock),
               title: Text('Encryption'),
@@ -276,10 +289,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ListTile(
               key: const Key('settings-logout'),
               leading: const Icon(Icons.logout, color: Colors.red),
-              title: const Text(
-                'Logout',
-                style: TextStyle(color: Colors.red),
-              ),
+              title: const Text('Logout', style: TextStyle(color: Colors.red)),
               subtitle: const Text(
                 'Chats stay on this phone. Sign in again with '
                 'the same Google/email to restore your account.',
@@ -544,34 +554,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     if (save != true || !context.mounted) return;
     try {
-      final recoveryCode = await state.changeAccountPassword(
-        current.text,
-        next.text,
-      );
+      // Backend keeps its encrypted backup wraps internally;
+      // no recovery-code UI is shown (user decision 21 Dec).
+      await state.changeAccountPassword(current.text, next.text);
       current.clear();
       next.clear();
       if (!context.mounted) return;
-      if (recoveryCode != null) {
-        await showDialog<void>(
-          context: context,
-          barrierDismissible: false,
-          builder: (context) => AlertDialog(
-            title: const Text('Your recovery code'),
-            content: SelectableText(
-              '$recoveryCode\n\nSave it somewhere safe. It is '
-              'shown once and opens your encrypted backup.',
-            ),
-            actions: [
-              FilledButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('I saved it'),
-              ),
-            ],
-          ),
-        );
-      } else {
-        _snack(context, 'Password changed.');
-      }
+      _snack(context, 'Password changed.');
     } catch (e) {
       if (context.mounted) {
         _snack(
@@ -847,7 +836,7 @@ class _StorageSectionState extends State<_StorageSection> {
 }
 
 class _DiagnosticsSection extends StatefulWidget {
-  const _DiagnosticsSection({required this.state});
+  const _DiagnosticsSection({super.key, required this.state});
   final AppState state;
   @override
   State<_DiagnosticsSection> createState() => _DiagnosticsSectionState();

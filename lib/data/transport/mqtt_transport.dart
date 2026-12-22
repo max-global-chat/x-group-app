@@ -60,8 +60,9 @@ const mqttChannels = [
   'keydist',
   'keyreq',
   'hello',
-  // Privacy/Status (worker6): all E2EE side events.
-  'status',
+  // Privacy (worker6): all E2EE side events. ('status' above is
+  // the Status/Stories channel — listed once; a duplicate here
+  // double-subscribed every room's status topic.)
   'privacy',
   'reports',
 ];
@@ -83,6 +84,16 @@ class MqttClientTransport implements MqttTransport {
       StreamController<(String, String, Map<String, dynamic>)>.broadcast();
   MqttServerClient? _client;
   final Set<String> _rooms = {};
+
+  /// Topics already subscribed on the CURRENT connection.
+  /// subscribeRooms/subscribeInbox are called on every sync
+  /// pass, room join and reconnect; without this each call
+  /// re-sent a SUBSCRIBE for every room x channel (and the
+  /// duplicate 'status' channel doubled that one). Cleared
+  /// when a fresh client connects (startClean: the broker
+  /// holds no subscriptions for it). Auto-reconnect keeps it:
+  /// resubscribeOnAutoReconnect replays the same set.
+  final Set<String> _subscribedTopics = {};
   final Map<int, Completer<bool>> _pendingAcks = {};
   String? _inboxTopic;
   bool _connecting = false;
@@ -124,10 +135,23 @@ class MqttClientTransport implements MqttTransport {
 
   @override
   Future<void> subscribeInbox(String myPub24) async {
-    _inboxTopic = 'dm-inbox/$myPub24/hello';
+    final topic = 'dm-inbox/$myPub24/hello';
+    final previous = _inboxTopic;
+    _inboxTopic = topic;
     final client = _client;
-    if (client != null && connected) {
-      client.subscribe(_inboxTopic!, MqttQos.atLeastOnce);
+    if (client == null || !connected) return;
+    if (previous != null && previous != topic) {
+      // Identity changed: stop listening on the old inbox.
+      _subscribedTopics.remove(previous);
+      try {
+        client.unsubscribe(previous);
+      } catch (_) {}
+    }
+    if (!_subscribedTopics.add(topic)) return;
+    try {
+      client.subscribe(topic, MqttQos.atLeastOnce);
+    } catch (_) {
+      _subscribedTopics.remove(topic);
     }
   }
 
@@ -177,6 +201,7 @@ class MqttClientTransport implements MqttTransport {
       throw StateError('mqtt connect failed');
     }
     _client = client;
+    _subscribedTopics.clear();
     client.updates?.listen((messages) {
       for (final received in messages) {
         _handle(received.topic, received.payload);
@@ -191,8 +216,13 @@ class MqttClientTransport implements MqttTransport {
       }
     });
     await subscribeRooms(_rooms.toList());
-    if (_inboxTopic != null) {
-      client.subscribe(_inboxTopic!, MqttQos.atLeastOnce);
+    final inbox = _inboxTopic;
+    if (inbox != null && _subscribedTopics.add(inbox)) {
+      try {
+        client.subscribe(inbox, MqttQos.atLeastOnce);
+      } catch (_) {
+        _subscribedTopics.remove(inbox);
+      }
     }
     _onConnected?.call();
   }
@@ -222,14 +252,23 @@ class MqttClientTransport implements MqttTransport {
     _rooms.addAll(rooms);
     final client = _client;
     if (client == null || !connected) return;
-    for (final room in rooms) {
+    // Dedupe twice: repeated rooms in the input, and topics
+    // already subscribed on this connection (the common case —
+    // every sync pass re-asks for the full room list).
+    for (final room in rooms.toSet()) {
       for (final channel in mqttChannels) {
-        client.subscribe(
-          '$room/$channel',
-          const {'meta', 'presence', 'typing', 'profile'}.contains(channel)
-              ? MqttQos.atMostOnce
-              : MqttQos.atLeastOnce,
-        );
+        final topic = '$room/$channel';
+        if (!_subscribedTopics.add(topic)) continue;
+        try {
+          client.subscribe(
+            topic,
+            const {'meta', 'presence', 'typing', 'profile'}.contains(channel)
+                ? MqttQos.atMostOnce
+                : MqttQos.atLeastOnce,
+          );
+        } catch (_) {
+          _subscribedTopics.remove(topic);
+        }
       }
     }
   }

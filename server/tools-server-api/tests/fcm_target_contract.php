@@ -79,6 +79,41 @@ check('generic invalid argument is not dead',
         'error' => array('status' => 'INVALID_ARGUMENT',
             'message' => 'bad payload')))) === 'permanent');
 
+/* 401/403 indict our OAuth token / service-account grant, not
+   the device token: transient (queued retry), never permanent
+   (dropped wake) and never dead (mass token deletion). */
+check('401 unauthenticated is transient',
+    xg_fcm_error_class(401, json_encode(array(
+        'error' => array('status' => 'UNAUTHENTICATED',
+            'message' => 'Request had invalid authentication credentials')))) === 'transient');
+check('403 permission denied is transient',
+    xg_fcm_error_class(403, json_encode(array(
+        'error' => array('status' => 'PERMISSION_DENIED',
+            'message' => 'The caller does not have permission')))) === 'transient');
+check('bare 401/403 with no body are transient',
+    xg_fcm_error_class(401, null) === 'transient'
+    && xg_fcm_error_class(403, '') === 'transient');
+/* ...but a 403 that names the device token still deletes it:
+   dead checks run before the transient 401/403 rule. */
+check('403 sender-id mismatch is still dead',
+    xg_fcm_error_class(403, json_encode(array(
+        'error' => array('status' => 'PERMISSION_DENIED',
+            'message' => 'Sender id mismatch',
+            'details' => array(array('errorCode' => 'SENDER_ID_MISMATCH')))))) === 'dead');
+check('429/500 stay transient, 400 stays permanent',
+    xg_fcm_error_class(429, null) === 'transient'
+    && xg_fcm_error_class(500, null) === 'transient'
+    && xg_fcm_error_class(400, null) === 'permanent');
+
+/* A rejected cached OAuth token is evicted so the queued retry
+   mints a fresh one instead of replaying the rejected token. */
+$GLOBALS['xg_fcm_token_cache'] = 'stale';
+$GLOBALS['xg_fcm_token_cache_until'] = time() + 3600;
+xg_fcm_invalidate_access_token('some-project');
+check('invalidate clears cached access token',
+    ($GLOBALS['xg_fcm_token_cache'] ?? null) === null
+    && (int)($GLOBALS['xg_fcm_token_cache_until'] ?? -1) === 0);
+
 /* Registration route wires targetKind through and echoes it
    (client diagnostics + old-server detection depend on it). */
 check('api parses targetKind',
@@ -95,5 +130,13 @@ check('fcm echoes targetKind',
     strpos($fcmSrc, "'targetKind' => \$targetKind") !== false);
 check('recipients select target_kind',
     substr_count($fcmSrc, 'd.target_kind') >= 3);
+
+/* Health detail reports the auth module (22 Dec: an api.php
+   without the auth hook 404'd sign-in while health was green),
+   and the dispatch hook stays wired. */
+check('health detail has auth flag',
+    strpos($apiSrc, "'auth' => function_exists('xg_auth2_handle')") !== false);
+check('auth dispatch hook wired',
+    strpos($apiSrc, 'xg_auth2_handle($method, $parts)') !== false);
 
 exit($fail === 0 ? 0 : 1);
