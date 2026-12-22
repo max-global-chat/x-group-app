@@ -189,11 +189,15 @@ abstract final class FriendlyAuthErrors {
         'This account is scheduled for deletion. Sign in within 7 days to cancel.',
       'session_expired' => 'Your session expired. Please sign in again.',
       'csrf_failed' => 'Please refresh and try again.',
+      'not_found' || 'unknown_endpoint' =>
+        'Sign-in is temporarily unavailable. Please try again in a few minutes.',
       'username_cooldown' =>
         'You changed your username recently. You can change again after the 14-day cooldown.',
       'bad_photo' => 'That photo could not be used. Pick a square JPG or WebP.',
       _ =>
-        (serverMessage != null && serverMessage.isNotEmpty)
+        (serverMessage != null &&
+                serverMessage.isNotEmpty &&
+                !serverMessage.toLowerCase().contains('unknown endpoint'))
             ? serverMessage
             : 'Something went wrong. Please try again.',
     };

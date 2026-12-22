@@ -66,6 +66,11 @@ if (is_file(__DIR__ . '/fcm.php')) require_once __DIR__ . '/fcm.php';
    BEFORE this file (server/tools-server-api/README.md). */
 if (is_file(__DIR__ . '/hardening.php')) require_once __DIR__ . '/hardening.php';
 if (is_file(__DIR__ . '/device_first.php')) require_once __DIR__ . '/device_first.php';
+/* Auth phase 2 (Google/email, /auth/v2/*): MUST stay wired —
+   the 22 Dec 2026 FCM deploy overwrote api.php without this
+   hook and every sign-in returned 404 unknown endpoint.
+   Guarded so a partial upload degrades, never fatals. */
+if (is_file(__DIR__ . '/auth.php')) require_once __DIR__ . '/auth.php';
 
 /* Unique-username constants (contract below, by the directory):
    a released/changed-away name is held 7 days, a claim/change/
@@ -2096,6 +2101,9 @@ if ($method === 'POST' && $seg(0) === 'cron' && $seg(1) === 'run') {
        and cronLastRunAgeSec on /push/status. A locked/skipped
        run writes nothing: the lock holder's heartbeat stands. */
     xg_cron_heartbeat_write($pdo);
+    if (function_exists('xg_auth2_cron')) {
+        try { xg_auth2_cron(); } catch (Throwable $e) { /* best-effort */ }
+    }
     $cronStartedAt = time();
     /* Prune burst-coalescing clocks (xg_meta 'ps:*', written by
        immediate fanout) older than a day. */
@@ -3910,6 +3918,9 @@ if (is_file(__DIR__ . '/routes-phase4.php')) {
     include __DIR__ . '/routes-phase4.php';
 }
 if (function_exists('xg_df_route') && xg_df_route($method, $seg)) exit;
+
+/* Auth phase 2 routes (/auth/v2/*, /support/bug-report). */
+if (function_exists('xg_auth2_handle') && xg_auth2_handle($method, $parts)) exit;
 
 /* No route matched. */
 xg_error(404, 'not_found', 'unknown endpoint');

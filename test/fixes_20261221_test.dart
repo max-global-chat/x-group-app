@@ -8,6 +8,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:x_group_app/app/app_state.dart';
 import 'package:x_group_app/data/api_client.dart';
+import 'package:x_group_app/data/auth/auth_models.dart';
 import 'package:x_group_app/data/database.dart';
 import 'package:x_group_app/data/identity_service.dart';
 import 'package:x_group_app/data/models.dart';
@@ -75,11 +76,35 @@ void main() {
     final state = await _state();
     await state.markIdentitySetupDone();
     expect(state.needsIdentitySetup, isFalse);
+    // Legacy flag alone (update artefact) never logs out.
     state.signedOut = true;
+    expect(state.needsIdentitySetup, isFalse);
+    // Explicit Logout tap does return to Welcome.
+    state.signedOutExplicit = true;
     expect(state.needsIdentitySetup, isTrue);
     await state.markIdentitySetupDone();
     expect(state.signedOut, isFalse);
     expect(state.needsIdentitySetup, isFalse);
+  });
+
+  test('unknown endpoint never shown to user', () {
+    final m = FriendlyAuthErrors.message(
+      'not_found',
+      serverMessage: 'unknown endpoint',
+    );
+    expect(m, isNot(contains('unknown endpoint')));
+    expect(m, contains('temporarily unavailable'));
+    expect(
+      FriendlyAuthErrors.message(null, serverMessage: 'unknown endpoint'),
+      isNot(contains('unknown endpoint')),
+    );
+  });
+
+  test('server api keeps auth hook wired', () {
+    final src = File('server/tools-server-api/api.php').readAsStringSync();
+    expect(src, contains("require_once __DIR__ . '/auth.php'"));
+    expect(src, contains('xg_auth2_handle(\$method, \$parts)'));
+    expect(src, contains('xg_auth2_cron()'));
   });
 
   test('permissions gate is after welcome in root', () {

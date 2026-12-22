@@ -386,6 +386,12 @@ class AppState extends ChangeNotifier {
   /// re-login with same Google/email restores the account).
   bool signedOut = false;
 
+  /// Only an explicit Logout tap in this build may send an
+  /// existing user back to Welcome. A legacy signed_out flag
+  /// (pre-marker builds / update artefacts) must never log
+  /// out a signed-in user on update (22 Dec 2026).
+  bool signedOutExplicit = false;
+
   /// Directory publish state: pending|published|pending-server.
   /// Never 'off': listing is mandatory, so the only honest
   /// states are published or not-yet-published.
@@ -405,7 +411,7 @@ class AppState extends ChangeNotifier {
   /// draft is prefilled here until Create/Skip is tapped.
   bool get needsIdentitySetup =>
       ready &&
-      (signedOut ||
+      ((signedOut && signedOutExplicit) ||
           (!identitySetupDone &&
       profile.username == null &&
       accountUsername == null &&
@@ -658,6 +664,13 @@ class AppState extends ChangeNotifier {
         (await db.setting(DiscoverabilityDisclaimer.ackSettingKey)) == '1';
     identitySetupDone = (await db.setting('identity_setup_done')) == '1';
     signedOut = (await db.setting('signed_out')) == '1';
+    signedOutExplicit =
+        (await db.setting('signed_out_explicit')) == '1';
+    if (signedOut && !signedOutExplicit) {
+      // Heal legacy flag: existing identity/session wins.
+      signedOut = false;
+      await db.setSetting('signed_out', null);
+    }
     avatarColorIndex =
         (int.tryParse(await db.setting('avatar_color') ?? '') ?? 0).clamp(0, 5);
     accountEmail = await db.setting('account_email');
@@ -1060,7 +1073,9 @@ class AppState extends ChangeNotifier {
   Future<void> markIdentitySetupDone() async {
     identitySetupDone = true;
     signedOut = false;
+    signedOutExplicit = false;
     await db.setSetting('signed_out', null);
+    await db.setSetting('signed_out_explicit', null);
     await db.setSetting('identity_setup_done', '1');
     await _persistProfileSnapshot();
     notifyListeners();
@@ -4798,7 +4813,9 @@ class AppState extends ChangeNotifier {
     } finally {
       await _clearLocalAccount();
       signedOut = true;
+      signedOutExplicit = true;
       await db.setSetting('signed_out', '1');
+      await db.setSetting('signed_out_explicit', '1');
       notifyListeners();
     }
   }
