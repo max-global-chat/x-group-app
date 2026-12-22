@@ -1024,18 +1024,28 @@ class GroupService {
     final String state;
     if (safetyState == 'banned' || safetyState == 'removed') {
       state = privileged ? 'joined' : safetyState;
-    } else if (!safety.approveJoin || privileged) {
+    } else if (!safety.approveJoin ||
+        privileged ||
+        safetyState == 'approved') {
+      // 'approved' is a safety verdict, not a joinState:
+      // writing it through left approved members neither
+      // 'joined' (participate gates) nor capped (below).
       state = 'joined';
     } else {
-      state = safetyState;
+      state = safetyState; // waiting | declined
     }
     // Strict cap: a newcomer (never joined) hitting a full
     // group stops at 'full'; existing members never lock out.
+    // Approval is NOT an exemption: stateFor reports 'approved'
+    // for every open group and for an approved-but-not-yet-joined
+    // requester, so exempting it let newcomers past 5,000.
+    // A waiting requester in a full group is 'full' too — admins
+    // drop join requests for full groups, so 'waiting' would
+    // wait forever; re-tapping the invite re-checks (joinGroup).
     final resolved =
-        state == 'joined' &&
+        (state == 'joined' || state == 'waiting') &&
             chat.joinState != 'joined' &&
             !privileged &&
-            safetyState != 'approved' &&
             isFullMeta(meta)
         ? 'full'
         : state;
@@ -1070,10 +1080,13 @@ class GroupService {
       return 'joined';
     }
     final state = safety.stateFor(myId, joinedAfterMs: chat.createdAt);
-    if (state == 'approved') {
-      return isFullMeta(meta) && chat.joinState != 'joined' ? 'full' : 'joined';
+    if (state == 'approved' || state == 'waiting') {
+      // Approval never bypasses the strict cap (see
+      // _refreshJoinState); existing members never lock out.
+      if (isFullMeta(meta) && chat.joinState != 'joined') return 'full';
+      return state == 'approved' ? 'joined' : 'waiting';
     }
-    return state; // waiting | declined | removed | banned
+    return state; // declined | removed | banned
   }
 
   // ---- publish / mutate ----
@@ -1885,7 +1898,8 @@ class GroupService {
       if (r.ts < now - 7 * 24 * 60 * 60 * 1000) return false;
       if (sf.stateFor(r.memberId) == 'approved') return false;
       final declinedAt = sf.decisionFor(r.memberId).declinedAt;
-      if (declinedAt > 0 && r.ts <= declinedAt + 24 * 60 * 60 * 1000) {
+      if (declinedAt > 0 &&
+          r.ts <= declinedAt + GroupSafety.declinedRetryAfterMs) {
         return false;
       }
       return true;
@@ -1938,7 +1952,9 @@ class GroupService {
       return false;
     }
     final declinedAt = safety.decisionFor(deviceId).declinedAt;
-    if (declinedAt > 0 && ts <= declinedAt + 24 * 60 * 60 * 1000) return false;
+    if (declinedAt > 0 && ts <= declinedAt + GroupSafety.declinedRetryAfterMs) {
+      return false;
+    }
     final name = GroupMetaProtocol.cleanCtl(decoded['name'], 30).trim();
     final code = decoded['code'];
     final request = JoinRequest(
@@ -2329,7 +2345,12 @@ class GroupService {
     }
     if (chat != null &&
         (chat.joinState == 'removed' ||
-            (safety.stateFor(myId) == 'removed' && !role.isPrivileged))) {
+            // Epoch matters: a removal older than my latest
+            // (re)join attempt no longer blocks sending —
+            // without it a rejoined member could never send.
+            (safety.stateFor(myId, joinedAfterMs: chat.createdAt) ==
+                    'removed' &&
+                !role.isPrivileged))) {
       throw StateError(
         'You were removed from this group. '
         'Rejoin with the invite link.',

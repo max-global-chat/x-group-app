@@ -61,7 +61,10 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
     final existing = await widget.state.db.chat(widget.roomId);
     if (existing != null && !existing.left) {
       _alreadyMember = existing.joinState == 'joined';
-      if (existing.joinState == 'checking') _joinState = 'checking';
+      // Surface every non-member state, not just checking:
+      // full/declined arrivals must see why, with a way to
+      // re-check / re-request instead of a dead Join button.
+      if (!_alreadyMember) _joinState = existing.joinState;
       _name = existing.title;
       _logo = existing.logo;
     }
@@ -121,7 +124,12 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
     }
     // Fail-closed: poll retained meta briefly; if it never
     // arrives we stay in 'checking' with Retry — never auto-join.
+    // Meta already on this phone resolves at once (rejoin
+    // re-checks must not sit through the whole poll).
     var resolved = chat.joinState;
+    if (resolved == 'checking') {
+      resolved = await widget.state.resolveJoinCheck(widget.roomId);
+    }
     for (var i = 0; i < 4 && resolved == 'checking'; i++) {
       await Future<void>.delayed(const Duration(seconds: 2));
       resolved = await widget.state.resolveJoinCheck(widget.roomId);
@@ -193,13 +201,19 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                             'locked until it confirms you (approval '
                             'groups and full groups are checked too).'
                       : _joinState == 'full'
-                      ? 'This group is full (5,000 members).'
+                      ? 'This group is full (5,000 members). '
+                            'Check again later — a seat may open up.'
                       : _joinState == 'declined'
-                      ? 'An admin declined your join request.'
+                      ? 'An admin declined your join request. '
+                            'You can request again; a fresh request '
+                            'is accepted a day after the decline.'
+                      : _joinState == 'waiting'
+                      ? 'Waiting for an admin to approve you.'
                       : _joinState == 'banned'
                       ? 'You were banned from this group.'
                       : _joinState == 'removed'
-                      ? 'You were removed from this group.'
+                      ? 'You were removed from this group. '
+                            'You can rejoin with this invite link.'
                       : _alreadyMember
                       ? 'You are already in this group.'
                       : _notFound
@@ -234,7 +248,7 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                     },
                     child: const Text('Open group'),
                   ),
-                ] else if (_alreadyMember)
+                ] else if (_alreadyMember || _joinState == 'waiting')
                   FilledButton(
                     onPressed: () async {
                       final chat = await widget.state.db.chat(widget.roomId);
@@ -246,10 +260,22 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                   )
                 else
                   FilledButton(
-                    onPressed: _joining || _full || _banned ? null : _join,
+                    // A known-full first join is refused, but a
+                    // full/declined/removed rejoin may always
+                    // re-check: local meta can be stale.
+                    onPressed:
+                        _joining || _banned || (_full && _joinState != 'full')
+                        ? null
+                        : _join,
                     child: Text(
                       _joining
                           ? 'Checking…'
+                          : _joinState == 'full'
+                          ? 'Check again'
+                          : _joinState == 'declined'
+                          ? 'Request again'
+                          : _joinState == 'removed'
+                          ? 'Rejoin'
                           : _notFound
                           ? 'Join anyway'
                           : _approveJoin

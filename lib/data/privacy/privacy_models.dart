@@ -261,6 +261,13 @@ class StatusUpdate {
 
   static const lifetimeMs = 24 * 60 * 60 * 1000;
 
+  /// Hard cap for a video status, enforced by the sender BEFORE
+  /// the picked file is read into RAM and by receivers on the
+  /// hosted download (ciphertext is this + the 16-byte GCM tag):
+  /// a hostile/buggy sender must not OOM every viewer with a
+  /// multi-hundred-MB "status".
+  static const maxVideoBytes = 25 * 1024 * 1024;
+
   Map<String, Object?> toMap() => {
     'id': id,
     'author_pubkey': authorPubkey,

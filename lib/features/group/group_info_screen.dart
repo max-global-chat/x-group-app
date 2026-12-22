@@ -1113,69 +1113,74 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   Future<void> _addMembersSheet(GroupInfoData data) async {
     await showModalBottomSheet<void>(
       context: context,
+      // Six tiles overflow short screens / landscape without
+      // scroll control (RenderFlex overflow, tiles unreachable).
+      isScrollControlled: true,
       builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const ListTile(
-              title: Text('Add members'),
-              subtitle: Text(
-                'Groups have no server roster — people join with '
-                'the invite link or QR code.',
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(
+                title: Text('Add members'),
+                subtitle: Text(
+                  'Groups have no server roster — people join with '
+                  'the invite link or QR code.',
+                ),
               ),
-            ),
-            ListTile(
-              leading: const Icon(Icons.person_add_alt),
-              title: const Text('Invite a person'),
-              subtitle: const Text(
-                'Sends them the invite link in a DM — they tap '
-                'Join Now',
+              ListTile(
+                leading: const Icon(Icons.person_add_alt),
+                title: const Text('Invite a person'),
+                subtitle: const Text(
+                  'Sends them the invite link in a DM — they tap '
+                  'Join Now',
+                ),
+                onTap: () {
+                  Navigator.pop(context);
+                  unawaited(_invitePersonSheet());
+                },
               ),
-              onTap: () {
-                Navigator.pop(context);
-                unawaited(_invitePersonSheet());
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.share),
-              title: const Text('Share invite link'),
-              onTap: () {
-                Navigator.pop(context);
-                unawaited(_shareInvite());
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.link),
-              title: const Text('Copy invite link'),
-              subtitle: Text(_inviteLink),
-              onTap: () async {
-                await Clipboard.setData(ClipboardData(text: _inviteLink));
-                if (context.mounted) Navigator.pop(context);
-                _snack('Invite link copied.');
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.qr_code),
-              title: const Text('Invite QR code'),
-              onTap: () {
-                Navigator.pop(context);
-                _showQr(data);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.search),
-              title: const Text('Find people'),
-              subtitle: const Text('Search by name, @username or code'),
-              onTap: () {
-                Navigator.pop(context);
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => SearchScreen(state: state),
-                  ),
-                );
-              },
-            ),
-          ],
+              ListTile(
+                leading: const Icon(Icons.share),
+                title: const Text('Share invite link'),
+                onTap: () {
+                  Navigator.pop(context);
+                  unawaited(_shareInvite());
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.link),
+                title: const Text('Copy invite link'),
+                subtitle: Text(_inviteLink),
+                onTap: () async {
+                  await Clipboard.setData(ClipboardData(text: _inviteLink));
+                  if (context.mounted) Navigator.pop(context);
+                  _snack('Invite link copied.');
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.qr_code),
+                title: const Text('Invite QR code'),
+                onTap: () {
+                  Navigator.pop(context);
+                  _showQr(data);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.search),
+                title: const Text('Find people'),
+                subtitle: const Text('Search by name, @username or code'),
+                onTap: () {
+                  Navigator.pop(context);
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => SearchScreen(state: state),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1187,140 +1192,22 @@ class _GroupInfoScreenState extends State<GroupInfoScreen>
   /// always their tap, approval groups included.
   Future<void> _invitePersonSheet() async {
     final group = _data?.chat ?? widget.chat;
-    await showModalBottomSheet<void>(
+    final person = await showModalBottomSheet<Person>(
       context: context,
       isScrollControlled: true,
-      builder: (sheetContext) {
-        var query = '';
-        var results = const <Person>[];
-        var searching = false;
-        String? error;
-        Timer? debounce;
-        return StatefulBuilder(
-          builder: (context, setSheetState) => SafeArea(
-            child: Padding(
-              padding: EdgeInsets.only(
-                left: 16,
-                right: 16,
-                top: 16,
-                bottom: MediaQuery.viewInsetsOf(context).bottom + 16,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Text(
-                    'Invite a person',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 4),
-                  const Text(
-                    'They get the invite link in a DM and tap '
-                    'Join Now. Nobody is added silently.',
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    autofocus: true,
-                    decoration: const InputDecoration(
-                      hintText: 'Name, @username or code',
-                      prefixIcon: Icon(Icons.search),
-                      isDense: true,
-                    ),
-                    onChanged: (value) {
-                      query = value;
-                      debounce?.cancel();
-                      if (value.trim().length < 2) {
-                        setSheetState(() {
-                          results = const [];
-                          error = null;
-                          searching = false;
-                        });
-                        return;
-                      }
-                      debounce = Timer(
-                        const Duration(milliseconds: 350),
-                        () async {
-                          setSheetState(() => searching = true);
-                          try {
-                            final found = await state.api.searchPeople(value);
-                            if (query != value) return;
-                            setSheetState(() {
-                              results = found;
-                              error = null;
-                              searching = false;
-                            });
-                          } catch (_) {
-                            if (query != value) return;
-                            setSheetState(() {
-                              error =
-                                  'Search failed. Check your '
-                                  'connection and try again.';
-                              searching = false;
-                            });
-                          }
-                        },
-                      );
-                    },
-                  ),
-                  if (searching) ...[
-                    const SizedBox(height: 12),
-                    const LinearProgressIndicator(),
-                  ],
-                  if (error != null) ...[
-                    const SizedBox(height: 12),
-                    Text(error!),
-                  ],
-                  if (!searching &&
-                      query.trim().length >= 2 &&
-                      results.isEmpty &&
-                      error == null) ...[
-                    const SizedBox(height: 12),
-                    const Text(
-                      'No one found. They may not be findable '
-                      'in people search — share the invite '
-                      'link instead.',
-                    ),
-                  ],
-                  Flexible(
-                    child: ListView(
-                      shrinkWrap: true,
-                      children: [
-                        for (final person in results)
-                          ListTile(
-                            leading: GroupAvatar(
-                              name: person.displayName,
-                              radius: 20,
-                            ),
-                            title: Text(person.displayName),
-                            subtitle: Text(
-                              [
-                                if (person.username != null)
-                                  '@${person.username}',
-                                if (person.code != null) person.code!,
-                              ].join(' · '),
-                            ),
-                            trailing: const Icon(Icons.send),
-                            onTap: () async {
-                              Navigator.pop(sheetContext);
-                              await _guard(
-                                () => state
-                                    .invitePersonToGroup(group, person)
-                                    .then((_) {}),
-                                'Invite sent to '
-                                '${person.displayName} — they '
-                                'tap Join Now to enter.',
-                              );
-                            },
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
+      builder: (_) => _InvitePersonSheet(
+        search: state.api.searchPeople,
+        members: _data?.members ?? const [],
+        myPubkey: state.identity.publicKeyHex,
+        myUsername: state.profile.username ?? state.accountUsername,
+        myCode: state.profile.code,
+      ),
+    );
+    if (person == null || !mounted) return;
+    await _guard(
+      () => state.invitePersonToGroup(group, person).then((_) {}),
+      'Invite sent to ${person.displayName} — they '
+      'tap Join Now to enter.',
     );
   }
 
@@ -3143,5 +3030,217 @@ class _MediaTabState extends State<_MediaTab> {
     } on StateError catch (e) {
       widget.snack(e.message);
     }
+  }
+}
+
+/// People search needs at least 3 characters (after a leading
+/// @) — the API returns nothing below that, so a 2-character
+/// query must say "keep typing", never "No one found".
+bool inviteSearchReady(String query) =>
+    query.trim().replaceFirst(RegExp(r'^@'), '').length >= 3;
+
+/// Invite candidates: never myself, never someone already in
+/// the group (inviting them is a pointless DM, and inviting
+/// myself errored in openDm). Matched on pubkey, @username
+/// or code — member sightings may lack a pubkey.
+List<Person> inviteCandidates(
+  List<Person> found, {
+  required List<GroupMember> members,
+  String? myPubkey,
+  String? myUsername,
+  String? myCode,
+}) {
+  String norm(String? v) => (v ?? '').trim().toLowerCase();
+  final memberPubs = {
+    for (final m in members)
+      if (norm(m.pubkey).isNotEmpty) norm(m.pubkey),
+  };
+  final memberNames = {
+    for (final m in members)
+      if (norm(m.username).isNotEmpty) norm(m.username),
+  };
+  final memberCodes = {
+    for (final m in members)
+      if (norm(m.code).isNotEmpty) norm(m.code),
+  };
+  bool isSelf(Person p) =>
+      (norm(myPubkey).isNotEmpty && norm(p.pubkey) == norm(myPubkey)) ||
+      (norm(myUsername).isNotEmpty && norm(p.username) == norm(myUsername)) ||
+      (norm(myCode).isNotEmpty && norm(p.code) == norm(myCode));
+  bool isMember(Person p) =>
+      memberPubs.contains(norm(p.pubkey)) ||
+      (norm(p.username).isNotEmpty && memberNames.contains(norm(p.username))) ||
+      (norm(p.code).isNotEmpty && memberCodes.contains(norm(p.code)));
+  return [
+    for (final p in found)
+      if (!isSelf(p) && !isMember(p)) p,
+  ];
+}
+
+/// Invite-by-person sheet. A real StatefulWidget (not a
+/// StatefulBuilder closure) so the debounce timer is
+/// cancelled on dispose and no setState lands after the
+/// sheet is gone.
+class _InvitePersonSheet extends StatefulWidget {
+  const _InvitePersonSheet({
+    required this.search,
+    required this.members,
+    this.myPubkey,
+    this.myUsername,
+    this.myCode,
+  });
+  final Future<List<Person>> Function(String query) search;
+  final List<GroupMember> members;
+  final String? myPubkey;
+  final String? myUsername;
+  final String? myCode;
+
+  @override
+  State<_InvitePersonSheet> createState() => _InvitePersonSheetState();
+}
+
+class _InvitePersonSheetState extends State<_InvitePersonSheet> {
+  Timer? _debounce;
+  String _query = '';
+  List<Person> _results = const [];
+  bool _searching = false;
+  bool _searched = false;
+  String? _error;
+
+  /// Monotonic generation: a slow earlier query (or one that
+  /// finishes after dispose) never overwrites newer results.
+  int _generation = 0;
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _generation++;
+    super.dispose();
+  }
+
+  void _onChanged(String value) {
+    _query = value;
+    _debounce?.cancel();
+    final generation = ++_generation;
+    if (!inviteSearchReady(value)) {
+      setState(() {
+        _results = const [];
+        _error = null;
+        _searching = false;
+        _searched = false;
+      });
+      return;
+    }
+    _debounce = Timer(const Duration(milliseconds: 350), () async {
+      if (!mounted || generation != _generation) return;
+      setState(() => _searching = true);
+      try {
+        final found = await widget.search(value);
+        if (!mounted || generation != _generation) return;
+        setState(() {
+          _results = inviteCandidates(
+            found,
+            members: widget.members,
+            myPubkey: widget.myPubkey,
+            myUsername: widget.myUsername,
+            myCode: widget.myCode,
+          );
+          _error = null;
+          _searching = false;
+          _searched = true;
+        });
+      } catch (_) {
+        if (!mounted || generation != _generation) return;
+        setState(() {
+          _error = 'Search failed. Check your connection and try again.';
+          _searching = false;
+          _searched = true;
+        });
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.only(
+          left: 16,
+          right: 16,
+          top: 16,
+          bottom: MediaQuery.viewInsetsOf(context).bottom + 16,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Invite a person',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'They get the invite link in a DM and tap '
+              'Join Now. Nobody is added silently.',
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              autofocus: true,
+              decoration: const InputDecoration(
+                hintText: 'Name, @username or code (3+ characters)',
+                prefixIcon: Icon(Icons.search),
+                isDense: true,
+              ),
+              onChanged: _onChanged,
+            ),
+            if (_searching) ...[
+              const SizedBox(height: 12),
+              const LinearProgressIndicator(),
+            ],
+            if (_error != null) ...[const SizedBox(height: 12), Text(_error!)],
+            if (!_searching &&
+                _query.trim().isNotEmpty &&
+                !inviteSearchReady(_query)) ...[
+              const SizedBox(height: 12),
+              const Text('Type at least 3 characters to search.'),
+            ],
+            if (!_searching &&
+                _searched &&
+                _results.isEmpty &&
+                _error == null) ...[
+              const SizedBox(height: 12),
+              const Text(
+                'No one found. They may not be findable '
+                'in people search, or they are already in '
+                'this group — share the invite link instead.',
+              ),
+            ],
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final person in _results)
+                    ListTile(
+                      leading: GroupAvatar(
+                        name: person.displayName,
+                        radius: 20,
+                      ),
+                      title: Text(person.displayName),
+                      subtitle: Text(
+                        [
+                          if (person.username != null) '@${person.username}',
+                          if (person.code != null) person.code!,
+                        ].join(' · '),
+                      ),
+                      trailing: const Icon(Icons.send),
+                      onTap: () => Navigator.pop(context, person),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

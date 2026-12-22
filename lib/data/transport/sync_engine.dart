@@ -669,10 +669,53 @@ class SyncEngine {
     if (paths.isNotEmpty) onChanged?.call();
   }
 
+  Future<void>? _flushOutboxInFlight;
+  bool _flushOutboxAgain = false;
+
   /// Publish every due outbox row, encrypted v2 (group + DM).
   /// Rows stay held while crypto is not ready — never plaintext.
   /// Saved messages never enter the outbox.
-  Future<void> flushOutbox() async {
+  ///
+  /// Single-flight: send paths, the sync timer, wake replies
+  /// and resume all call this, often concurrently. Without the
+  /// guard two flushes snapshot the same rows and publish the
+  /// same message twice (and double-count backoff on failure).
+  /// A call during a flush joins it and queues one more pass,
+  /// so a message enqueued mid-flush still goes out promptly
+  /// and its caller waits for that pass.
+  Future<void> flushOutbox() {
+    final inFlight = _flushOutboxInFlight;
+    if (inFlight != null) {
+      _flushOutboxAgain = true;
+      return inFlight;
+    }
+    // Completer first: the body may complete synchronously
+    // (nothing due), and the in-flight slot must already hold
+    // this future before it runs — a late-final self-reference
+    // throws in that case and a stale completed future would
+    // swallow every later flush.
+    final completer = Completer<void>();
+    _flushOutboxInFlight = completer.future;
+    () async {
+      try {
+        do {
+          _flushOutboxAgain = false;
+          await _flushOutboxOnce();
+        } while (_flushOutboxAgain);
+        completer.complete();
+      } catch (e, st) {
+        completer.completeError(e, st);
+      } finally {
+        if (identical(_flushOutboxInFlight, completer.future)) {
+          _flushOutboxInFlight = null;
+        }
+        _flushOutboxAgain = false;
+      }
+    }();
+    return completer.future;
+  }
+
+  Future<void> _flushOutboxOnce() async {
     if (await _isSignedOut()) return;
     if (!crypto.isReady) await crypto.init();
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -927,51 +970,61 @@ class SyncEngine {
     var cursor = int.tryParse(await db.setting('sync_cursor:$room') ?? '') ?? 0;
     final alert = notify ?? true;
     var changed = false;
-    final wasDeferring = _deferNotifs;
-    _deferNotifs = true;
-    for (var page = 0; page < 10; page++) {
-      final List<Map<String, dynamic>> events;
-      final int next;
-      try {
-        (events, next) = await api.pullMessages(
-          room: room,
-          since: cursor,
-          limit: lowRam.pullPageSize,
-          pubkey: _pubkey.isEmpty ? null : _pubkey,
-        );
-      } catch (_) {
-        lastPullOk = false;
-        _deferNotifs = wasDeferring;
-        if (!wasDeferring) await _flushPendingNotifs();
-        return changed;
-      }
-      for (final raw in events) {
-        // Per-event isolation: one poison event (hostile
-        // shapes, a decrypt/store throw) must never abort
-        // the page, block the cursor, or starve every later
-        // message in the room behind it on every pull.
+    // Refcounted deferral: syncNow pulls rooms concurrently, so
+    // a plain bool let the first finisher flush (and un-defer)
+    // while other rooms were still filing — per-envelope buzz
+    // for those, then the last finisher restored defer=true
+    // forever and every later alert was silently swallowed.
+    // Only the pull that brings the count back to zero flushes.
+    _deferNotifDepth++;
+    try {
+      for (var page = 0; page < 10; page++) {
+        final List<Map<String, dynamic>> events;
+        final int next;
         try {
-          final inbound = await _ingestEvent(raw, room);
-          if (inbound != null) {
-            changed = await _file(room, inbound, notify: alert) || changed;
-          }
+          (events, next) = await api.pullMessages(
+            room: room,
+            since: cursor,
+            limit: lowRam.pullPageSize,
+            pubkey: _pubkey.isEmpty ? null : _pubkey,
+          );
         } catch (_) {
-          // Skip this event; the cursor still advances past
-          // the page below, so it cannot wedge the room.
+          lastPullOk = false;
+          return changed;
         }
+        for (final raw in events) {
+          // Per-event isolation: one poison event (hostile
+          // shapes, a decrypt/store throw) must never abort
+          // the page, block the cursor, or starve every later
+          // message in the room behind it on every pull.
+          try {
+            final inbound = await _ingestEvent(raw, room);
+            if (inbound != null) {
+              changed = await _file(room, inbound, notify: alert) || changed;
+            }
+          } catch (_) {
+            // Skip this event; the cursor still advances past
+            // the page below, so it cannot wedge the room.
+          }
+        }
+        final advanced = advanceCursor(cursor, next);
+        if (advanced > cursor) {
+          cursor = advanced;
+          await db.setSetting('sync_cursor:$room', '$cursor');
+          unawaited(api.ackMessages(room, cursor));
+        }
+        if (events.length < lowRam.pullPageSize) break;
       }
-      final advanced = advanceCursor(cursor, next);
-      if (advanced > cursor) {
-        cursor = advanced;
-        await db.setSetting('sync_cursor:$room', '$cursor');
-        unawaited(api.ackMessages(room, cursor));
+      lastPullOk = true;
+      return changed;
+    } finally {
+      // Decrement on EVERY exit (success, pull failure, throw):
+      // a stuck depth would suppress all future alerts.
+      if (--_deferNotifDepth <= 0) {
+        _deferNotifDepth = 0;
+        await _flushPendingNotifs();
       }
-      if (events.length < lowRam.pullPageSize) break;
     }
-    lastPullOk = true;
-    _deferNotifs = wasDeferring;
-    if (!wasDeferring) await _flushPendingNotifs();
-    return changed;
   }
 
   /// Ingest one MQTT inner object on the messages channel.
@@ -1450,19 +1503,60 @@ class SyncEngine {
 
   /// Pull coalescing: during a room pull, alerts defer to one
   /// per room (latest message) instead of buzzing per envelope.
-  bool _deferNotifs = false;
+  /// Refcounted because pulls run concurrently (syncNow's
+  /// batched fan-out, wake vs timer): deferral ends only when
+  /// the LAST in-flight pull finishes.
+  int _deferNotifDepth = 0;
+  bool get _deferNotifs => _deferNotifDepth > 0;
   final Map<String, Future<void> Function()> _pendingNotifs = {};
 
-  Future<void> _flushPendingNotifs() async {
-    if (_signedOut) {
-      _pendingNotifs.clear();
-      return;
+  Future<void>? _notifFlushInFlight;
+  bool _notifFlushAgain = false;
+
+  /// Single-flight flush: a pull finishing while a flush is
+  /// already showing alerts queues one more pass instead of
+  /// racing it (interleaved shows / out-of-order alerts), and
+  /// its caller still waits for that pass.
+  Future<void> _flushPendingNotifs() {
+    final inFlight = _notifFlushInFlight;
+    if (inFlight != null) {
+      _notifFlushAgain = true;
+      return inFlight;
     }
-    final pending = _pendingNotifs.values.toList();
-    _pendingNotifs.clear();
-    for (final show in pending) {
-      await show();
-    }
+    // Completer first (see flushOutbox): with nothing pending
+    // this body completes synchronously.
+    final completer = Completer<void>();
+    _notifFlushInFlight = completer.future;
+    () async {
+      try {
+        do {
+          _notifFlushAgain = false;
+          if (_signedOut) {
+            _pendingNotifs.clear();
+            break;
+          }
+          final pending = _pendingNotifs.values.toList();
+          _pendingNotifs.clear();
+          for (final show in pending) {
+            try {
+              await show();
+            } catch (_) {
+              // One failed alert must not block the rest or
+              // fail the pull that filed the messages.
+            }
+          }
+        } while (_notifFlushAgain);
+        completer.complete();
+      } catch (e, st) {
+        completer.completeError(e, st);
+      } finally {
+        if (identical(_notifFlushInFlight, completer.future)) {
+          _notifFlushInFlight = null;
+        }
+        _notifFlushAgain = false;
+      }
+    }();
+    return completer.future;
   }
 
   /// Lock-screen body for a filed message. Media/poll/voice get
@@ -1474,6 +1568,25 @@ class SyncEngine {
   /// Unknown member count fails OPEN (alert) — a missing meta
   /// must never swallow a real message alert.
   static const largeGroupMembers = 500;
+
+  /// Hard ceiling for a single-blob hosted download (the whole
+  /// ciphertext + plaintext are buffered in RAM). Anything
+  /// larger must arrive chunked, which streams to disk.
+  static const hostedMaxBytes = 25 * 1024 * 1024;
+
+  /// Download cap for a hosted blob given the sender-declared
+  /// size. The declared size is untrusted: a huge declaration
+  /// must not raise the cap (that was a sender-controlled
+  /// multi-GB RAM allocation), and a missing/zero declaration
+  /// must not fall back to an unbounded download either.
+  /// Ciphertext is plaintext + 16-byte GCM tag; 1 MB slack
+  /// covers interop padding on small files.
+  static int hostedDownloadCap(int declaredSize) {
+    const hard = hostedMaxBytes + 16;
+    if (declaredSize <= 0) return hard;
+    final declared = declaredSize + 1024 * 1024;
+    return declared < hard ? declared : hard;
+  }
 
   static bool isMention({
     required String body,
@@ -3241,7 +3354,14 @@ class SyncEngine {
               dataUrl: mediaData,
             );
           } else if (mediaUrl != null) {
-            var bytes = await blossom.download(mediaUrl);
+            // Receiver-side hard cap: the sender's 25 MB limit
+            // is not trusted — a hostile status must not buffer
+            // hundreds of MB on every viewer's phone. Ciphertext
+            // is plaintext + 16-byte GCM tag.
+            var bytes = await blossom.download(
+              mediaUrl,
+              maxBytes: StatusUpdate.maxVideoBytes + 16,
+            );
             if (bytes != null && status.mediaKey != null) {
               bytes = await MediaCrypto.decrypt(
                 bytes,
@@ -3249,6 +3369,9 @@ class SyncEngine {
                 ivB64: status.mediaIv ?? '',
                 hashHex: status.mediaHash,
               );
+            }
+            if (bytes != null && bytes.length > StatusUpdate.maxVideoBytes) {
+              bytes = null; // over-cap plaintext: never saved
             }
             if (bytes != null) {
               saved = await mediaStore.saveBytes(
@@ -3698,13 +3821,15 @@ extension SyncMedia on SyncEngine {
         }
         if (await _galleryAllowed(finalMsg, quarantine: quarantine)) {
           try {
-            await mediaStore.saveReceived(
-              chatId: finalMsg.chatId,
-              messageId: finalMsg.id,
+            // Gallery mirror only — the private copy is already
+            // complete on disk. Never read the whole chunked
+            // file (potentially GBs) into RAM for this, and
+            // never re-save it over itself: files over the
+            // gallery byte-copy ceiling stay private-only.
+            await mediaStore.saveExistingToGallery(
+              file: File(finalMsg.mediaPath!),
               fileName: finalMsg.mediaName ?? 'file',
-              bytes: await File(finalMsg.mediaPath!).readAsBytes(),
               mimeType: finalMsg.mediaType,
-              saveToGallery: true,
             );
           } catch (_) {}
         }
@@ -3724,9 +3849,7 @@ extension SyncMedia on SyncEngine {
       } else if (message.mediaUrl != null) {
         var bytes = await blossom.download(
           message.mediaUrl!,
-          maxBytes: message.mediaSize > 0
-              ? message.mediaSize + 1024 * 1024
-              : 512 * 1024 * 1024,
+          maxBytes: SyncEngine.hostedDownloadCap(message.mediaSize),
         );
         if (bytes != null && message.mediaKey != null) {
           bytes = await MediaCrypto.decrypt(
@@ -3736,7 +3859,12 @@ extension SyncMedia on SyncEngine {
             hashHex: message.mediaHash,
           );
         }
-        plainBytes = bytes;
+        // Declared-size sanity on the plaintext too: over the
+        // hosted ceiling it should have been chunked — refuse
+        // (no save, no ACK) rather than store an unbounded blob.
+        plainBytes = (bytes != null && bytes.length > SyncEngine.hostedMaxBytes)
+            ? null
+            : bytes;
       }
       if (plainBytes != null) {
         final verdict = mediaVerdict(

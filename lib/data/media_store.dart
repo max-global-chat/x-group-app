@@ -121,7 +121,7 @@ class MediaStore {
       bytes: bytes,
     );
     String? galleryUri;
-    if (saveToGallery) {
+    if (saveToGallery && bytes.length <= GallerySaver.maxGalleryBytes) {
       galleryUri = await (gallerySaver ?? GallerySaver()).saveBytes(
         bytes: bytes,
         fileName: fileName,
@@ -130,6 +130,21 @@ class MediaStore {
     }
     return (file: file, galleryUri: galleryUri);
   }
+
+  /// Gallery-mirror a file that is ALREADY in private storage
+  /// (chunked download): no private re-save, and no whole-file
+  /// read for large files — over [GallerySaver.maxGalleryBytes]
+  /// the gallery copy is skipped and the private copy stands.
+  Future<String?> saveExistingToGallery({
+    required File file,
+    required String fileName,
+    String? mimeType,
+    GallerySaver? gallerySaver,
+  }) => (gallerySaver ?? GallerySaver()).saveFile(
+    file,
+    fileName: fileName,
+    mimeType: mimeType,
+  );
 
   /// Bytes per chat folder + total, for the storage dashboard.
   Future<({int totalBytes, Map<String, int> perChat})> usage() async {

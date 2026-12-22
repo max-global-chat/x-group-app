@@ -676,11 +676,21 @@ class GroupSafety {
     return (approvedAt: approvedAt, declinedAt: declinedAt, pub: pub);
   }
 
+  /// How long a decline suppresses a fresh join request.
+  /// Admin phones drop requests inside this window
+  /// (ingestJoinRequest / pendingRequests use the same value).
+  static const declinedRetryAfterMs = 24 * 60 * 60 * 1000;
+
   /// approved | waiting | declined | removed | banned for [id].
   /// Ban outranks everything and survives approveJoin being off;
   /// removal blocks until the member rejoins after [removedAt]
   /// (caller passes rejoin time via [stateFor]'s joinedAfterMs —
   /// a removal older than their latest join no longer applies).
+  /// A decline likewise only blocks the attempt it answered:
+  /// a fresh attempt (joinedAfterMs) after the retry window is
+  /// 'waiting' again, so a declined person can re-request
+  /// instead of being stuck declined forever. Without a fresh
+  /// attempt timestamp the decline still stands.
   String stateFor(String id, {int joinedAfterMs = 0}) {
     if (bannedAt(id) > 0) return 'banned';
     final removed = removedAt(id);
@@ -688,7 +698,11 @@ class GroupSafety {
     if (!approveJoin) return 'approved';
     final d = decisionFor(id);
     if (d.approvedAt > 0 && d.approvedAt >= d.declinedAt) return 'approved';
-    if (d.declinedAt > d.approvedAt) return 'declined';
+    if (d.declinedAt > d.approvedAt) {
+      return joinedAfterMs > d.declinedAt + declinedRetryAfterMs
+          ? 'waiting'
+          : 'declined';
+    }
     // Grandfather by epoch: already a member before approval
     // was switched on (joinedAfterMs = first-seen / chat-created
     // time before approveSince), or explicitly grandfathered.

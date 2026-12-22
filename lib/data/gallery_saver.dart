@@ -20,6 +20,13 @@ class GallerySaver {
 
   static const albumName = 'X Group';
 
+  /// The gallery channel takes a whole-file byte copy (Dart RAM
+  /// + platform-channel copy + native copy), so it is only for
+  /// files up to this size. Larger media (chunked downloads)
+  /// stays in private app storage only — never read a whole
+  /// large file into RAM just to mirror it into the gallery.
+  static const maxGalleryBytes = 25 * 1024 * 1024;
+
   static String mimeFor(String fileName, String? mimeType) {
     if (mimeType != null && mimeType.contains('/')) return mimeType;
     final ext = fileName.toLowerCase().split('.').last;
@@ -51,6 +58,9 @@ class GallerySaver {
   }) async {
     final kind = mediaKindOf(mimeType: mimeType, fileName: fileName);
     if (!galleryEligible(kind)) return null;
+    // Byte-copy ceiling (see maxGalleryBytes): refuse rather
+    // than push an unbounded copy across the channel.
+    if (bytes.length > maxGalleryBytes) return null;
     try {
       return await _channel.invokeMethod<String>('saveToGallery', {
         'bytes': Uint8List.fromList(bytes),
@@ -66,8 +76,27 @@ class GallerySaver {
     }
   }
 
-  Future<String?> saveFile(File file, {String? mimeType}) async {
-    final name = file.uri.pathSegments.last;
+  /// Gallery-copy an already-stored file. Size is checked from
+  /// the filesystem BEFORE any read: a file over
+  /// [maxGalleryBytes] is skipped without touching its bytes
+  /// (chunked downloads can be gigabytes; the private copy is
+  /// already complete and stays the chat's copy).
+  Future<String?> saveFile(
+    File file, {
+    String? mimeType,
+    String? fileName,
+  }) async {
+    final name = fileName ?? file.uri.pathSegments.last;
+    if (!galleryEligible(mediaKindOf(mimeType: mimeType, fileName: name))) {
+      return null;
+    }
+    final int size;
+    try {
+      size = await file.length();
+    } catch (_) {
+      return null;
+    }
+    if (size > maxGalleryBytes) return null;
     return saveBytes(
       bytes: await file.readAsBytes(),
       fileName: name,

@@ -14,6 +14,13 @@ import 'nostr_event.dart';
 class BlossomClient {
   BlossomClient({http.Client? client}) : _client = client ?? http.Client();
   final http.Client _client;
+
+  /// Default download ceiling when a caller passes no cap: the
+  /// whole body is buffered in RAM, so an uncapped default is
+  /// an OOM waiting for a hostile URL. 25 MB plaintext + the
+  /// 16-byte AES-GCM tag; large files must ride chunked
+  /// downloads (per-chunk caps), never one giant blob.
+  static const defaultMaxDownloadBytes = 25 * 1024 * 1024 + 16;
   static const servers = [
     'https://blossom.primal.net',
     'https://blossom.band',
@@ -84,7 +91,7 @@ class BlossomClient {
   Future<List<int>?> download(
     String url, {
     String? expectedSha256Hex,
-    int maxBytes = 512 * 1024 * 1024,
+    int maxBytes = defaultMaxDownloadBytes,
   }) async {
     var current = url;
     for (var hop = 0; hop <= 3; hop++) {

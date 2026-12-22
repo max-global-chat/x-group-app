@@ -258,9 +258,9 @@ class StatusScreen extends StatelessWidget {
           source: ImageSource.gallery,
         );
         if (picked == null) return;
-        mediaBytes = await picked.readAsBytes();
-        mediaPath = picked.path;
-        if (mediaBytes.length > 25 * 1024 * 1024) {
+        // Cap BEFORE reading: a multi-GB pick must never be
+        // loaded into RAM just to be rejected for size.
+        if (await picked.length() > StatusUpdate.maxVideoBytes) {
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
@@ -270,6 +270,8 @@ class StatusScreen extends StatelessWidget {
           }
           return;
         }
+        mediaBytes = await picked.readAsBytes();
+        mediaPath = picked.path;
       }
     }
     if (!context.mounted) return;

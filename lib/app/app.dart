@@ -206,7 +206,7 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
   /// Deep link wins over last-chat restore, but only after
   /// permissions, first-open ID setup and app unlock.
   Future<void> _maybeHandlePending() async {
-    if (!_gatesClear || _handlingLink) return;
+    if (!_gatesClear || _handlingLink || !mounted) return;
     final link = _pendingLink;
     if (link == null) {
       await _restoreLastChat();
@@ -214,6 +214,11 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
     }
     _pendingLink = null;
     _handlingLink = true;
+    // The link wins: last-chat/notification restore must not
+    // also fire on a later state change and stack a second
+    // chat over the invite.
+    _restored = true;
+    widget.state.notifications.takeLaunchChatId();
     try {
       await openDeepLink(context, widget.state, link);
     } finally {
@@ -221,9 +226,23 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
     }
   }
 
+  bool _pendingCheckScheduled = false;
+
+  /// Re-check pending work after the current frame. State
+  /// notifications can arrive mid-build; navigation must not.
+  void _schedulePendingCheck() {
+    if (_pendingCheckScheduled) return;
+    _pendingCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pendingCheckScheduled = false;
+      if (mounted) unawaited(_maybeHandlePending());
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
   bool _wasLocked = false;
   void _onStateForLock() {
-    if (widget.state.signedOut && _setupDone) {
+    if (widget.state.signedOut && (_setupDone || _restored)) {
       _setupDone = false;
       _restored = false;
       if (mounted) setState(() {});
@@ -234,6 +253,16 @@ class _RootState extends State<_Root> with WidgetsBindingObserver {
       unawaited(_maybeHandlePending());
     }
     _wasLocked = locked;
+    // Cold start: bootstrap (state.ready) usually flips AFTER
+    // the initState future already queued the invite link /
+    // checked restore and found the gates shut. Nothing
+    // retried then, so the invite and last chat were dropped.
+    // Any state change that leaves the gates clear with work
+    // pending retries it (ready flip, sign-in, disclaimer
+    // ack, unlock…). _restored/_pendingLink make it one-shot.
+    if (_gatesClear && (_pendingLink != null || !_restored)) {
+      _schedulePendingCheck();
+    }
   }
 
   @override

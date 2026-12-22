@@ -1611,7 +1611,21 @@ class AppState extends ChangeNotifier {
       throw ArgumentError('That invite link is not valid.');
     }
     final existing = await db.chat(roomId);
-    if (existing != null && !existing.left) return existing;
+    // Already in (or a request/check is in flight): nothing to
+    // redo. Terminal non-member states (full/declined/removed/
+    // banned) must NOT return as-is — that left people stuck
+    // forever when a seat opened, the decline retry window
+    // passed, or an admin unbanned them. They fall through to
+    // a fresh 'checking' attempt below.
+    // 'approved' is a legacy joinState written by an old
+    // _refreshJoinState bug; re-checking settles it to
+    // joined/full instead of leaving it unrecognised.
+    const rejoinStates = {'full', 'declined', 'removed', 'banned', 'approved'};
+    final rejoining =
+        existing != null &&
+        !existing.left &&
+        rejoinStates.contains(existing.joinState);
+    if (existing != null && !existing.left && !rejoining) return existing;
     // Strict cap + ban, when this phone already knows the meta
     // (rejoin / previously seen). Unknown groups resolve via
     // retained meta after joining ('full'/'banned' states).
@@ -1622,20 +1636,20 @@ class AppState extends ChangeNotifier {
         throw StateError('You were banned from this group.');
       }
       final alreadyMember = existing != null && existing.joinState == 'joined';
-      if (!GroupRoles.canJoin(
-        memberCount: groups.memberCountOf(knownMeta),
-        alreadyMember: alreadyMember,
-      )) {
+      // A rejoin re-check enters 'checking' even when the local
+      // meta still says full: that meta may be stale (a seat
+      // may have opened), and resolveJoinCheck/sync settle it
+      // fail-closed to 'full' again if it really is full.
+      // First joins / rejoins after leaving keep the refusal.
+      if (!rejoining &&
+          !GroupRoles.canJoin(
+            memberCount: groups.memberCountOf(knownMeta),
+            alreadyMember: alreadyMember,
+          )) {
         throw StateError(
           'This group is full '
           '(${GroupRoles.maxMembers} members).',
         );
-      }
-      // Rejoining after removal clears the local removed state;
-      // the signed removal still blocks messages sent before
-      // this rejoin on other phones until approval/meta update.
-      if (safety.stateFor(identity.deviceId ?? '') == 'removed') {
-        // fall through: joinState checking resolves from meta
       }
     }
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -1651,7 +1665,11 @@ class AppState extends ChangeNotifier {
                   lastAt: now,
                   createdAt: now,
                 ))
-            .copyWith(left: false, joinState: 'checking');
+            // createdAt is the (re)join-attempt epoch the safety
+            // resolver compares removal/decline/grandfather
+            // timestamps against. A rejoin that kept the old
+            // epoch stayed 'removed'/'declined' forever.
+            .copyWith(left: false, joinState: 'checking', createdAt: now);
     await db.upsertChat(chat);
     await db.addMemberChange(
       MemberChange(
@@ -1692,6 +1710,12 @@ class AppState extends ChangeNotifier {
     }
     if (resolved == 'joined') {
       unawaited(sync?.syncNow() ?? Future.value());
+    }
+    if (resolved == 'waiting') {
+      // Meta was already local (no applyMeta to trigger the
+      // publish): admins only see a request we actually send.
+      // Throttled inside publishJoinRequest.
+      unawaited(groups.publishJoinRequest(roomId));
     }
     return resolved;
   }
@@ -1900,10 +1924,42 @@ class AppState extends ChangeNotifier {
     if (group.kind != ChatKind.group) {
       throw ArgumentError('Pick a group to invite to.');
     }
+    // Fresh state, not the caller's snapshot: the group may
+    // have filled up, or I may have left/been removed, while
+    // the invite sheet was open. Inviting into a full group
+    // sends a link that cannot admit anyone; inviting after
+    // leaving hands out a group I am no longer in.
+    final fresh = await db.chat(group.id);
+    if (fresh == null) {
+      throw StateError('Group not found on this phone.');
+    }
+    if (fresh.left) {
+      throw StateError('You left this group. Rejoin before inviting people.');
+    }
+    if (fresh.joinState != 'joined') {
+      throw StateError(switch (fresh.joinState) {
+        'full' => 'This group is full (${GroupRoles.maxMembers} members).',
+        'waiting' || 'checking' =>
+          'You are not in this group yet. Invites open once you are in.',
+        'declined' => 'Your request to join was declined.',
+        'removed' => 'You were removed from this group.',
+        'banned' => 'You were banned from this group.',
+        _ => 'You cannot invite people to this group right now.',
+      });
+    }
+    final meta = await db.groupMetaJson(group.id);
+    if (meta != null &&
+        groups.isFullMeta(meta, (await groups.members(group.id)).length)) {
+      throw StateError(
+        'This group is full (${GroupRoles.maxMembers} members) — '
+        'the invite link will not admit anyone new until '
+        'someone leaves.',
+      );
+    }
     final dm = await openDm(person);
     await sendText(
       dm,
-      'Join the ${group.title} group on X Group\n'
+      'Join the ${fresh.title} group on X Group\n'
       '${GroupMetaProtocol.inviteLink(group.id)}',
     );
     return dm;
@@ -2987,7 +3043,7 @@ class AppState extends ChangeNotifier {
       if (mediaBytes == null || mediaBytes.isEmpty) {
         throw ArgumentError('Pick a video first.');
       }
-      if (mediaBytes.length > 25 * 1024 * 1024) {
+      if (mediaBytes.length > StatusUpdate.maxVideoBytes) {
         throw ArgumentError('Video status is limited to 25 MB.');
       }
       enc = await MediaCrypto.encrypt(mediaBytes);

@@ -2798,19 +2798,45 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 ],
               )
-            else if (_chat.joinState == 'full')
-              MaterialBanner(
-                content: Text(strings.fullBanner),
-                actions: const [SizedBox.shrink()],
-              )
-            else if (_chat.joinState == 'waiting' ||
+            else if (_chat.joinState == 'full' ||
                 _chat.joinState == 'declined' ||
-                _chat.joinState == 'removed' ||
-                _chat.joinState == 'banned')
+                _chat.joinState == 'removed')
+              // Not terminal: a seat may have opened, the
+              // decline retry window may have passed, or a
+              // removed member may rejoin via the invite.
               MaterialBanner(
                 content: Text(switch (_chat.joinState) {
                   'declined' => strings.declinedBanner,
                   'removed' => strings.removedBanner,
+                  _ => strings.fullBanner,
+                }),
+                actions: [
+                  TextButton(
+                    onPressed: () async {
+                      try {
+                        await widget.state.joinGroup(_chat.id);
+                        await widget.state.resolveJoinCheck(_chat.id);
+                      } on StateError catch (e) {
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(
+                            context,
+                          ).showSnackBar(SnackBar(content: Text(e.message)));
+                        }
+                      }
+                      await _load();
+                    },
+                    child: Text(switch (_chat.joinState) {
+                      'declined' => 'Request again',
+                      'removed' => 'Rejoin',
+                      _ => 'Check again',
+                    }),
+                  ),
+                ],
+              )
+            else if (_chat.joinState == 'waiting' ||
+                _chat.joinState == 'banned')
+              MaterialBanner(
+                content: Text(switch (_chat.joinState) {
                   'banned' => strings.bannedBanner,
                   _ => strings.waitingBanner,
                 }),
