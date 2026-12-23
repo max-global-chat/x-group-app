@@ -881,8 +881,12 @@ class SyncEngine {
       room: message.chatId,
       object: object,
     );
-    final legs = <Future<bool>>[];
-    legs.add(() async {
+    // Server leg is REQUIRED for 'sent': it stores the envelope
+    // and fires the FCM wake. First-ack-wins (MQTT/Nostr) could
+    // complete the outbox before the server leg landed, so a
+    // closed phone was never woken (23 Dec). Other legs are
+    // supplementary and keep running in background.
+    final serverLeg = () async {
       try {
         final event = signed;
         await api.publishMessage(
@@ -912,7 +916,8 @@ class SyncEngine {
       } catch (_) {
         return false;
       }
-    }());
+    }();
+    final legs = <Future<bool>>[serverLeg];
     final transport = mqtt;
     if (transport != null) {
       legs.add(transport.publish(message.chatId, object));
@@ -922,22 +927,11 @@ class SyncEngine {
       // Same signed event the server leg stores.
       legs.add(relay.publishEvent(signed));
     }
-    // First true wins; both legs keep running in background so the
-    // durable server copy lands even if MQTT acked first.
-    final completer = Completer<bool>();
-    var remaining = legs.length;
-    for (final leg in legs) {
-      unawaited(
-        leg.then((ok) {
-          if (ok && !completer.isCompleted) completer.complete(true);
-          if (--remaining == 0 && !completer.isCompleted) {
-            completer.complete(false);
-          }
-        }),
-      );
+    for (final leg in legs.skip(1)) {
+      unawaited(leg.catchError((_) => false));
     }
-    return completer.future.timeout(
-      const Duration(seconds: 12),
+    return serverLeg.timeout(
+      const Duration(seconds: 20),
       onTimeout: () => false,
     );
   }
@@ -1669,7 +1663,7 @@ class SyncEngine {
   }
 
   static String notificationBody(Message m, {bool viewOnce = false}) {
-    if (m.locked) return Message.pendingBody;
+    if (m.locked) return 'New message';
     if (viewOnce) {
       return m.isImage ? '📷 View-once photo' : '🎬 View-once video';
     }
@@ -1918,7 +1912,7 @@ class SyncEngine {
     final extra = c is SignalCrypto
         ? c.diagnostics
         : 'crypto: ready=${c.isReady}';
-    return 'Receiving messages: $lastLockedCount'
+    return 'Decrypting in background: $lastLockedCount'
         '${lastKeyDistStatus != null ? ', last keydist: $lastKeyDistStatus' : ''}\n'
         '$extra';
   }

@@ -26,7 +26,7 @@ class AppDatabase {
   /// locked content (captions and filenames included).
   static String safeSnippet(Message m) {
     if (m.deleted) return 'This message was deleted';
-    if (m.locked) return Message.pendingBody;
+    if (m.locked) return ''; // invisible until readable
     if (m.viewOnce) return m.isImage ? 'View-once photo' : 'View-once video';
     if (m.expiresAt != null) return 'Disappearing message';
     return m.body;
@@ -309,7 +309,7 @@ class AppDatabase {
     final now = DateTime.now().millisecondsSinceEpoch;
     final capped = limit.clamp(1, 500);
     final where = StringBuffer(
-      'chat_id = ? AND (expires_at IS NULL OR expires_at > ?)',
+      'chat_id = ? AND locked = 0 AND (expires_at IS NULL OR expires_at > ?)',
     );
     final args = <Object?>[chatId, now];
     if (beforeCreatedAt != null && beforeId != null) {
@@ -380,7 +380,9 @@ class AppDatabase {
         (byChat[m.chatId] ??= []).add(m);
       }
       for (final entry in byChat.entries) {
-        final newest = entry.value.reduce(
+        final readable = entry.value.where((m) => !m.locked).toList();
+        if (readable.isEmpty) continue; // invisible until readable
+        final newest = readable.reduce(
           (a, b) => a.createdAt >= b.createdAt ? a : b,
         );
         await txn.rawUpdate(
@@ -518,7 +520,7 @@ class AppDatabase {
       for (final chatId in chatIds) {
         final latest = await txn.query(
           'messages',
-          where: 'chat_id = ?',
+          where: 'chat_id = ? AND locked = 0',
           whereArgs: [chatId],
           orderBy: 'created_at DESC, id DESC',
           limit: 1,
@@ -583,7 +585,7 @@ class AppDatabase {
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
       inserted = rowId != 0;
-      if (!inserted) return;
+      if (!inserted || message.locked) return; // invisible until readable
       await txn.rawUpdate(
         'UPDATE chats SET '
         'last_message = CASE WHEN ? >= last_at THEN ? ELSE last_message END, '
@@ -2124,8 +2126,8 @@ extension AppDatabaseE2ee on AppDatabase {
         whereArgs: [message.id],
       );
       await txn.rawUpdate(
-        'UPDATE chats SET last_message = ? WHERE id = ? AND last_at <= ?',
-        [AppDatabase.safeSnippet(message), message.chatId, message.createdAt],
+        'UPDATE chats SET last_message = ?, last_at = MAX(last_at, ?) WHERE id = ?',
+        [AppDatabase.safeSnippet(message), message.createdAt, message.chatId],
       );
       if (countUnread) {
         await txn.rawUpdate(
@@ -2153,7 +2155,7 @@ extension AppDatabaseE2ee on AppDatabase {
       );
       final latest = await txn.query(
         'messages',
-        where: 'chat_id = ?',
+        where: 'chat_id = ? AND locked = 0',
         whereArgs: [existing.chatId],
         orderBy: 'created_at DESC, id DESC',
         limit: 1,

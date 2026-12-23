@@ -134,7 +134,7 @@ class Chat {
     // Legacy pending-decrypt previews must never resurface:
     // an undecryptable row reads as still arriving, everywhere.
     lastMessage: switch ((m['last_message'] as String?) ?? '') {
-      '🔒 Locked message' || 'Locked message' => Message.pendingBody,
+      '🔒 Locked message' || 'Locked message' || 'Receiving message…' => '',
       final v => v,
     },
     lastAt: (m['last_at'] as int?) ?? 0,
@@ -218,7 +218,7 @@ class Message {
   /// not arrived yet. This is the ONLY wording any surface
   /// (chat, home preview, search, notification) may show for a
   /// pending-decrypt row while it auto-heals in the background.
-  static const pendingBody = 'Receiving message…';
+  static const pendingBody = ''; // invisible until readable (23 Dec)
 
   const Message({
     required this.id,

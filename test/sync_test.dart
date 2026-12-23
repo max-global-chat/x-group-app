@@ -358,13 +358,13 @@ void main() {
       client: server.client,
     ).publishMessage(room: room, event: event.toJson());
     await engine.pullRoom(room);
-    final received = await db.messages(room);
-    expect(received.single.locked, isTrue);
-    expect(received.single.body, 'Receiving message…');
-    expect((await db.chat(room))!.lastMessage, 'Receiving message…');
+    // Invisible until readable: not in chat, no preview.
+    expect(await db.messages(room), isEmpty);
+    expect((await db.lockedMessages(chatId: room)).single.locked, isTrue);
+    expect((await db.chat(room))!.lastMessage, '');
     // Pending rows never count unread/badge until readable.
     expect(await db.totalUnread(), 0);
-    expect(notif.shown.single.$3, 'Receiving message…');
+    expect(notif.shown.single.$3, 'New message');
     expect(identity.publicKeyHex, isNot(senderPub));
     await db.close();
   });

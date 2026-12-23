@@ -147,7 +147,7 @@ void main() {
     expect(SyncEngine.notificationBody(m()), '📷 Photo');
     expect(
       SyncEngine.notificationBody(m(body: 'hi', locked: true)),
-      'Receiving message…',
+      'New message',
     );
     expect(
       SyncEngine.notificationBody(m(body: 'secret', expiresAt: 999)),

@@ -270,13 +270,14 @@ void main() {
       'ts': DateTime.now().millisecondsSinceEpoch,
       'push': 1,
     });
-    final pending = (await db.messages(room)).single;
+    expect(await db.messages(room), isEmpty); // invisible until readable
+    final pending = (await db.lockedMessages(chatId: room)).single;
     expect(pending.locked, isTrue);
     expect(pending.body, Message.pendingBody);
     expect((await db.chat(room))!.lastMessage, Message.pendingBody);
     expect((await db.chat(room))!.unread, 0);
     expect(await db.totalUnread(), 0, reason: 'badge counts readable only');
-    expect(notif.shown.single.$3, Message.pendingBody);
+    expect(notif.shown.single.$3, 'New message');
     expect(notif.shown.single.$4, 0, reason: 'notification badge excludes it');
     // Search never surfaces pending rows.
     expect(await db.searchMessages('Receiving'), isEmpty);
@@ -330,11 +331,11 @@ void main() {
       'locked': 1,
       'envelope_skm': 'AAAA',
     });
-    expect((await db.messages(room)).single.body, Message.pendingBody);
-    expect((await db.chat(room))!.lastMessage, Message.pendingBody);
+    expect(await db.messages(room), isEmpty);
+    expect((await db.chat(room))!.lastMessage, '');
     expect(
-      AppDatabase.safeSnippet((await db.messages(room)).single),
-      Message.pendingBody,
+      AppDatabase.safeSnippet((await db.lockedMessages(chatId: room)).single),
+      '',
     );
     await engine.dispose();
     await db.close();
@@ -454,7 +455,8 @@ void main() {
       expect(engine.healAttemptsFor(room), 0);
       final bodies = (await db.messages(room)).map((m) => m.body).toList();
       expect(bodies, contains('older readable'));
-      expect(bodies.where((b) => b == Message.pendingBody), hasLength(2));
+      expect(bodies, ['older readable']);
+      expect(await db.lockedCount(chatId: room), 2);
       expect(bodies.join(), isNot(contains('Locked')));
       await engine.dispose();
       await db.close();
@@ -598,7 +600,8 @@ void main() {
         'ts': now,
         'push': 1,
       });
-      expect((await db.messages(oldRoom)).single.locked, isTrue);
+      expect(await db.messages(oldRoom), isEmpty);
+      expect(await db.lockedCount(chatId: oldRoom), 1);
       // Sender re-encrypts / re-sends readable copy, same id.
       await engine.ingestObject(newRoom, {
         'v': 1,
@@ -743,14 +746,9 @@ void main() {
       // if key exchange raced ahead; either way it must end
       // readable with no manual retry and unread counted once.
       var received = await dbB.messages(room);
-      for (
-        var i = 0;
-        i < 100 && (received.isEmpty || received.single.locked);
-        i++
-      ) {
+      for (var i = 0; i < 100 && received.isEmpty; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 100));
-        if (received.isNotEmpty && received.single.locked) {
-          expect(received.single.body, Message.pendingBody);
+        if (await dbB.lockedCount(chatId: room) > 0) {
           expect(await dbB.totalUnread(), 0);
           await engineB.healRoom(room);
         }
@@ -840,16 +838,14 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 100));
         received = await dbB.messages(room);
       }
-      expect(received, hasLength(2));
+      expect(received, hasLength(1)); // invisible until readable
       expect(received.first.body, 'older readable');
-      expect(received.last.locked, isTrue);
-      expect(received.last.body, Message.pendingBody);
-      expect(received.last.body, isNot(contains('Locked')));
+      expect(await dbB.lockedCount(chatId: room), 1);
 
       // Leg restored: heal asks by name, sender answers, the
       // same row unlocks in place with no manual retry.
       bus.dropChannels.remove('keydist');
-      for (var i = 0; i < 100 && received.last.locked; i++) {
+      for (var i = 0; i < 100 && received.length < 2; i++) {
         await engineB.healRoom(room);
         await Future<void>.delayed(const Duration(milliseconds: 100));
         received = await dbB.messages(room);

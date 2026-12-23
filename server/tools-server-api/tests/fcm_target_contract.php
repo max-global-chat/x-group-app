@@ -49,11 +49,12 @@ $p = xg_fcm_wake_payload(array(
 check('fid row sends message.fid',
     ($p['message']['fid'] ?? null) === $fid
     && !isset($p['message']['token']));
-check('fid payload is data-only wake',
+check('fid payload generic notification + wake data',
     $p['message']['data']['kind'] === 'wake'
     && $p['message']['data']['room'] === 'gc-abcdefghij'
     && $p['message']['data']['mid'] === 'm1'
-    && !isset($p['message']['notification']));
+    && $p['message']['notification']['body'] === 'New message'
+    && $p['message']['android']['notification']['channel_id'] === 'messages_v2');
 
 $p = xg_fcm_wake_payload(array(
     'token' => $token, 'target_kind' => 'token',

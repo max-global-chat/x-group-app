@@ -509,6 +509,18 @@ function xg_fcm_wake_payload($row) {
     return array(
         'message' => array(
             $kind => $row['token'],
+            /* Generic notification payload = reliability floor:
+               Android displays it even if vivo killed the app
+               process / the Dart isolate never runs (data-only
+               displayed nothing then — 23 Dec no-notification).
+               No content/sender: E2EE preview stays on-device;
+               tap opens the exact chat via data.room and the
+               app pulls+decrypts. Muted rooms are excluded by
+               the recipients query, so this never buzzes muted. */
+            'notification' => array(
+                'title' => 'X Group',
+                'body' => 'New message',
+            ),
             'data' => array(
                 'room' => $row['room'],
                 'kind' => 'wake',
@@ -519,6 +531,11 @@ function xg_fcm_wake_payload($row) {
                 'priority' => 'HIGH',
                 'ttl' => '604800s',
                 'collapse_key' => substr(hash('sha256', $row['room']), 0, 32),
+                'notification' => array(
+                    'channel_id' => 'messages_v2',
+                    'tag' => substr(hash('sha256', $row['room']), 0, 32),
+                    'visibility' => 'PRIVATE',
+                ),
             ),
         ),
     );
