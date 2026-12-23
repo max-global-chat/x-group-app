@@ -83,7 +83,7 @@ void main() {
     );
     await old.close();
 
-    expect(AppDatabase.schemaVersion, 11);
+    expect(AppDatabase.schemaVersion, 12);
     final db = await AppDatabase.open(path: path, singleInstance: false);
     final chats = await db.chats();
     expect(chats.single.title, 'Keep Me');

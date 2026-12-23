@@ -524,6 +524,9 @@ function xg_fcm_wake_payload($row) {
             'data' => array(
                 'room' => $row['room'],
                 'kind' => 'wake',
+                /* Android already displayed the generic floor:
+                   client claims this mid, no second local buzz. */
+                'floor' => '1',
                 'mid' => (string)($row['message_id'] ?? ''),
                 'ts' => (string)time(),
             ),

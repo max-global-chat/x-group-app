@@ -17,13 +17,33 @@ import 'wake_service.dart';
 
 /// One data-only FCM wake: room + message id, never content.
 class WakeEvent {
-  const WakeEvent({this.room, this.messageId});
+  const WakeEvent({
+    this.room,
+    this.messageId,
+    this.opened = false,
+    this.floor = false,
+  });
   final String? room;
   final String? messageId;
-  static WakeEvent fromData(Map<String, dynamic> data) => WakeEvent(
-    room: data['room'] is String ? data['room'] as String : null,
-    messageId: data['mid'] is String ? data['mid'] as String : null,
-  );
+
+  /// True when the user TAPPED the shade notification
+  /// (onMessageOpenedApp / initial message), false for a
+  /// foreground arrival. A tap must open the exact chat —
+  /// merging both into one wake left the chat unread, so
+  /// the same notification kept coming back on app open.
+  final bool opened;
+
+  /// Server sent the generic notification floor (Android
+  /// already displayed it in background): claim the mid so
+  /// the local pull does not buzz a second time.
+  final bool floor;
+  static WakeEvent fromData(Map<String, dynamic> data, {bool opened = false}) =>
+      WakeEvent(
+        room: data['room'] is String ? data['room'] as String : null,
+        messageId: data['mid'] is String ? data['mid'] as String : null,
+        opened: opened,
+        floor: data['floor'] == '1',
+      );
 }
 
 /// Firebase Cloud Messaging — ready for google-services.json.
@@ -67,6 +87,7 @@ Future<void> fcmBackgroundHandler(RemoteMessage message) async {
         ..backgroundActionHandler = notificationActionBackgroundHandler,
       room: wake.room,
       messageId: wake.messageId,
+      floorShown: wake.floor,
     );
   } catch (_) {
     // handlePushWake already falls back to a generic alert;
@@ -164,7 +185,7 @@ class _FirebaseGateway implements MessagingGateway {
             .map((m) => WakeEvent.fromData(m.data))
             .listen(c.add, onError: c.addError);
         b = FirebaseMessaging.onMessageOpenedApp
-            .map((m) => WakeEvent.fromData(m.data))
+            .map((m) => WakeEvent.fromData(m.data, opened: true))
             .listen(c.add, onError: c.addError);
       },
       onCancel: () async {
@@ -178,7 +199,7 @@ class _FirebaseGateway implements MessagingGateway {
   @override
   Future<WakeEvent?> initialWake() async {
     final m = await _m.getInitialMessage();
-    return m == null ? null : WakeEvent.fromData(m.data);
+    return m == null ? null : WakeEvent.fromData(m.data, opened: true);
   }
 }
 
@@ -402,7 +423,7 @@ class FcmPushService implements PushService {
   /// path dedupes messages, this dedupes the pull itself.
   Future<void> _deliverWake(WakeEvent wake) async {
     final mid = wake.messageId;
-    if (mid != null && mid.isNotEmpty) {
+    if (mid != null && mid.isNotEmpty && !wake.opened) {
       if (_seenWakeMids.contains(mid)) return;
       _seenWakeMids.add(mid);
       if (_seenWakeMids.length > 200) _seenWakeMids.clear();

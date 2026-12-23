@@ -128,7 +128,7 @@ class SyncEngine {
   /// summary (flush at 5 messages or 60s quiet). Off = one
   /// notification per message (previous behaviour).
   bool digestNotifications = false;
-  final Map<String, List<String>> _digestLines = {};
+  final Map<String, List<(String, String)>> _digestLines = {};
   final Map<String, String> _digestTitles = {};
   final Map<String, Timer> _digestTimers = {};
 
@@ -144,7 +144,8 @@ class SyncEngine {
         : '${chat.title} · ${message.sender}';
     final body = notificationBody(message, viewOnce: viewOnce);
     if (!digestNotifications) {
-      await notifications.showMessage(
+      await notifications.showMessageOnce(
+        alertId: message.id,
         chatId: room,
         title: title,
         body: body,
@@ -170,9 +171,10 @@ class SyncEngine {
     final line = (showPreview && !viewOnce && message.expiresAt == null)
         ? '${message.sender}: $body'
         : '${message.sender}: New message';
-    (_digestLines[room] ??= []).add(
+    (_digestLines[room] ??= []).add((
+      message.id,
       line.length > 120 ? line.substring(0, 120) : line,
-    );
+    ));
     _digestTitles[room] = chat.kind == ChatKind.dm
         ? message.sender
         : chat.title;
@@ -196,20 +198,22 @@ class SyncEngine {
     final lines = _digestLines.remove(room);
     if (lines == null || lines.isEmpty) return;
     if (lines.length == 1) {
-      await notifications.showMessage(
+      await notifications.showMessageOnce(
+        alertId: lines.single.$1,
         chatId: room,
         title: _digestTitles[room] ?? 'X Group',
-        body: lines.single,
+        body: lines.single.$2,
         showPreview: true,
         badgeCount: await db.totalUnread(),
         actions: false,
       );
       return;
     }
-    await notifications.showDigest(
+    await notifications.showDigestOnce(
+      alertIds: [for (final l in lines) l.$1],
       chatId: room,
       title: _digestTitles[room] ?? 'X Group',
-      lines: lines,
+      lines: [for (final l in lines) l.$2],
       badgeCount: await db.totalUnread(),
       // Digest = summary of several messages: shade Reply /
       // Mark-read would act on the whole burst unseen.
@@ -2137,7 +2141,8 @@ class SyncEngine {
               openChatId?.call() != message.chatId) {
             final unlocked = await db.messageById(message.id);
             if (unlocked != null) {
-              await notifications.showMessage(
+              await notifications.showMessageOnce(
+                alertId: message.id,
                 chatId: message.chatId,
                 title: chat.lockedChat
                     ? 'X Group'
@@ -2492,7 +2497,8 @@ class SyncEngine {
           wakeAlertCount++;
           return;
         }
-        await notifications.showMessage(
+        final shown = await notifications.showMessageOnce(
+          alertId: message.id,
           chatId: room,
           title: generic
               ? 'X Group'
@@ -2517,7 +2523,7 @@ class SyncEngine {
               !inbound.viewOnce &&
               message.expiresAt == null,
         );
-        wakeAlertCount++;
+        if (shown) wakeAlertCount++;
       }
 
       if (_deferNotifs) {
@@ -2862,7 +2868,14 @@ class SyncEngine {
             (target?.mine ?? false) &&
             openChatId?.call() != room) {
           final chat = await db.chat(room);
-          if (chat != null && !await _isMutedNow(chat) && !chat.left) {
+          final reactionAlertId = 'reaction:$targetId:$byId:$ts';
+          final reactionNew =
+              await notifications.claimAlert?.call(reactionAlertId, room) ??
+              true;
+          if (reactionNew &&
+              chat != null &&
+              !await _isMutedNow(chat) &&
+              !chat.left) {
             final who = (_str(e['byName']) ?? 'Someone');
             await notifications.showReactionAlert(
               chatId: room,
@@ -3326,7 +3339,9 @@ class SyncEngine {
         // Status notifications (off by default): one alert per
         // new status (dedupe above), status tone, preview
         // toggle honoured, muted/blocked already filtered.
-        if (p6.statusNotifications) {
+        if (p6.statusNotifications &&
+            (await notifications.claimAlert?.call('status:$statusId', room) ??
+                true)) {
           final chat = await db.chat(room);
           if (chat == null || (!await _isMutedNow(chat) && !chat.left)) {
             await notifications.showStatusAlert(

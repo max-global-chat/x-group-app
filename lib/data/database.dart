@@ -16,7 +16,7 @@ class AppDatabase {
   final Database _db;
 
   /// Schema v10: Phase 1-5 integrated schema (single bump).
-  static const _version = 11;
+  static const _version = 12;
   static int get schemaVersion => _version;
 
   /// Raw handle for the Signal stores (same SQLite file, own tables).
@@ -145,6 +145,16 @@ class AppDatabase {
           'CREATE TABLE IF NOT EXISTS settings'
           '(key TEXT PRIMARY KEY, value TEXT)',
         );
+        await _createNotifiedAlerts(db);
+        // v12 seed: every message already filed before this
+        // update has already had its chance to alert (or was
+        // read silently). Seeding stops the update itself —
+        // and every later app open/pull/resume — from
+        // re-notifying the same old message (23 Dec report).
+        await db.execute(
+          'INSERT OR IGNORE INTO notified_alerts(alert_id, chat_id, at_ms) '
+          'SELECT id, chat_id, created_at FROM messages WHERE mine = 0',
+        );
         for (final sql in signalTables) {
           await db.execute(sql);
         }
@@ -219,6 +229,11 @@ class AppDatabase {
         batch.execute(
           'CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)',
         );
+        batch.execute(
+          'CREATE TABLE notified_alerts('
+          'alert_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, '
+          'at_ms INTEGER NOT NULL DEFAULT 0)',
+        );
         for (final sql in signalTables) {
           batch.execute(sql);
         }
@@ -235,6 +250,68 @@ class AppDatabase {
       },
     );
     return AppDatabase(db);
+  }
+
+  static Future<void> _createNotifiedAlerts(Database db) async {
+    await db.execute(
+      'CREATE TABLE IF NOT EXISTS notified_alerts('
+      'alert_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, '
+      'at_ms INTEGER NOT NULL DEFAULT 0)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_notified_alerts_chat '
+      'ON notified_alerts(chat_id, at_ms)',
+    );
+  }
+
+  /// Atomic persistent claim: true only for the FIRST caller
+  /// (any isolate/process, ever) to alert for [alertId].
+  /// INSERT OR IGNORE on the PK is the lock — concurrent
+  /// pull/wake/resume/restart cannot both win. This is the
+  /// never-re-notify-same-mid guarantee; in-memory seen-sets
+  /// reset on every app open and were the repeat source.
+  Future<bool> claimNotification(String alertId, String chatId) async {
+    if (alertId.isEmpty) return true;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rowId = await _db.insert('notified_alerts', {
+      'alert_id': alertId,
+      'chat_id': chatId,
+      'at_ms': now,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    if (rowId != 0) {
+      // Bounded: 90 days is far beyond any FCM TTL (7d) or
+      // pull replay window.
+      unawaitedPrune(now);
+    }
+    return rowId != 0;
+  }
+
+  void unawaitedPrune(int now) {
+    _db
+        .delete(
+          'notified_alerts',
+          where: 'at_ms > 0 AND at_ms < ?',
+          whereArgs: [now - 90 * 86400000],
+        )
+        .then((_) {}, onError: (_) {});
+  }
+
+  /// Release a claim whose alert never displayed (plugin
+  /// throw), so a later pull may alert once — still never twice.
+  Future<void> releaseNotificationClaim(String alertId) => _db.delete(
+    'notified_alerts',
+    where: 'alert_id = ?',
+    whereArgs: [alertId],
+  );
+
+  Future<bool> hasNotified(String alertId) async {
+    final rows = await _db.query(
+      'notified_alerts',
+      columns: ['alert_id'],
+      where: 'alert_id = ?',
+      whereArgs: [alertId],
+    );
+    return rows.isNotEmpty;
   }
 
   Future<List<Chat>> chats() async {
@@ -617,8 +694,24 @@ class AppDatabase {
     conflictAlgorithm: ConflictAlgorithm.ignore,
   );
 
-  Future<void> markRead(String chatId) =>
-      _db.update('chats', {'unread': 0}, where: 'id = ?', whereArgs: [chatId]);
+  /// Read = never alert again for anything already in this
+  /// chat: claim every filed incoming id in the same
+  /// transaction that clears unread, so a queued wake/pull
+  /// landing after the read cannot re-notify it.
+  Future<void> markRead(String chatId) => _db.transaction((txn) async {
+    await txn.update(
+      'chats',
+      {'unread': 0},
+      where: 'id = ?',
+      whereArgs: [chatId],
+    );
+    await txn.execute(
+      'INSERT OR IGNORE INTO notified_alerts(alert_id, chat_id, at_ms) '
+      'SELECT id, chat_id, created_at FROM messages '
+      'WHERE chat_id = ? AND mine = 0',
+      [chatId],
+    );
+  });
 
   Future<List<Map<String, Object?>>> pendingOutbox({
     int? dueBeforeMs,

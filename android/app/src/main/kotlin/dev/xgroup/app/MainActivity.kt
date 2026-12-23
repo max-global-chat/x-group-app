@@ -1,6 +1,7 @@
 package dev.xgroup.app
 
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.ComponentName
 import android.content.Context
@@ -113,6 +114,29 @@ class MainActivity : FlutterFragmentActivity() {
                 }
             }
         }
+        // Cancel the FCM generic-floor notification by tag:
+        // it has a Firebase-assigned id, so the local
+        // cancel(idForChat) never cleared it and it kept
+        // reappearing after the chat was read.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.xgroup.app/notifications")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "cancelTag") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                try {
+                    val tag = call.argument<String>("tag")
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    if (tag != null) {
+                        for (active in nm.activeNotifications) {
+                            if (active.tag == tag) nm.cancel(tag, active.id)
+                        }
+                    }
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.success(false)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dev.xgroup.app/calendar")
             .setMethodCallHandler { call, result ->
                 if (call.method != "insertEvent") {

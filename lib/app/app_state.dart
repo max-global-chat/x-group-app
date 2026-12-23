@@ -935,6 +935,19 @@ class AppState extends ChangeNotifier {
         onWake: (wake) async {
           if (_explicitlySignedOut) return;
           final room = wake.room;
+          // Shade tap: the FCM floor already alerted for this
+          // mid — claim it so the pull below cannot re-alert,
+          // clear the floor, and open the exact chat (which
+          // marks read + cancels local alert). Without this
+          // the tap landed on Home unread and the same
+          // notification kept returning on every open.
+          if (wake.opened && room != null && Rooms.isValid(room)) {
+            final mid = wake.messageId;
+            if (mid != null && mid.isNotEmpty) {
+              await db.claimNotification(mid, room);
+            }
+            await notifications.cancelFcmFloor(room);
+          }
           var filed = 0;
           if (room != null && Rooms.isValid(room)) {
             filed = await sync?.wakeRoom(room) ?? 0;
@@ -950,6 +963,9 @@ class AppState extends ChangeNotifier {
           );
           lastWakeResult = await db.setting('last_wake_result');
           notifyListeners();
+          if (wake.opened && room != null && Rooms.isValid(room)) {
+            notifications.onTapChat?.call(room);
+          }
         },
       );
       if (!_explicitlySignedOut) {
@@ -2240,7 +2256,8 @@ class AppState extends ChangeNotifier {
         }
         await db.completeReminder(item.id);
         try {
-          await notifications.showMessage(
+          await notifications.showMessageOnce(
+            alertId: 'reminder:${item.id}',
             chatId: 'saved',
             title: 'Reminder',
             body: item.snippet,

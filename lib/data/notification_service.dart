@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:typed_data' show Int64List;
 import 'dart:ui' show Color;
 
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 /// Local notifications: the surface both live sync and the FCM
@@ -109,6 +111,20 @@ class NotificationService {
   Future<List<(String, String, int)>> Function(String chatId)? loadLines;
   Future<void> Function(String chatId, List<(String, String, int)> lines)?
   saveLines;
+
+  /// Persistent never-re-notify claim (DB ledger, wired by
+  /// wireLineStore in every isolate). Returns true only for
+  /// the first alert ever for that message id — across app
+  /// open/resume/restart/pull/wake concurrency. Null in unit
+  /// tests that do not wire it (legacy allow).
+  Future<bool> Function(String alertId, String chatId)? claimAlert;
+  Future<void> Function(String alertId)? releaseAlert;
+
+  /// Persisted badge-summary count: _lastBadgeCount alone
+  /// reset every process, so every app open re-posted the
+  /// "N unread" summary — the same notification coming back.
+  Future<int?> Function()? loadBadgeCount;
+  Future<void> Function(int count)? saveBadgeCount;
 
   static String encodeLines(List<(String, String, int)> lines) => jsonEncode([
     for (final l in lines)
@@ -384,15 +400,29 @@ class NotificationService {
     // Silent group summary: Android groups per-chat alerts
     // under this; it must never sound/vibrate itself.
     try {
-      await init();
       if (count <= 0 || !badgeEnabled) {
         _lastBadgeCount = 0;
-        await _plugin.cancel(summaryId);
+        try {
+          await saveBadgeCount?.call(0);
+        } catch (_) {}
+        try {
+          await init();
+          await _plugin.cancel(summaryId);
+        } catch (_) {}
         _lines.clear();
         return;
       }
+      if (_lastBadgeCount == null) {
+        try {
+          _lastBadgeCount = await loadBadgeCount?.call();
+        } catch (_) {}
+      }
       if (_lastBadgeCount == count) return;
       _lastBadgeCount = count;
+      try {
+        await saveBadgeCount?.call(count);
+      } catch (_) {}
+      await init();
       final channel = _channelFor(false, false);
       await _plugin.show(
         summaryId,
@@ -465,6 +495,109 @@ class NotificationService {
     actions: actions,
     tone: messageTone,
   );
+
+  /// Alert at most once per [alertId] (message id), ever.
+  /// The claim is taken BEFORE showing so concurrent
+  /// pull/wake/resume cannot double-alert; released only if
+  /// showing throws (never displayed). Returns whether shown.
+  Future<bool> showMessageOnce({
+    required String alertId,
+    required String chatId,
+    required String title,
+    required String body,
+    bool showPreview = true,
+    int badgeCount = 0,
+    int? whenMs,
+    int chatUnread = 0,
+    bool actions = true,
+  }) async {
+    if (alertId.isNotEmpty && claimAlert != null) {
+      bool won;
+      try {
+        won = await claimAlert!(alertId, chatId);
+      } catch (_) {
+        won = true; // ledger unavailable: alert beats silence once
+      }
+      if (!won) return false;
+    }
+    try {
+      // Replace the server FCM generic floor for this chat
+      // with the local preview — one shade entry, not two.
+      await cancelFcmFloor(chatId);
+      await showMessage(
+        chatId: chatId,
+        title: title,
+        body: body,
+        showPreview: showPreview,
+        badgeCount: badgeCount,
+        whenMs: whenMs,
+        chatUnread: chatUnread,
+        actions: actions,
+      );
+      return true;
+    } catch (_) {
+      try {
+        await releaseAlert?.call(alertId);
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Digest variant: claim every id; show only if at least
+  /// one was never alerted before.
+  Future<bool> showDigestOnce({
+    required List<String> alertIds,
+    required String chatId,
+    required String title,
+    required List<String> lines,
+    int badgeCount = 0,
+    bool actions = true,
+  }) async {
+    var anyNew = alertIds.isEmpty || claimAlert == null;
+    for (final id in alertIds) {
+      try {
+        if (await claimAlert?.call(id, chatId) ?? true) anyNew = true;
+      } catch (_) {
+        anyNew = true;
+      }
+    }
+    if (!anyNew) return false;
+    await cancelFcmFloor(chatId);
+    await showDigest(
+      chatId: chatId,
+      title: title,
+      lines: lines,
+      badgeCount: badgeCount,
+      actions: actions,
+    );
+    return true;
+  }
+
+  static const _nativeChannel = MethodChannel('dev.xgroup.app/notifications');
+
+  /// Server FCM floor tag (fcm.php): sha256(room) first 32 hex.
+  static Future<String> fcmFloorTag(String chatId) async {
+    final hash = await Sha256().hash(chatId.codeUnits);
+    return hash.bytes
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join()
+        .substring(0, 32);
+  }
+
+  /// Cancel the Android-displayed FCM generic floor for a
+  /// chat (different id/tag from the local alert, so
+  /// cancel(idForChat) never cleared it — it lingered and
+  /// reappeared as "the same notification" after reading).
+  Future<void> cancelFcmFloor(String chatId) async {
+    if (chatId == homePayload || chatId == 'saved') return;
+    try {
+      await _nativeChannel.invokeMethod('cancelTag', {
+        'tag': await fcmFloorTag(chatId),
+      });
+    } catch (_) {
+      // Non-Android / test isolate: nothing to cancel.
+    }
+  }
 
   /// Status alert: same stable per-chat id/grouping, but the
   /// user's separate status tone. No shade actions (a status is
@@ -679,6 +812,7 @@ class NotificationService {
     try {
       await saveLines?.call(chatId, const []);
     } catch (_) {}
+    await cancelFcmFloor(chatId);
     try {
       await init();
       await _plugin.cancel(idForChat(chatId));

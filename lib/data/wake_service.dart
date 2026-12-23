@@ -59,6 +59,12 @@ void wireLineStore(AppDatabase db, NotificationService notifications) {
     'notif_lines:$chatId',
     lines.isEmpty ? null : NotificationService.encodeLines(lines),
   );
+  notifications.claimAlert = db.claimNotification;
+  notifications.releaseAlert = db.releaseNotificationClaim;
+  notifications.loadBadgeCount = () async =>
+      int.tryParse(await db.setting('badge_summary_count') ?? '');
+  notifications.saveBadgeCount = (count) =>
+      db.setSetting('badge_summary_count', '$count');
 }
 
 String muteUntilKey(String chatId) => 'mute_until:$chatId';
@@ -107,10 +113,24 @@ Future<WakeResult> handlePushWake({
   required NotificationService notifications,
   required String? room,
   String? messageId,
+  bool floorShown = false,
   SyncEngine? syncOverride,
   Duration budget = const Duration(seconds: 25),
 }) async {
   final atMs = DateTime.now().millisecondsSinceEpoch;
+  // FCM floor already displayed+buzzed by Android for this
+  // mid: claim it before pulling so filing cannot post a
+  // second local alert for the same message. Tap opens the
+  // chat readable; read clears floor+local (cancelForChat).
+  if (floorShown &&
+      messageId != null &&
+      messageId.isNotEmpty &&
+      room != null &&
+      Rooms.isValid(room)) {
+    try {
+      await db.claimNotification(messageId, room);
+    } catch (_) {}
+  }
   // Signed out: no pull, no filing, no alert — a queued FCM
   // wake landing after Logout must stay silent (logout already
   // cancelled the shade alerts and unregistered push).
@@ -217,6 +237,9 @@ Future<WakeResult> handlePushWake({
     Future<bool> alreadyReadWake() async {
       final mid = messageId;
       if (mid == null || mid.isEmpty) return false;
+      // Already alerted once (local or FCM floor claim) or
+      // already read: never alert this mid again.
+      if (await db.hasNotified(mid)) return true;
       final filedMsg = await db.messageById(mid);
       if (filedMsg == null) return false;
       final c = room == null ? null : await db.chat(room);
@@ -225,7 +248,8 @@ Future<WakeResult> handlePushWake({
 
     if (room == null || !Rooms.isValid(room)) {
       if (await alreadyReadWake()) return finish('already-read', 0);
-      await notifications.showMessage(
+      await notifications.showMessageOnce(
+        alertId: messageId ?? 'generic:home',
         chatId: NotificationService.homePayload,
         title: 'X Group',
         body: 'New message',
@@ -343,7 +367,8 @@ Future<WakeResult> handlePushWake({
         // Locked chat: fully generic, no sender, no actions —
         // Reply/Mark-read from the shade must not bypass the
         // lock (the filing path in SyncEngine must match).
-        await notifications.showMessage(
+        await notifications.showMessageOnce(
+          alertId: messageId ?? 'generic:$room:${chat.lastAt}',
           chatId: room,
           title: chat.lockedChat
               ? 'X Group'
@@ -360,7 +385,8 @@ Future<WakeResult> handlePushWake({
       if (chat == null) {
         // First contact and we could not pull: still alert,
         // tap opens the DM once foreground sync files it.
-        await notifications.showMessage(
+        await notifications.showMessageOnce(
+          alertId: messageId ?? 'generic:$room',
           chatId: room,
           title: 'X Group',
           body: 'New message',
@@ -383,10 +409,12 @@ Future<WakeResult> handlePushWake({
           ? null
           : await db.messageById(mid);
       final alreadyRead =
-          filedMsg != null && (chat == null || chat.unread == 0);
+          (mid != null && mid.isNotEmpty && await db.hasNotified(mid)) ||
+          (filedMsg != null && (chat == null || chat.unread == 0));
       if (!alreadyRead &&
           (chat == null || (!chat.left && !await isMutedNow(db, chat)))) {
-        await notifications.showMessage(
+        await notifications.showMessageOnce(
+          alertId: messageId ?? 'generic:${room ?? 'home'}',
           chatId: room != null && Rooms.isValid(room)
               ? room
               : NotificationService.homePayload,
